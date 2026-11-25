@@ -1,10 +1,10 @@
 package com.zmf.agent.capability.context
-import com.zmf.agent.core.llm.ApiDefaults
 
 import android.content.Context
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.model.ChatMessage
 import kotlin.math.round
+import com.zmf.agent.infra.llm.ProviderCatalog
 
 /**
  * 上下文压缩策略（摘要式滚动压缩）。
@@ -204,7 +204,7 @@ object ContextStore {
      */
     fun retainBudgetTokens(
         policy: ContextPolicy,
-        windowTokens: Int = ApiDefaults.CONTEXT_WINDOW,
+        windowTokens: Int = ProviderCatalog.DEFAULT_CONTEXT_WINDOW,
         outputReserveTokens: Int = 0
     ): Int {
         val window = windowTokens.coerceAtLeast(0)
@@ -218,7 +218,7 @@ object ContextStore {
     /** 现在的保留预算是否因为「不小于触发阈值」被回落了（日志与设置页提示用）。 */
     fun retainClamped(
         policy: ContextPolicy,
-        windowTokens: Int = ApiDefaults.CONTEXT_WINDOW
+        windowTokens: Int = ProviderCatalog.DEFAULT_CONTEXT_WINDOW
     ): Boolean {
         val window = windowTokens.coerceAtLeast(1)
         val threshold = (window * policy.triggerRatio).toInt()
@@ -229,12 +229,13 @@ object ContextStore {
     /**
      * 保留预算越界时记一条告警。
      *
-     * 只在读盘 / 存盘时判断一次：这两个时点分别代表「App 启动」与「用户修改设置」，
+     * 只在读盘 / 存盘时判断一次：这两个时点没有「当前模型」的上下文可读，按兜底窗口告警；
+     * 只写日志，实际压缩阈值按当前模型窗口计算（见 [retainBudgetTokens]）。
      * 若在每次请求中判断，将产生大量重复日志。
      */
     private fun warnIfRetainClamped(policy: ContextPolicy) {
         if (!retainClamped(policy)) return
-        val window = ApiDefaults.CONTEXT_WINDOW
+        val window = ProviderCatalog.DEFAULT_CONTEXT_WINDOW
         val threshold = (window * policy.triggerRatio).toInt()
         FileLog.log(
             "context",
@@ -388,7 +389,7 @@ object ContextCompactor {
     fun retainStart(
         history: List<ChatMessage>,
         policy: ContextPolicy,
-        windowTokens: Int = ApiDefaults.CONTEXT_WINDOW,
+        windowTokens: Int = ProviderCatalog.DEFAULT_CONTEXT_WINDOW,
         outputReserveTokens: Int = 0
     ): Int {
         if (history.isEmpty()) return 0
@@ -475,3 +476,4 @@ object ContextCompactor {
         return wide + narrow / 4
     }
 }
+

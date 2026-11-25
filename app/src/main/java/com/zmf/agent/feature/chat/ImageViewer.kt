@@ -53,7 +53,7 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zmf.agent.uikit.theme.Motion
-import com.zmf.agent.uikit.common.decodeSampledBitmap
+import com.zmf.agent.infra.image.decodeSampledBitmap
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Dispatchers

@@ -2,11 +2,9 @@ package com.zmf.agent.feature.chat
 
 import android.content.Context
 import com.zmf.agent.capability.config.ApiConfig
-import com.zmf.agent.core.llm.ApiDefaults
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.model.ChatMessage
 import com.zmf.agent.infra.llm.ChatRequest
-import com.zmf.agent.infra.llm.DeepSeekProvider
 import com.zmf.agent.infra.llm.LlmEvent
 import com.zmf.agent.infra.llm.LlmProvider
 import com.zmf.agent.infra.llm.ProviderStore
@@ -16,6 +14,7 @@ import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
+import com.zmf.agent.infra.llm.ProviderFactory
 
 /**
  * 会话标题的模型生成器：用首条用户消息向当前模型要一个短标题。
@@ -189,16 +188,11 @@ object SessionTitleNamer {
             FileLog.log(TAG, "标题跳过：当前提供商还没有配置 API 密钥")
             return null
         }
-        val baseUrl = cfg.baseUrl.trim().trimEnd('/').ifBlank {
-            // 仅内置 DeepSeek 允许回退至官方端点；其他厂商的空地址由 provider 明确报错
-            if (cfg.id == ProviderStore.DEEPSEEK_ID) ApiDefaults.BASE_URL else ""
-        }
-        val key = apiKey + "\u0000" + baseUrl
-        cachedProvider?.let { if (cachedKey == key) return it }
-        val created = DeepSeekProvider(apiKey = apiKey, baseUrl = baseUrl)
-        cachedKey = key
-        cachedProvider = created
-        return created
+        val provider = ProviderFactory.create(cfg, context)
+        cachedProvider?.let { if (cachedKey == cfg.apiKey) return it }
+        cachedKey = cfg.apiKey
+        cachedProvider = provider
+        return provider
     }
 
     /** 与 DSH 的 `systemPrompt` 逐句对应，仅替换目标词数与汉字数。 */
@@ -213,3 +207,4 @@ object SessionTitleNamer {
             "such as Greeting, instead of explaining."
     ).joinToString("\n")
 }
+

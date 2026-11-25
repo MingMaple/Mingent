@@ -146,4 +146,3 @@ def embed(texts, is_query=False, batch=1):
             for row, k in enumerate(part):
                 out[k] = vecs[row]
     return np.vstack(out)
-    return np.vstack(out)

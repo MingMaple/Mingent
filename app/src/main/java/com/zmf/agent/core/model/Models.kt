@@ -46,6 +46,21 @@ const val ABORTED_IN_FLIGHT = "ABORTED_IN_FLIGHT"
 const val ABORTED_BEFORE_DISPATCH = "ABORTED_BEFORE_DISPATCH"
 
 /**
+ * 一条图片消息的内容指纹：随会话落盘，用于发送前校验缺件与替换。
+ *
+ * 只记校验所需的最小信息，不存图片字节：[sha256] 识别内容是否被替换，
+ * [bytes] 提供无需读盘的快速比对，[width] / [height] 便于排查尺寸异常。
+ */
+data class ImageMeta(
+    /** 工作区相对路径，与 [ChatMessage.images] 中的条目对应。 */
+    val path: String,
+    val sha256: String,
+    val width: Int,
+    val height: Int,
+    val bytes: Long
+)
+
+/**
  * 会话里的一条消息，user / assistant / tool / system 四种角色共用。
  *
  * 字段即落盘格式（[imageDataUrls] 这类请求期数据例外，见各自说明），
@@ -55,6 +70,13 @@ data class ChatMessage(
     val role: String,                 // user / assistant / tool / system
     val content: String = "",
     val reasoningContent: String? = null,
+    /**
+     * 思考块签名（Anthropic Messages 协议回放用）；OpenAI 兼容端点恒为 null。
+     *
+     * 与 [reasoningContent] 成对落盘：缺少签名时回放思考块会被服务端拒绝，
+     * 所以它必须随会话持久化，不能只存在于内存。
+     */
+    val reasoningSignature: String? = null,
     val toolCalls: List<ToolCall> = emptyList(),
     val toolCallId: String? = null,
     val toolName: String? = null,
@@ -80,6 +102,21 @@ data class ChatMessage(
      * 编码结果只对「这一次请求」有意义，存下来只会让落盘文件无谓变大。
      */
     val imageDataUrls: List<String> = emptyList(),
+    /**
+     * [images] 的内容指纹（sha256 / 尺寸 / 字节数），随会话落盘。
+     *
+     * 发送前据此判断工作区副本是否缺失或被替换；旧会话没有该字段，读取为空列表，
+     * 此时只做存在性校验。
+     */
+    val imageMeta: List<ImageMeta> = emptyList(),
+    /**
+     * 已被卸载的图片路径：**随会话落盘**，表示这些图不再随请求传输，改为模型可见的占位文本。
+     *
+     * 卸载是持久决策（对齐 DSH 的 `IMAGE_OFFLOAD_REQUIRED` + 历史标记）：一旦某张图因
+     * 请求体超出内联预算被卸载，后续每轮都不再尝试发送它。这样前缀不会因重新计算而回退，
+     * 也避免每轮重复读盘编码；代价是图片一旦卸载就不会自动恢复。
+     */
+    val imageOffload: List<String> = emptyList(),
     /**
      * 本回合由 present 声明并通过校验的产物；[ProducedArtifact.path] 为工作区相对路径或绝对路径。
      *
@@ -174,7 +211,18 @@ data class ChatMessage(
      * DeepSeek 的提示词缓存按前缀完整匹配，相差一个字节即导致整段缓存失效。
      * 历史会话读回为空串，表示无快照，不予拼接。
      */
-    val runtimeSnapshot: String = ""
+    val runtimeSnapshot: String = "",
+    /**
+     * 这条 user 消息携带的语音朗读提示（开启语 / 一次性恢复语，文案见
+     * [com.zmf.agent.capability.prompt.TtsPromptInjection]）。
+     *
+     * DSH `RuntimeContextProjection` 的同构实现：指令**只在状态变化时写入一次**并随消息持久化，
+     * 每轮组装请求在该消息之后展开为一条独立 system 消息；写入后位置随历史固定，
+     * 跨回合请求前缀不因它移动，服务端前缀缓存零损失。失效（恢复语）也是追加一条持久消息，
+     * 不删改开启语——开启语留在历史里被恢复语覆盖，与 DSH 的 CLEARED 哨兵同口径。
+     * **不渲染到界面**；随消息落盘，旧会话读回为空串，不予展开。
+     */
+    val ttsNotice: String = ""
 ) {
     /**
      * 后台统计口径里的「一轮」：真人输入，以及定时系统唤醒的任务。

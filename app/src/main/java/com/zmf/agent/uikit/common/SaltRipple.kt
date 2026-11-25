@@ -9,6 +9,7 @@ import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
@@ -21,6 +22,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
@@ -149,6 +151,38 @@ fun TopIconButton(
             modifier = Modifier.offset(y = glyphOffsetY),
             fontSize = fontSize,
             color = if (enabled) color else color.copy(alpha = 0.28f)
+        )
+    }
+}
+
+/**
+ * 顶栏图标按钮的矢量版本：热区、圆角、波纹与字符版逐项一致。
+ *
+ * 为什么要有这一版：字符图标的字重与基线由系统字体决定，跨设备会漂移；当一个动作没有
+ * 现成可用、又不会与同页其他字形混淆的字符时，直接用与其余图标同规格的矢量图更稳定。
+ *
+ * @param icon 24 网格线稿（与 `DshIcons` 同规格），按钮内按 18dp 绘制
+ * @param contentDescription 无障碍描述，同时作为朗读时的替代文本，必填以便读屏能说清动作
+ */
+@Composable
+fun TopIconButton(
+    icon: ImageVector,
+    contentDescription: String,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
+    val color = MaterialTheme.colorScheme.onSurface
+    Box(
+        modifier = Modifier
+            .size(40.dp)
+            .saltRowClickable(RoundedCornerShape(10.dp), enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            modifier = Modifier.size(18.dp),
+            tint = if (enabled) color else color.copy(alpha = 0.28f)
         )
     }
 }

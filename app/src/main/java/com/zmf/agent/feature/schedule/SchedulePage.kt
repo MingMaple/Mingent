@@ -43,6 +43,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.zmf.agent.infra.system.AndroidPermissions
 import com.zmf.agent.core.store.ChatSession
+import com.zmf.agent.core.store.ScheduleStore
+import com.zmf.agent.core.store.ScheduleTask
 import com.zmf.agent.core.store.SessionStore
 import com.zmf.agent.core.store.WorkSpace
 import com.zmf.agent.core.store.WorkSpaceStore
@@ -64,7 +66,7 @@ import com.zmf.agent.uikit.common.saltFieldColors
 /**
  * 「定时任务」页（设置下的二级页）：列表 / 新建 / 删除。
  *
- * 布局沿用 StatsPage：Surface 铺满、Column、状态栏留白与 blockTapsOnly，
+ * 布局与设置页一致：Surface 铺满、Column、状态栏留白与 blockTapsOnly，
  * 左上角「←」返回，标题为单行小字号文字。这里是唯一会写入 schedules.json 的界面入口，
  * 数据读取 [ScheduleStore]，设置闹钟统一通过 [ScheduleRunner]（页面不直接操作 AlarmManager）。
  */

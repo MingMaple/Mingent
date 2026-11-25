@@ -11,10 +11,11 @@ import com.zmf.agent.capability.loop.ContextSummaryState
 import com.zmf.agent.capability.prompt.PromptInput
 import com.zmf.agent.capability.tools.ToolRegistry
 import com.zmf.agent.core.log.FileLog
-import com.zmf.agent.infra.llm.DeepSeekProvider
 import com.zmf.agent.infra.llm.LlmProvider
 import com.zmf.agent.infra.llm.ProviderConfig
+import com.zmf.agent.infra.llm.ProviderCatalog
 import com.zmf.agent.infra.llm.ProviderStore
+import com.zmf.agent.infra.llm.ProviderFactory
 
 /**
  * 模型与提供商配置：Key、模型、端点、提供商列表，以及换配置时重建请求链路。
@@ -50,10 +51,11 @@ class LlmConfigController(
 
     // 端点与 Key 均取自当前 provider：未配置任何 provider 时 ProviderStore 会自动创建一条内置
     // DeepSeek（旧用户的 Key / 端点 / 模型均在其中），因此默认行为与单提供商版本完全一致
-    private var provider = DeepSeekProvider(
-        apiKey = ApiConfig.loadApiKey(appContext),
-        baseUrl = ApiConfig.loadBaseUrl(appContext)
-    )
+    private var provider = ProviderFactory.current(appContext)
+
+    /** 当前 provider × 模型的窗口；供 AgentLoop 的提示词告警线使用。 */
+    private fun currentWindowTokens(): Int =
+        ProviderCatalog.contextWindowOf(ProviderStore.current(appContext), ApiConfig.loadModel(appContext))
 
     /** 请求链路仅此处可更换：Key / 端点 / 模型均为构造时固定。 */
     var loop: AgentLoop = AgentLoop(
@@ -63,7 +65,8 @@ class LlmConfigController(
         maxRounds = maxRounds,
         contextPolicy = contextPolicy,
         contextState = contextState,
-        promptProvider = promptInput
+        promptProvider = promptInput,
+        windowTokens = { currentWindowTokens() }
     )
         private set
 
@@ -85,7 +88,8 @@ class LlmConfigController(
         maxRounds = maxRounds,
         contextPolicy = contextPolicy,
         contextState = contextState,
-        promptProvider = promptInput
+        promptProvider = promptInput,
+        windowTokens = { currentWindowTokens() }
     )
 
     /** 保存并立即生效（重建 provider 与 loop）。 */
@@ -172,7 +176,7 @@ class LlmConfigController(
      * 单独拆出供「换模型」使用（见 [applyModel]）。
      */
     private fun rebuildPipeline() {
-        provider = DeepSeekProvider(apiKey = apiKey, baseUrl = ApiConfig.loadBaseUrl(appContext))
+        provider = ProviderFactory.current(appContext)
         // provider 为新对象：子智能体必须获取新实例，否则仍在使用旧 Key / 旧端点
         syncSubAgentDeps()
         loop = AgentLoop(
@@ -182,7 +186,9 @@ class LlmConfigController(
             maxRounds = maxRounds,
             contextPolicy = contextPolicy,
             contextState = contextState,
-            promptProvider = promptInput
+            promptProvider = promptInput,
+        windowTokens = { currentWindowTokens() }
         )
     }
 }
+

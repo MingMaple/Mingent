@@ -8,7 +8,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -305,6 +304,8 @@ internal fun ChatAppEffects(
                 // 但系统仍可能在后台回收进程，因此需在此时写入会话。
                 Lifecycle.Event.ON_STOP -> {
                     viewModel.persistForBackground("on-stop")
+                    // 网页登录态随进程一起结束：退到后台时把 cookie 刷盘，再次进入仍登录
+                    BrowserHolder.flushCookies()
                     // 界面格局再同步刷盘一次：值变时已写过，此处只兜住「状态变了但 effect 尚未执行」的窗口
                     persistLayout(
                         viewModel.currentSessionId,
@@ -459,6 +460,7 @@ internal fun ChatBackHandlers(
     BackHandler(enabled = page == AppPage.SCHEDULE) { page = AppPage.GENERAL }
     BackHandler(enabled = page == AppPage.GENERAL) { page = AppPage.SETTINGS }
     BackHandler(enabled = page == AppPage.MEMORY) { page = AppPage.SETTINGS }
+    BackHandler(enabled = page == AppPage.TTS) { page = AppPage.SETTINGS }
     BackHandler(enabled = page == AppPage.PLAN) { page = null }
     // 预览页可叠层：md 正文里的文件链接在预览页内部逐层打开。
     // 系统返回先退回上一层预览，回到第一层后才回主页；标签本身不关闭

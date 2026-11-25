@@ -70,7 +70,6 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
@@ -826,11 +825,14 @@ private fun ComposerModelPanel(
                                 value = modelLabel,
                                 onClick = { page = QuickSheetPage.MODEL }
                             )
-                            ModelPickRow(
-                                title = "推理等级",
-                                value = effortLabel,
-                                onClick = { page = QuickSheetPage.EFFORT }
-                            )
+                            // 模型不公布档位时不显示该行：点进去也只有一个空列表
+                            if (quick.hasThinkingLevels) {
+                                ModelPickRow(
+                                    title = "推理等级",
+                                    value = effortLabel,
+                                    onClick = { page = QuickSheetPage.EFFORT }
+                                )
+                            }
                         }
 
                         QuickSheetPage.MODEL -> QuickModelPage(

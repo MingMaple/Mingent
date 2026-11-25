@@ -6,6 +6,8 @@ import com.zmf.agent.capability.loop.AgentLoop
 import com.zmf.agent.capability.loop.AgentUi
 import com.zmf.agent.capability.prompt.PromptInput
 import com.zmf.agent.infra.llm.LlmProvider
+import com.zmf.agent.infra.llm.ProviderCatalog
+import com.zmf.agent.infra.llm.ProviderStore
 import com.zmf.agent.infra.llm.UsageBuckets
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.model.ChatMessage
@@ -381,7 +383,8 @@ object SubAgentRunner {
                 registry = tools,
                 model = useModel,
                 maxRounds = MAX_ROUNDS,
-                promptProvider = { PromptInput(model = useModel, systemOverride = CHILD_SYSTEM) }
+                promptProvider = { PromptInput(model = useModel, systemOverride = CHILD_SYSTEM) },
+                windowTokens = { ProviderCatalog.contextWindowOf(ProviderStore.current(context), useModel) }
             )
             val answer = withTimeout(TIMEOUT_MS.toLong()) {
                 loop.run(

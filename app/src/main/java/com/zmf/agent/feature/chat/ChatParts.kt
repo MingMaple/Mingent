@@ -2,7 +2,7 @@ package com.zmf.agent.feature.chat
 
 import com.zmf.agent.uikit.common.stableStatusBarPadding
 import com.zmf.agent.uikit.components.FoldToggle
-import com.zmf.agent.uikit.common.decodeSampledBitmap
+import com.zmf.agent.infra.image.decodeSampledBitmap
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
@@ -52,6 +52,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -72,7 +73,6 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
@@ -83,12 +83,10 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -98,6 +96,9 @@ import com.zmf.agent.capability.subagent.SubAgentNotices
 import com.zmf.agent.capability.subagent.SubAgentRegistry
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.capability.jobs.JobRegistry
+import com.zmf.agent.capability.tts.TtsRuntime
+import com.zmf.agent.capability.tts.TtsScript
+import com.zmf.agent.capability.tts.TtsSource
 import com.zmf.agent.core.model.ChatMessage
 import com.zmf.agent.core.model.ORIGIN_JOB
 import com.zmf.agent.core.model.ORIGIN_RECOVERY
@@ -861,7 +862,7 @@ internal val SentFileCardWidth = 168.dp
 @Composable
 internal fun UserRow(
     message: ChatMessage,
-    // 距离最新一轮的轮次差：0 = 最新一条提问。折叠阈值按它分两档
+    // 距离最新一轮的轮次差：0 = 最新一条提问。折叠触发点按它分三档
     roundsFromEnd: Int,
     imageRoot: File,
     onCopy: (String) -> Unit,
@@ -874,11 +875,17 @@ internal fun UserRow(
     val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     val bubbleColor = if (isDark) Palette.BubbleUserDark else Palette.BubbleUserLight
     val text = userBubbleText(message)
-    // 折叠约定：最近三轮完全展开，刚发送的消息正是用户阅读的对象，不应收起；
-    // 更早的历史按屏幕 45% 折。折叠点落在整段末尾（由 MarkdownText 按块取整），
-    // 不会出现「最后一行只剩半个字」。展开态只活在这一屏，列表滚走再回来回到折叠态。
+    // 折叠约定：按轮次差分三档，阈值随「离当前越近越宽松」递增——
+    // 本轮（轮次差 0）超过屏高 80% 才折，最近两轮（1–2）取 60%，三轮以前（≥3）取 45%。
+    // 折叠点落在整段末尾（由 MarkdownText 按块取整），不会出现「最后一行只剩半个字」。
+    // 展开态只活在这一屏，列表滚走再回来回到折叠态。
     val screenHeight = LocalConfiguration.current.screenHeightDp.dp
-    val foldAt = if (roundsFromEnd < 3) Dp.Unspecified else screenHeight * 0.45f
+    val foldRatio = when {
+        roundsFromEnd >= 3 -> 0.45f
+        roundsFromEnd >= 1 -> 0.60f
+        else -> 0.80f
+    }
+    val foldAt = screenHeight * foldRatio
     // 折叠高度按当前正文实际字号折算为 dp：九行（1.45 倍行高），并受屏高 45% 封顶。
     // 按 TextUnit 折算为 dp，折叠高度随基准字号同步。
     val bodyFontSize = 15.sp
@@ -1208,8 +1215,14 @@ internal fun AssistantRow(
     onOpenFile: (String) -> Unit,
     /** 非空表示这一轮由后台任务结算通知触发：在回合上方留一行说明，不画用户气泡。 */
     trigger: String? = null,
+    /** 语音朗读总开关：关闭时本行不出现喇叭入口，其余动作照旧。 */
+    speakEnabled: Boolean = true,
+    /** 会话 id：与首条消息下标拼成朗读的消息键，双击跳段据此判定「是否正在朗读本条」。 */
+    sessionId: String = "",
     /** 复制本轮全部正文（用户在气泡里能看全的那些文字）。 */
     onCopy: (String) -> Unit,
+    /** 朗读本轮全部正文：脚本按段落单元构建，同一时间只读一条，切换与停止由朗读运行时负责。 */
+    onSpeak: (TtsScript) -> Unit,
     /** 选择文本：正文与思考一起交出去，选择页里再分两段。 */
     onSelectText: (String, String) -> Unit,
     /** 以这一轮为终点开一个新会话（分支）。 */
@@ -1230,6 +1243,34 @@ internal fun AssistantRow(
     }
     val reasoning by lazy {
         indices.joinToString("") { all.getOrNull(it)?.reasoningContent.orEmpty() }
+    }
+    // 朗读脚本只在点喇叭的那一刻构建：构建要解析各条消息的 Markdown，挂到组合期
+    // 会让每次重组都白付这份代价；双击跳段用的映射由运行时持有，这里不重复构建。
+    val speakScript by lazy {
+        buildTtsScript(
+            indices.mapNotNull { index ->
+                all.getOrNull(index)?.content?.takeIf { content -> content.isNotBlank() }
+                    ?.let { TtsSource(index, it) }
+            }
+        )
+    }
+    // 消息键 = 会话 id + 首条「有正文」的消息下标：脚本（TtsScript.firstMessageIndex）
+    // 也取首个非空正文条目，两边必须同源，否则键对不上、双击回调永远挂不上。
+    // 不能用 indices.first()：本轮首条 assistant 消息可能只有思考没有正文。
+    val messageKey = sessionId + "#" + (indices.firstOrNull { index ->
+        all.getOrNull(index)?.content?.isNotBlank() == true
+    } ?: indices.firstOrNull() ?: -1)
+    // 双击回调只在「正在朗读的就是本条、且本条不在流式途中」时挂载：
+    // 流式中正文逐 token 变化，脚本还没定型，挂上去只会给出过期的单元映射。
+    val ttsStatus by TtsRuntime.status.collectAsState()
+    val onBodyDoubleTap: ((Int, Int) -> Unit)? = if (
+        !streaming && ttsStatus.active && ttsStatus.messageKey == messageKey
+    ) {
+        { messageIndex: Int, blockIndex: Int ->
+            TtsRuntime.onBlockDoubleTap(messageKey, messageIndex, blockIndex)
+        }
+    } else {
+        null
     }
     val lastIndex = indices.lastOrNull()
     // 被用户中止的回合：最后一条 assistant 带 interrupted（随落盘保留），尾部据此标「已停止」。
@@ -1329,7 +1370,8 @@ internal fun AssistantRow(
                         thinkColor = thinkColor,
                         bubbleColor = bubbleColor,
                         cardColor = cardColor,
-                        inPanel = true
+                        inPanel = true,
+                        onBodyDoubleTap = onBodyDoubleTap
                     )
                 }
             }
@@ -1344,7 +1386,8 @@ internal fun AssistantRow(
                     toolOutcomes = toolOutcomes,
                     thinkColor = thinkColor,
                     bubbleColor = bubbleColor,
-                    cardColor = cardColor
+                    cardColor = cardColor,
+                    onBodyDoubleTap = onBodyDoubleTap
                 )
             }
         } else if (streaming) {
@@ -1368,7 +1411,8 @@ internal fun AssistantRow(
                 toolOutcomes = toolOutcomes,
                 thinkColor = thinkColor,
                 bubbleColor = bubbleColor,
-                cardColor = cardColor
+                cardColor = cardColor,
+                onBodyDoubleTap = onBodyDoubleTap
             )
         }
         // 回合终态失败节点：失败的那一轮往往没有任何正文，因此与上面的内容分支并列，
@@ -1388,7 +1432,8 @@ internal fun AssistantRow(
         if (!streaming && turnFiles.isNotEmpty()) {
             DeliverableCards(files = turnFiles, onOpen = onOpenFile)
         }
-        // 尾部动作行：复制 / 选择文本 / 分支 / 用量 + 时间，跟着这条回复走。
+        // 尾部动作行：朗读 / 复制 / 选择文本 / 分支 / 用量 + 时间，跟着这条回复走。
+        // 朗读排在最前：它是本轮唯一的「听」入口，其余动作都是取用文字。
         // 用量的明细仍然点开才看：数字本身不该占着一行。
         // 被中止的回合即使没有正文也没有用量，仍要出这一行：时间之后那句「已停止」是唯一的状态说明。
         if (!streaming && (turnUsage != null || wholeText.isNotEmpty() || interrupted)) {
@@ -1397,6 +1442,8 @@ internal fun AssistantRow(
                 alignEnd = false,
                 note = if (interrupted) "已停止" else null,
                 icons = buildList {
+                    // 总开关关闭时整枚喇叭不出现：它不只是灰掉，而是这个功能此刻不存在
+                    if (speakEnabled) add(TailIcon.SPEAK)
                     add(TailIcon.COPY)
                     add(TailIcon.SELECT_TEXT)
                     add(TailIcon.FORK)
@@ -1404,6 +1451,7 @@ internal fun AssistantRow(
                 },
                 onAction = { kind ->
                     when (kind) {
+                        TailIcon.SPEAK -> onSpeak(speakScript)
                         TailIcon.COPY -> onCopy(wholeText)
                         TailIcon.SELECT_TEXT -> onSelectText(wholeText, reasoning)
                         // 分支保留**这一轮整轮**及其以上：边界取本轮最后一条消息的下标 +1。

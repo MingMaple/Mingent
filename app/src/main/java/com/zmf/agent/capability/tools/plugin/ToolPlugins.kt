@@ -18,6 +18,7 @@ import com.zmf.agent.capability.tools.browser.browser_snapshot.BrowserSnapshotTo
 import com.zmf.agent.capability.tools.browser.browser_type.BrowserTypeTool
 import com.zmf.agent.capability.tools.browser.browser_wait.BrowserWaitTool
 import com.zmf.agent.capability.tools.capture.screenshot.ScreenshotTool
+import com.zmf.agent.capability.tools.context.context_recall.ContextRecallTool
 import com.zmf.agent.capability.tools.context.context_status.ContextStatusTool
 import com.zmf.agent.capability.tools.file.apply_patch.ApplyPatchTool
 import com.zmf.agent.capability.tools.file.delete_file.DeleteFileTool
@@ -105,6 +106,12 @@ object ToolPlugins {
         ToolPlugin(BrowserTypeTool(), group = "browser", requires = setOf(WebControl::class)),
         ToolPlugin(BrowserWaitTool(), group = "browser", requires = setOf(WebControl::class)),
         ToolPlugin(ContextStatusTool(), group = "context"),
+        ToolPlugin(
+            ContextRecallTool(),
+            group = "context",
+            prompt = "需要确认本会话何时压缩过、压了哪一段、是否退过兜底或清空过摘要时，" +
+                "使用 context_recall 查上下文流水；它不查对话正文，查说过什么用 session_search。"
+        ),
         ToolPlugin(DeleteFileTool(), group = "file"),
         ToolPlugin(
             EditFileTool(),

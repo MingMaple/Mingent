@@ -127,8 +127,17 @@ object TodoStore {
         }
     }
 
-    /** 将任意输入收敛为三种合法状态；无法识别的取值按 pending 处理，避免误显示为已完成。 */
-    fun normalizeStatus(raw: String): String = when (raw.trim().lowercase()) {
+    /**
+     * 清掉某会话的清单：与「保存空清单」走同一条路径，文件里不保留空数组。
+     *
+     * 供会话删除与工作区删除的级联清理调用：todos.json 按会话分键并进备份白名单，
+     * 会话都删了还留着这一栏，等于把用不上的内容一直搬到下一次换机。
+     */
+    fun clear(context: Context, sessionId: String) {
+        save(context, sessionId, emptyList())
+    }
+
+    /** 将任意输入收敛为三种合法状态；无法识别的取值按 pending 处理，避免误显示为已完成。 */    fun normalizeStatus(raw: String): String = when (raw.trim().lowercase()) {
         IN_PROGRESS -> IN_PROGRESS
         COMPLETED -> COMPLETED
         else -> PENDING

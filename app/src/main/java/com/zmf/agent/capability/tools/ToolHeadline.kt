@@ -76,6 +76,7 @@ private val TOOL_VERBS = mapOf(
     "read_image" to "查看图片",
     "generate_image" to "生成图片",
     "context_status" to "查看上下文水位",
+    "context_recall" to "检索上下文事件",
     "screenshot" to "截取屏幕"
 )
 

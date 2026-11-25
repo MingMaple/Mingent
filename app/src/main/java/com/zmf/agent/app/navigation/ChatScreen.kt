@@ -2,30 +2,24 @@ package com.zmf.agent.app.navigation
 
 import android.app.Activity
 import android.content.Intent
-import android.os.Build
 import android.provider.DocumentsContract
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.isImeVisible
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.zmf.agent.capability.subagent.SubAgentRegistry
 import com.zmf.agent.core.model.SharePayload
@@ -153,26 +147,39 @@ fun ChatScreen(
         }
     }
 
-    val lastMessage = viewModel.messages.lastOrNull()
+    // 消息条数：本页从 messages 中唯一需要订阅的状态。
+    //
+    // SnapshotStateList 的 size 与 get() 记在同一份状态记录上：流式期间每次替换末条消息，
+    // 所有读过这张表的组合都会失效。此前这里直接读 lastOrNull()，又把这条消息实例当作
+    // statusSteps 的失效键，等于把「一条消息在变」放大成「整个 ChatScreen 每帧重组」。
+    // 收口成 derivedStateOf 后，依赖仍随每次写入失效，但重算只是一次 O(1) 的 size；
+    // 值不变就不通知下游，于是 ChatScreen 只在条数真的增减时重组。
+    val messageCount by remember(viewModel) {
+        derivedStateOf { viewModel.messages.size }
+    }
     // 一个回合指一次提问到下一条提问之间的区间，含中间的工具结果消息。
     // ChatItem 只持有下标（UserItem 另持消息引用，不复制正文），条目结构因此只随「消息条数」变化：
     // 流式逐 token 改写末条内容时无需重建列表，正文由各行按索引读取最新消息自行刷新。
     // 原先以末条消息实例为键，流式每个 token 都会重扫全量消息并重建整个列表。
-    val items = remember(viewModel.currentSessionId, viewModel.messages.size) {
+    val items = remember(viewModel.currentSessionId, messageCount) {
         buildChatItems(viewModel.messages)
     }
 
     // 状态行的轮数与步数在 ViewModel 中为计算属性：轮数需遍历全部消息，步数需遍历会话表。
     // 轮数只看每条消息的 role / programmatic / origin，三者都不会在流式途中改写，按条数缓存即可。
-    // 步数还需随本轮 stats.steps 变化，且回合收尾的 commitSteps 会改写会话记录（不改变消息条数），
-    // 因此仍保留末条消息实例这一项作为兜底失效条件。
-    val statusRounds = remember(viewModel.currentSessionId, viewModel.messages.size) {
+    val statusRounds = remember(viewModel.currentSessionId, messageCount) {
         viewModel.statusRounds
     }
+    // 步数 = 会话累计 + 本次回复已跑步数，只随三件事变化：
+    //   · 本次回复步数（stats.steps）：noteRound 每轮递增、beginTurn 归零；
+    //   · 会话累计（commitSteps）：收尾是「累计 +Δ、本次清零」，两段之和恰好不变，
+    //     所以它不需要自己的失效键——改前拿末条消息实例兜底，实际靠的也是
+    //     writeTurnUsage 替换末条元素顺带触发的那一次重算，与步数本身无关；
+    //   · 切换会话：由 currentSessionId 覆盖。
+    // 条数仍保留为键：追加消息时重读一次可忽略，也让「回合结构变了」始终有一次兜底。
     val statusSteps = remember(
         viewModel.currentSessionId,
-        viewModel.messages.size,
-        lastMessage,
+        messageCount,
         viewModel.stats.steps
     ) {
         viewModel.statusSteps
@@ -185,27 +192,10 @@ fun ChatScreen(
         viewModel.currentWorkspaceRoot()
     }
 
-    val density = LocalDensity.current
-    // 输入法占用的高度：整屏唯一的 IME 占位由此产生，其他位置不得使用固定 IME 高度。
-    // 窗口采用 adjustNothing 与 edgeToEdge，系统不会缩小窗口，也不会消耗 ime inset，
-    // 因此此处读取的是键盘实际遮挡的高度。
-    val imeBottomDp = with(density) { WindowInsets.ime.getBottom(this).toDp() }
-    // Android 11 起系统按动画逐帧上报 ime inset：直接跟随该值，输入框上移与键盘上滑属于同一段运动，
-    // 不滞后也不提前。更早的系统仅在结束时提供一次终值，相当于瞬移，因此改用 tween 过渡；
-    // 两条路径互斥，同时启用会先由 tween 驱动，随后被真实值修正。
-    // 抽屉展开时，键盘由抽屉内的搜索框持有：主页输入区不应再计入这份 IME 高度，
-    // 否则抽屉内的搜索框弹出键盘时，背后的主页输入框会随之上移（adjustNothing 与全局 IME inset 的联动结果）。
-    val imePad = if (ui.drawerOpen.value) {
-        0.dp
-    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        imeBottomDp
-    } else {
-        animateDpAsState(
-            targetValue = imeBottomDp,
-            animationSpec = tween(durationMillis = 240),
-            label = "imeBottomPadding"
-        ).value
-    }
+    // 输入法占位不在这里算：`WindowInsets.ime` 是快照状态，键盘动画期间逐帧变化，
+    // 在组合期取它的高度（getBottom）会让本页组合随动画逐帧失效——那是弹收键盘掉帧的主因。
+    // 占位改由 ChatMainContent 在测量阶段施加（Modifier.windowInsetsPadding，见 imeBottomPlacement），
+    // 值仍逐帧更新，但只触发重排。此处只保留一个布尔：它只在键盘真正显隐时翻转，不会逐帧失效。
     val imeVisible = WindowInsets.isImeVisible
 
     /**
@@ -254,6 +244,19 @@ fun ChatScreen(
         }
     }
 
+    // 选文件回调按「键盘是否可见」记忆：不记忆时每次重组都会产生一个新的 lambda 实例，
+    // 强跳过（Kotlin 2.0 起默认）会因「参数引用不同」判定 ChatComposerArea 不可跳过——
+    // 即便其余参数一个都没变。lambda 里唯一随组合变化的捕获值就是 imeVisible，
+    // 其余（ViewModel、Context、选择器）在整个页面生命周期内不变，故以它为键即可；
+    // imeVisible 只在键盘真正显隐时翻转，因此这里最多每次开合重建一次，而不是每帧一次。
+    val onPickFile: () -> Unit = remember(imeVisible) { { openFilePicker() } }
+    // 同一条规则：这两个回调只转发给系统选择器，捕获值（launcher）在页面生命周期内不变，
+    // 记忆下来后 ChatShell 子树在一次无参数变化的重组中可以被整体跳过。
+    val onLogLaunch: (String) -> Unit = remember(logLauncher) { { name -> logLauncher.launch(name) } }
+    val onImportLaunch: () -> Unit = remember(importLauncher) {
+        { importLauncher.launch(arrayOf("application/zip", "application/octet-stream")) }
+    }
+
     // 全部副作用：通知进入会话、分享受理、前后台持久化、小窗桥接、抽屉收起键盘、计划跳转与链接路由
     ChatAppEffects(
         viewModel = viewModel,
@@ -284,7 +287,6 @@ fun ChatScreen(
         statusRounds = statusRounds,
         statusSteps = statusSteps,
         subAgentEntries = subAgentEntries,
-        imePad = imePad,
         imeVisible = imeVisible,
         themeMode = themeMode,
         onThemeModeChange = onThemeModeChange,
@@ -292,11 +294,9 @@ fun ChatScreen(
         onBaseFontSpChange = onBaseFontSpChange,
         textMode = textMode,
         onTextModeChange = onTextModeChange,
-        onPickFile = { openFilePicker() },
-        onLogLaunch = { name -> logLauncher.launch(name) },
-        onImportLaunch = {
-            importLauncher.launch(arrayOf("application/zip", "application/octet-stream"))
-        }
+        onPickFile = onPickFile,
+        onLogLaunch = onLogLaunch,
+        onImportLaunch = onImportLaunch
     )
 
     // 六个模态框：新建工作区 / 导出选项 / 导入确认 / 导入结果 / 清单全表 / 回滚确认

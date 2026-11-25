@@ -184,8 +184,12 @@ fun TextSelectionOverlay(
                     // 整页一个选区：正文与思考过程共享同一套选择手柄与复制菜单
                     SelectionContainer {
                         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                            // 必须铺满行宽：Text 在 Column 内按文字收缩，短行文本（数字列表、单句）
+                            // 的文本节点只有几十像素宽。长按落在该窄条之外就不算按在文本上，
+                            // 系统选区不启动，表现为「长按正文不出复制栏」。铺满后整行均可长按。
                             Text(
                                 text = shownText,
+                                modifier = Modifier.fillMaxWidth(),
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 13.sp,
                                 lineHeight = 21.sp,
@@ -202,6 +206,7 @@ fun TextSelectionOverlay(
                                 }
                                 Text(
                                     text = shownReasoning,
+                                    modifier = Modifier.fillMaxWidth(),
                                     fontFamily = FontFamily.Monospace,
                                     fontSize = 13.sp,
                                     lineHeight = 21.sp,

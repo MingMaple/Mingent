@@ -1,5 +1,4 @@
 package com.zmf.agent.capability.tools.agent.subagent
-import com.zmf.agent.core.llm.ApiDefaults
 
 import com.zmf.agent.capability.subagent.SubAgentDeps
 import com.zmf.agent.capability.subagent.SubAgentRunner
@@ -8,6 +7,7 @@ import com.zmf.agent.capability.tools.Tool
 import com.zmf.agent.capability.tools.ToolContext
 import com.zmf.agent.capability.tools.ToolResult
 import org.json.JSONObject
+import com.zmf.agent.infra.llm.ProviderCatalog
 
 /**
  * subagent 工具：将一段可独立执行的任务交给子智能体，并获取其结论。
@@ -86,9 +86,9 @@ class TaskTool : Tool {
         // 三个覆盖项：未传或传 null 一律视为 null（即继承父会话），不做猜测性兜底
         val thinking = optBooleanOrNull(args, "thinking")
         val effort = optTextOrNull(args, "thinking_effort")
-        if (effort != null && !ApiDefaults.EFFORTS.contains(effort)) {
+        if (effort != null && !ProviderCatalog.VALID_EFFORTS.contains(effort)) {
             return ToolResult.Error(
-                "[E_INVALID] thinking_effort 只能取 " + ApiDefaults.EFFORTS.joinToString("、") + "；改正后重试"
+                "[E_INVALID] thinking_effort 只能取 " + ProviderCatalog.VALID_EFFORTS.joinToString("、") + "；改正后重试"
             )
         }
         val model = optTextOrNull(args, "model")
@@ -132,3 +132,4 @@ class TaskTool : Tool {
         return args.getString(key).trim().takeIf { it.isNotEmpty() }
     }
 }
+

@@ -4,7 +4,7 @@ from pathlib import Path
 
 from .decay import node_kind_for, variables_for
 from .settings import CO_RETRIEVAL_INC, RETRIEVAL_SWEEP, SCHEMA_VERSION, STORAGE_INC
-from .text import event_sort_key, index_tokens, json_list, now_iso, parse_list, tokenize
+from .text import event_sort_key, index_tokens, json_list, now_iso, parse_list
 from .vector import embed_missing
 
 

@@ -38,7 +38,12 @@ internal object SafeDelete {
         return Result(true, complete, stats)
     }
 
-    private fun deleteRecursive(file: File, stats: Stats): Boolean {
+    private fun deleteRecursive(file: File, stats: Stats, depth: Int = 0): Boolean {
+        if (depth > MAX_DEPTH) {
+            // 超限计为失败，不静默跳过：调用方据 failed 说明「另有 N 项未能删除」，不会误报完成
+            stats.failed++
+            return false
+        }
         // 先判软链接：目录软链在 isDirectory 上会被解析成 true，跟随进入会删除链接目标
         val symlink = PathGate.isSymlink(file)
         if (!symlink && file.isDirectory) {
@@ -46,7 +51,7 @@ internal object SafeDelete {
             var all = true
             if (children != null) {
                 for (child in children) {
-                    if (!deleteRecursive(child, stats)) all = false
+                    if (!deleteRecursive(child, stats, depth + 1)) all = false
                 }
             }
             // 目录本身删除失败（非空或权限不足）也要计数，以便回执说明残留原因
@@ -59,7 +64,8 @@ internal object SafeDelete {
             return all
         }
 
-        val size = runCatching { file.length() }.getOrDefault(0L)
+        // 软链接只删链接本身：length() 跟随链接，计进「释放字节」会把目标文件的大小算成本次释放
+        val size = if (symlink) 0L else runCatching { file.length() }.getOrDefault(0L)
         return if (file.delete()) {
             stats.files++
             stats.bytes += size
@@ -73,4 +79,12 @@ internal object SafeDelete {
     /** 软链接目标可能已断开，`exists()` 会返回 false，但链接本身仍存在，必须单独判定一次。 */
     private fun existsNoFollow(file: File): Boolean =
         file.exists() || PathGate.isSymlink(file)
+
+    /**
+     * 递归深度上限：与 `delete_file` 的统计上限同源。
+     *
+     * 深层目录树在递归实现下会走到栈上限，而真实场景里超过这个深度的目录不是正常工程结构；
+     * 超限按「删不掉」处理，回执里如实说明，不做静默跳过。
+     */
+    private const val MAX_DEPTH = 64
 }

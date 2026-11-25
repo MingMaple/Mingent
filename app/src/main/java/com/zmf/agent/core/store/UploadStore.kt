@@ -158,59 +158,40 @@ object UploadStore {
         }
     }
 
-    // ---- 未引用附件：统计与清理 ----
+    // ---- 未引用附件：清单与统计 ----
 
     /**
-     * 只统计、不删：当前工作区 uploads/ 里没有被 [sessions] 引用的文件数与占用字节。
+     * 当前工作区 uploads/ 里没有被 [sessions] 引用的文件清单。
      *
-     * [context] 暂未使用，保留是为了与 [import] / [importImage] 保持一致调用方式：
-     * 后续若需在日志中携带上下文信息，无需修改全部调用点。
-     */
-    fun orphanReport(context: Context, sessions: List<ChatSession>, workspaceRoot: File): Pair<Int, Long> =
-        survey(sessions, workspaceRoot, delete = false)
-
-    /**
-     * 删掉当前工作区 uploads/ 里没有被 [sessions] 引用的文件，返回 删除文件数 / 字节数。
+     * 本对象只负责「谁没被引用」，不执行删除或搬运：清理动作要把整批文件移入回收站，
+     * 而 [com.zmf.agent.capability.tools.file.support.TrashStore] 在 capability 层，
+     * core 不得反向依赖；编排放 feature 层（`ComposerState`）。
      *
      * 只扫 [workspaceRoot] 一个目录：图片路径是工作区相对的，把几个工作区的 uploads 混在一起
      * 判断「谁引用谁」会误删；调用方负责只传这个工作区（以及未分类）的会话。
      */
-    fun cleanOrphans(context: Context, sessions: List<ChatSession>, workspaceRoot: File): Pair<Int, Long> =
-        survey(sessions, workspaceRoot, delete = true)
+    fun orphanFiles(sessions: List<ChatSession>, workspaceRoot: File): List<File> {
+        val files = File(workspaceRoot, DIR).listFiles() ?: return emptyList()
+        val referenced = referencedPaths(sessions)
+        val out = ArrayList<File>()
+        for (file in files) {
+            if (!file.isFile) continue
+            if (referenced.contains(DIR + "/" + file.name)) continue
+            out += file
+        }
+        return out
+    }
 
     /**
-     * 删除会话后清理其引用的图片：同一工作区中没有其他会话引用时才执行删除。
+     * 只统计、不删：未被 [sessions] 引用的文件数与占用字节。
      *
-     * 仅识别该会话 images 中的路径（该字段记录的是 [importImage] 写入 uploads/ 的图片）；
-     * 普通附件只出现在正文中，判定不可靠，统一交由「清理未引用附件」处理。
+     * [context] 暂未使用，保留是为了与 [import] / [importImage] 保持一致调用方式。
      */
-    fun cleanSessionImages(
-        removed: ChatSession,
-        remaining: List<ChatSession>,
-        workspaceRoot: File
-    ): Pair<Int, Long> {
-        val dir = File(workspaceRoot, DIR)
-        val keep = referencedPaths(remaining)
-        var count = 0
-        var bytes = 0L
-        for (raw in removed.messages.flatMap { it.images }.distinct()) {
-            val rel = normalize(raw)
-            if (keep.contains(rel)) continue
-            // 仅识别 uploads/ 目录内的文件：路径不在该目录（旧数据或跨工作区）一律不处理
-            val name = rel.substringAfterLast('/')
-            if (name.isEmpty() || rel != DIR + "/" + name) continue
-            val file = File(dir, name)
-            if (!file.isFile) continue
-            val size = file.length()
-            if (!file.delete()) {
-                FileLog.log(TAG, "删除会话后清理图片失败：" + rel)
-                continue
-            }
-            count++
-            bytes += size
-        }
-        FileLog.log(TAG, "会话 " + removed.id + " 删除后清理图片 " + count + " 个 / " + bytes + " 字节")
-        return count to bytes
+    fun orphanReport(context: Context, sessions: List<ChatSession>, workspaceRoot: File): Pair<Int, Long> {
+        val orphans = orphanFiles(sessions, workspaceRoot)
+        val bytes = orphans.sumOf { runCatching { it.length() }.getOrDefault(0L) }
+        FileLog.log(TAG, "未引用附件统计：" + orphans.size + " 个 / " + bytes + " 字节")
+        return orphans.size to bytes
     }
 
     /** 附件目录总占用（字节）：设置页「附件占用」用，含已引用与未引用的全部文件。 */
@@ -219,31 +200,6 @@ object UploadStore {
         var total = 0L
         for (file in files) if (file.isFile) total += file.length()
         return total
-    }
-
-    /** 统计与清理共用的实现：delete = false 只数，true 才真删。 */
-    private fun survey(sessions: List<ChatSession>, workspaceRoot: File, delete: Boolean): Pair<Int, Long> {
-        val files = File(workspaceRoot, DIR).listFiles() ?: return 0 to 0L
-        val referenced = referencedPaths(sessions)
-        var count = 0
-        var bytes = 0L
-        for (file in files) {
-            if (!file.isFile) continue
-            val rel = DIR + "/" + file.name
-            if (referenced.contains(rel)) continue
-            val size = file.length()
-            if (delete && !file.delete()) {
-                FileLog.log(TAG, "未引用附件删除失败：" + rel)
-                continue
-            }
-            count++
-            bytes += size
-        }
-        FileLog.log(
-            TAG,
-            (if (delete) "清理未引用附件：" else "未引用附件统计：") + count + " 个 / " + bytes + " 字节"
-        )
-        return count to bytes
     }
 
     /**

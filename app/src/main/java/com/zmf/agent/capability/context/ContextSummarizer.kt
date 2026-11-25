@@ -1,5 +1,4 @@
 package com.zmf.agent.capability.context
-import com.zmf.agent.core.llm.ApiDefaults
 
 import com.zmf.agent.infra.llm.ChatRequest
 import com.zmf.agent.infra.llm.LlmEvent
@@ -11,6 +10,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.withTimeout
+import com.zmf.agent.infra.llm.ProviderCatalog
 
 /**
  * 上下文摘要器：把「较早的一段对话」压成一份检查点（checkpoint）。
@@ -51,9 +51,10 @@ object ContextSummarizer {
     /**
      * 摘要输出上限（token）：min(65536, 窗口的 2%)。
      *
-     * 窗口取 [ApiDefaults.CONTEXT_WINDOW]（全 App 只有一个口径），换更小的模型时它跟着变小。
+     * 窗口由调用方按当前模型传入（`ProviderCatalog.contextWindowOf`）；未传时按兜底窗口计算，
+     * 因此换更小的模型时上限跟着变小。
      */
-    fun maxOutputTokens(windowTokens: Int = ApiDefaults.CONTEXT_WINDOW): Int {
+    fun maxOutputTokens(windowTokens: Int = ProviderCatalog.DEFAULT_CONTEXT_WINDOW): Int {
         val byWindow = (windowTokens.coerceAtLeast(1) * SUMMARY_WINDOW_RATIO).toInt()
         return minOf(DSH_DEFAULT_MAX_TOKENS, byWindow.coerceAtLeast(1))
     }
@@ -220,3 +221,4 @@ object ContextSummarizer {
         5. 不要提到「压缩」「检查点生成」这件事本身，也不要调用任何工具，只输出检查点正文。
     """.trimIndent()
 }
+

@@ -261,7 +261,6 @@ def main(argv=None):
     if args.cmd in ("capabilities", "describe"):
         # 纯自描述：**没有数据根也必须能回答** —— 壳/插件/Agent 在配置数据根之前
         # 就得先知道内核能做什么、每个命令要什么参数。
-        from .commands import cmd_capabilities, cmd_describe
         return (cmd_capabilities if args.cmd == "capabilities" else cmd_describe)(args, None)
     root, source = resolve_data_root(getattr(args, "data_root", None))
     if root is None and args.cmd == "selftest":
@@ -278,7 +277,6 @@ def main(argv=None):
         "rebuild": cmd_rebuild, "status": cmd_status, "export": cmd_export,
         "doctor": cmd_doctor, "verify": cmd_verify, "selftest": cmd_selftest,
         "serve": cmd_serve, "import": cmd_import,
-        "capabilities": cmd_capabilities, "describe": cmd_describe,
         "forget": cmd_forget, "bin": cmd_bin, "restore": cmd_restore, "purge": cmd_purge,
     }
     handler = handlers.get(args.cmd)

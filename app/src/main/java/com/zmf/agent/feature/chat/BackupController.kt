@@ -9,7 +9,6 @@ import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.infra.backup.BackupArchive
 import com.zmf.agent.infra.backup.BackupManifest
 import com.zmf.agent.infra.backup.BackupOptions
-import com.zmf.agent.infra.backup.ImportReport
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
@@ -40,10 +39,6 @@ class BackupController(private val appContext: Context) {
 
     /** 导入前的清单摘要；非空时界面弹确认框。 */
     var pendingManifest by mutableStateOf<BackupManifest?>(null)
-        private set
-
-    /** 导入结果；非空时界面弹报告。 */
-    var importReport by mutableStateOf<ImportReport?>(null)
         private set
 
     /**
@@ -131,17 +126,13 @@ class BackupController(private val appContext: Context) {
         pendingManifest = null
     }
 
-    /** 关掉导入结果报告；报告本身是界面状态，关掉不影响已导入的数据。 */
-    fun dismissImportReport() {
-        importReport = null
-    }
-
     /** 开始导入备份文件；[backupBusy] 期间重复调用会被忽略。 */
     fun importData(uri: Uri, scope: CoroutineScope) {
         if (backupBusy) return
         pendingManifest = null
         backupBusy = true
         backupStatus = "准备导入…"
+        backupNotice = null
         scope.launch {
             val result = BackupArchive.import(appContext, uri) { percent, stage ->
                 backupStatus = stage + " " + percent + "%"
@@ -150,7 +141,28 @@ class BackupController(private val appContext: Context) {
             backupStatus = null
             result.fold(
                 onSuccess = { report ->
-                    importReport = report
+                    val summary = BackupArchive.summaryOfInstalled(appContext)
+                    val skipped = report.skipped.size
+                    val failed = report.failed.size
+                    backupNotice = buildString {
+                        append("导入成功：").append(summary)
+                        // 三类可选项不一定在包里：勾了才有，且终端可能是「脚本」而非「已装环境」。
+                        // 只看 report.restored：导入按包内 sections 走，与当前勾选状态无关，
+                        // 读配置会把这次没导入的项也算进来；未勾选时什么都不追加。
+                        // 三项按实际恢复到的追加，与前面的数量项并列：勾了几项就报几项。
+                        if (report.restored.any { it.startsWith("终端环境") }) append("、Ubuntu 环境")
+                        if (report.restored.any { it.startsWith("记忆数据") }) append("、记忆数据")
+                        if (report.restored.any { it.startsWith("日志 logs/") }) append("、日志")
+                        append("。")
+                        // 只写实际发生的项：没有任何跳过或失败时不出现「跳过 0 项」
+                        when {
+                            skipped > 0 && failed > 0 ->
+                                append("跳过 ").append(skipped).append(" 项，").append(failed).append(" 项未恢复。")
+                            skipped > 0 -> append("跳过 ").append(skipped).append(" 项。")
+                            failed > 0 -> append(failed).append(" 项未恢复。")
+                        }
+                        append("重启应用后生效。")
+                    }
                     needsRestart = true
                     FileLog.log(
                         "backup",
@@ -159,7 +171,7 @@ class BackupController(private val appContext: Context) {
                     )
                 },
                 onFailure = { e ->
-                    // 导入失败也显示在数据页那一行（报告对话框之外仍可看到前一句）
+                    // 与成功结果同占数据页底部那一行，不另开弹窗
                     backupNotice = "导入失败，请重试；如仍失败，请换一份备份文件。"
                     FileLog.log("backup", "导入失败：" + e)
                 }

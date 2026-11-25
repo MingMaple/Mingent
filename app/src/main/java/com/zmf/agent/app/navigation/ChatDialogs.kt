@@ -20,7 +20,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -79,6 +78,31 @@ internal fun ChatDialogs(
                     // 目录不可用（未授权、已被删除或不可写）：提示用户，避免误认为创建成功
                     NoticeCenter.error("目录不可用，请另选一个")
                 }
+            }
+        )
+    }
+
+    // 缺件拦截：有图片在工作区中缺失或被替换时先问用户，不静默改写请求前缀
+    viewModel.missingImagesRequest?.let { request ->
+        AlertDialog(
+            onDismissRequest = { viewModel.cancelMissingImages() },
+            title = { Text("图片不可用", fontSize = 17.sp) },
+            text = {
+                Text(
+                    text = "以下图片在工作区中已缺失或已被替换：\n" +
+                        request.names.joinToString("\n") +
+                        "\n\n可以只跳过这几张，其余内容照常发送。",
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { viewModel.skipMissingImagesAndContinue() }) {
+                    Text("这一张不发、其余继续")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.cancelMissingImages() }) { Text("取消") }
             }
         )
     }
@@ -238,7 +262,7 @@ internal fun ChatDialogs(
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
             )
             Text(
-                text = "包含内容：" + manifest.sections.joinToString("、"),
+                text = "包含内容：" + manifest.sections.joinToString("、") { sectionLabel(it) },
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
             )
@@ -271,57 +295,6 @@ internal fun ChatDialogs(
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = UiColors.accentFg
-                )
-            }
-        }
-    }
-
-    // 导入结果：逐条列出成功、跳过与失败项，不静默忽略错误
-    viewModel.importReport?.let { report ->
-        MinimalDialog(onDismiss = { viewModel.dismissImportReport() }) {
-            Text(
-                text = "导入完成",
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-            Spacer(Modifier.height(8.dp))
-            if (report.restored.isNotEmpty()) {
-                Text(
-                    text = "以下内容已恢复：" + report.restored.joinToString("、"),
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
-                )
-            }
-            if (report.skipped.isNotEmpty()) {
-                Text(
-                    text = "以下条目已跳过：" + report.skipped.joinToString("、"),
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
-                )
-            }
-            if (report.failed.isNotEmpty()) {
-                Text(
-                    text = "以下条目未能恢复：" + report.failed.joinToString("、"),
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.error
-                )
-            }
-            Spacer(Modifier.height(8.dp))
-            Text(
-                text = "重启应用后全部生效。",
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
-            )
-            Spacer(Modifier.height(10.dp))
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                Text(
-                    text = "确定",
-                    modifier = Modifier
-                        .clickable { viewModel.dismissImportReport() }
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    fontSize = 14.sp,
                     color = UiColors.accentFg
                 )
             }
@@ -396,4 +369,23 @@ internal fun ChatDialogs(
             }
         )
     }
+}
+
+/**
+ * 备份段名 → 中文标签。
+ *
+ * 段名是 zip 内的结构标识（见 `BackupArchive` 的 `addSection`），直接给用户看无法理解；
+ * 未知段名原样返回，避免新增段时这里静默丢字。
+ */
+private fun sectionLabel(section: String): String = when (section) {
+    "data" -> "应用数据"
+    "sessions" -> "会话记录"
+    "skills" -> "技能"
+    "memory" -> "记忆数据"
+    "prefs" -> "设置"
+    "workspace" -> "工作区文件"
+    "workspaces" -> "自建工作区"
+    "logs" -> "日志"
+    "terminal" -> "Ubuntu 环境"
+    else -> section
 }

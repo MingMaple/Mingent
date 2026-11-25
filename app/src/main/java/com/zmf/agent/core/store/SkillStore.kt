@@ -1,4 +1,4 @@
-package com.zmf.agent.capability.skill
+package com.zmf.agent.core.store
 
 import android.content.Context
 import android.net.Uri

@@ -1,6 +1,7 @@
 package com.zmf.agent.capability.mcp
 
 import com.zmf.agent.core.model.PermissionLevel
+import com.zmf.agent.core.store.McpServer
 import com.zmf.agent.capability.tools.Tool
 import com.zmf.agent.capability.tools.ToolContext
 import com.zmf.agent.capability.tools.ToolResult

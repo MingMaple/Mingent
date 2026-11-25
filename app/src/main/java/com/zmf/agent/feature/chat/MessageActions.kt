@@ -35,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -60,7 +61,7 @@ import kotlin.math.roundToInt
 data class MenuAction(val label: String, val onClick: () -> Unit)
 
 /** 气泡尾部按钮的种类：图标、点击后做什么都由这一处决定。 */
-enum class TailIcon { COPY, SELECT_TEXT, FORK, ROLLBACK, USAGE }
+enum class TailIcon { COPY, SELECT_TEXT, FORK, ROLLBACK, USAGE, SPEAK }
 
 /**
  * 气泡尾部那一行：图标按钮 + 时间。
@@ -106,7 +107,13 @@ fun MessageTailRow(
                     },
                 contentAlignment = Alignment.Center
             ) {
-                TailGlyph(kind = kind, tint = secondary, iconSize = 15.dp)
+                // 喇叭单独放一档：它是这一行里唯一的「听」入口，需要比同排图标更醒目；
+                // 只改图标本身的绘制尺寸，按钮热区仍是上面的 30dp，点按面积与其余图标一致。
+                TailGlyph(
+                    kind = kind,
+                    tint = secondary,
+                    iconSize = if (kind == TailIcon.SPEAK) 17.dp else 15.dp
+                )
             }
         }
         Spacer(Modifier.width(6.dp))
@@ -125,7 +132,7 @@ private fun TailGlyph(kind: TailIcon, tint: Color, iconSize: Dp) {
         TailIcon.USAGE -> CylinderGlyph(tint = tint, iconSize = iconSize)
         // 复制与代码块工具条共用同一份路径（见 CopyGlyph），不在此处另行描摹
         TailIcon.COPY -> CopyGlyph(tint = tint, iconSize = iconSize)
-        TailIcon.SELECT_TEXT, TailIcon.FORK, TailIcon.ROLLBACK -> UnitGlyph(iconSize = iconSize) {
+        TailIcon.SELECT_TEXT, TailIcon.FORK, TailIcon.ROLLBACK, TailIcon.SPEAK -> UnitGlyph(iconSize = iconSize) {
             val line = 1.4f
             val stroke = Stroke(width = line, cap = StrokeCap.Round, join = StrokeJoin.Round)
             when (kind) {
@@ -143,6 +150,33 @@ private fun TailGlyph(kind: TailIcon, tint: Color, iconSize: Dp) {
                     drawLine(tint, Offset(9.0f, 9.0f), Offset(12.8f, 13.2f), line, StrokeCap.Round)
                     drawCircle(tint, radius = 1.7f, center = Offset(14.3f, 3.9f), style = stroke)
                     drawCircle(tint, radius = 1.7f, center = Offset(14.3f, 14.1f), style = stroke)
+                }
+                TailIcon.SPEAK -> {
+                    // 矩形喇叭体 + 两道向右的声波弧：读书面回复的入口，与其余手绘图标同为 18×18 坐标、1.4 线宽
+                    drawRect(
+                        color = tint,
+                        topLeft = Offset(5.6f, 6.8f),
+                        size = Size(3.2f, 4.4f),
+                        style = stroke
+                    )
+                    drawArc(
+                        color = tint,
+                        startAngle = -50f,
+                        sweepAngle = 100f,
+                        useCenter = false,
+                        topLeft = Offset(6.8f, 7.0f),
+                        size = Size(4.0f, 4.0f),
+                        style = stroke
+                    )
+                    drawArc(
+                        color = tint,
+                        startAngle = -50f,
+                        sweepAngle = 100f,
+                        useCenter = false,
+                        topLeft = Offset(5.2f, 5.4f),
+                        size = Size(7.2f, 7.2f),
+                        style = stroke
+                    )
                 }
                 else -> {
                     // 向左回头的箭头：回到这条提问之前

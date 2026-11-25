@@ -1,6 +1,6 @@
 package com.zmf.agent.capability.tools.skill.skill_save
 
-import com.zmf.agent.capability.skill.SkillStore
+import com.zmf.agent.core.store.SkillStore
 import com.zmf.agent.capability.tools.Tool
 import com.zmf.agent.capability.tools.ToolContext
 import com.zmf.agent.capability.tools.ToolResult

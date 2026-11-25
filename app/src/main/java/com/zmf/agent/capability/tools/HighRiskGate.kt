@@ -63,7 +63,12 @@ object HighRiskGate {
         val hostFile: File? = null
     )
 
-    /** 一次判定的结论：[message] 是可直接交给模型的拒绝文案（放行时为 null），[token] 只在 CONFIRM 档签发。 */
+    /**
+     * 一次判定的结论。
+     *
+     * [message] 是可直接交给模型的文案：**拒绝时必有**（含可执行的下一步，需要授权时带当次新码），
+     * 放行时是一句状态说明（调用方只在拒绝分支展示它）。
+     */
     data class Decision(
         val allowed: Boolean,
         val risk: Risk,
@@ -1230,7 +1235,9 @@ object HighRiskGate {
 
         if (approval == Approval.OK) {
             audit(ctx, "approve", tool, op, confirms.first().rule, summary, null, "token-ok")
-            return Decision(true, Risk.CONFIRM, rule = confirms.first().rule, coverage = coverage)
+            // 批准后的结论同样带文案：确认档不允许出现「没有话可说」的判定，
+            // 否则调用方只能自己编一句兜底，而历史缺陷正是从这种兜底里产生的
+            return Decision(true, Risk.CONFIRM, APPROVED_TEXT, confirms.first().rule, coverage = coverage)
         }
 
         val token = issue(ctx.sessionId, fingerprint, tool, op, summary)
@@ -1345,6 +1352,9 @@ object HighRiskGate {
     }
 
     // 文案
+
+    /** 确认档被批准后的结论文案：拒绝分支不会展示它，但它保证「每条判定都有话说」。 */
+    private const val APPROVED_TEXT = "已由用户发送的授权码批准，本次操作直接执行，执行后不可恢复。"
 
     private fun forbiddenText(rule: String, summary: String): String =
         PREFIX_FORBIDDEN + " " + rule + "（目标：" + summary + "）。" +

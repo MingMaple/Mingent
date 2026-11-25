@@ -1,5 +1,7 @@
 package com.zmf.agent.feature.schedule
 
+import com.zmf.agent.core.store.ScheduleStore
+import com.zmf.agent.core.store.ScheduleTask
 import org.junit.Assert.assertEquals
 import org.junit.Test
 

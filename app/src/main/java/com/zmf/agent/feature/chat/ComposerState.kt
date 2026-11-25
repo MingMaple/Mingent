@@ -8,6 +8,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.ui.text.input.TextFieldValue
+import com.zmf.agent.capability.tools.file.support.TrashStore
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.store.ChatSession
 import com.zmf.agent.core.store.UploadStore
@@ -40,7 +41,7 @@ data class PendingFile(val name: String, val relPath: String)
 class ComposerState(
     private val appContext: Context,
     private val workspaceRoot: () -> File,
-    private val sessionsReferencingUploads: () -> List<ChatSession>,
+    private val sessionsReferencingUploads: () -> List<ChatSession>?,
     private val scope: CoroutineScope,
     private val reportError: (String) -> Unit,
     private val sessionIdOf: () -> String
@@ -224,31 +225,49 @@ class ComposerState(
     }
 
     /** 进入设置页时刷新一次占用：在 IO 中扫描 uploads 目录，返回后仅更新一句文本。 */
-    fun refreshAttachmentUsage() {
-        scope.launch { attachmentUsageText = computeAttachmentUsageText() ?: "统计失败" }
+    fun refreshAttachmentUsage(includeOrphans: Boolean = true) {
+        scope.launch { attachmentUsageText = computeAttachmentUsageText(includeOrphans) ?: "统计失败" }
     }
 
     /**
-     * 清理当前工作区里没有被任何会话引用的附件（设置页「清理未引用附件」）。
+     * 把当前工作区里没有被任何会话引用的附件整批移入回收站（设置页「清理未引用附件」）。
      *
-     * 删除必须在 IO 中执行：uploads 中可能存在数千个小文件；扫描完成后回主线程拼接一句中文供界面显示。
+     * 分层：`UploadStore`（core）只提供未引用清单，本对象（feature）负责编排，
+     * 搬移由 capability 的 `TrashStore` 完成——core 不得反向依赖 capability。
+     * 整批文件共用一条回收站记录，保留 7 天，界面上只提供导出与永久删除。
+     *
+     * 扫描与搬移必须在 IO 中执行：uploads 中可能存在数千个小文件。
      * 会话中的路径均为工作区相对路径，因此仅与「本工作区 + 未分类」的会话比对，其他工作区不计入引用。
      */
-    fun cleanOrphanImages(onDone: (String) -> Unit) {
+    fun moveOrphanImagesToTrash(onDone: (String) -> Unit) {
         scope.launch {
+            // 预热未完成时会返回 null：此时会话正文还没折回内存，引用判定必然把所有附件都算成
+            // 「未引用」。这一条是不可逆的（整批移入回收站，界面只给导出与永久删除），
+            // 所以宁可拒绝执行，也不能照空正文去清。
+            val sessions = sessionsReferencingUploads()
+            if (sessions == null) {
+                onDone("附件引用统计尚未完成，请稍后再试")
+                return@launch
+            }
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    UploadStore.cleanOrphans(appContext, sessionsReferencingUploads(), workspaceRoot())
+                    val files = UploadStore.orphanFiles(sessions, workspaceRoot())
+                    if (files.isEmpty()) {
+                        null
+                    } else {
+                        TrashStore.moveBatchInto(appContext, files, "", "upload")
+                    }
                 }.onFailure {
-                    FileLog.log("upload", "清理未引用附件失败：" + it)
+                    FileLog.log("upload", "未引用附件移入回收站失败：" + it)
                 }.getOrNull()
             }
-            val text = if (result == null) {
-                "清理失败，请查看日志"
-            } else if (result.first == 0) {
-                "没有可清理的附件"
-            } else {
-                "已删除 " + result.first + " 个文件，释放 " + mbText(result.second)
+            val text = when {
+                result == null -> "没有可清理的附件"
+                result.entry == null -> "未能移入回收站，原文件已保留"
+                result.failed > 0 -> "已移入回收站 " + result.moved + " 个文件，" +
+                    result.failed + " 个未能移入（原文件已保留）"
+                else -> "已移入回收站 " + result.moved + " 个文件，约 " +
+                    mbText(result.bytes) + "，保留 7 天"
             }
             // 清理完成后立即重新计算占用，界面数字与磁盘一致
             attachmentUsageText = computeAttachmentUsageText() ?: "统计失败"
@@ -257,20 +276,27 @@ class ComposerState(
         }
     }
 
-    /** 「总占用（未引用 N）」文本；统计失败返回 null，由调用方给出失败提示。 */
-    private suspend fun computeAttachmentUsageText(): String? {
+    /** 「总占用（未引用 N）」文本；[includeOrphans] 为 false 时不统计未引用部分。统计失败返回 null。 */
+    private suspend fun computeAttachmentUsageText(includeOrphans: Boolean = true): String? {
+        // null 表示引用还判不了（预热未完成）：只报总占用，并明确标注未引用部分仍在统计，
+        // 不能把「还没算」显示成「没有未引用」。
+        val sessions = sessionsReferencingUploads()
         val pair = withContext(Dispatchers.IO) {
             runCatching {
                 val root = workspaceRoot()
                 val total = UploadStore.usageBytes(root)
-                val orphans = UploadStore.orphanReport(appContext, sessionsReferencingUploads(), root).second
+                val orphans = if (includeOrphans && sessions != null) {
+                    UploadStore.orphanReport(appContext, sessions, root).second
+                } else {
+                    0L
+                }
                 total to orphans
             }.getOrNull()
         } ?: return null
-        return if (pair.second > 0) {
-            mbText(pair.first) + "（未引用 " + mbText(pair.second) + "）"
-        } else {
-            mbText(pair.first)
+        return when {
+            includeOrphans && sessions == null -> mbText(pair.first) + "（未引用统计中）"
+            includeOrphans && pair.second > 0 -> mbText(pair.first) + "（未引用 " + mbText(pair.second) + "）"
+            else -> mbText(pair.first)
         }
     }
 

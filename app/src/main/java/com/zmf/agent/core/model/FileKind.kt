@@ -4,7 +4,7 @@ package com.zmf.agent.core.model
 enum class FileKind {
     MARKDOWN, TEXT, CODE, PDF, IMAGE, VIDEO, DOCX, OFFICE_OTHER, ARCHIVE, OTHER;
 
-    /** 能否在本应用内渲染；false 的类别只显示元信息与「用其他应用打开」。 */
+    /** 能否在本应用内渲染；false 的类别只显示元信息与顶栏的分享入口。 */
     val previewable: Boolean
         get() = this == MARKDOWN || this == TEXT || this == CODE || this == PDF ||
             this == IMAGE || this == DOCX

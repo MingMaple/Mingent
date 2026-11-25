@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- 预览页「用其他应用打开」的共享范围：只有 cache/preview-out 下的副本，不含文件目录与工作区 -->
+<!-- 预览页「分享」的共享范围：只有 cache/preview-out 下的副本，不含文件目录与工作区 -->
 <paths>
     <cache-path name="preview-out" path="preview-out/" />
 </paths>

@@ -6,6 +6,9 @@ import android.content.Context
 import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,11 +33,16 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.input.pointer.pointerInput
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -70,6 +78,8 @@ import com.zmf.agent.uikit.icons.WrapIcon
 import com.zmf.agent.uikit.theme.UiColors
 import com.zmf.agent.uikit.common.NoticeCenter
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.conflate
 
 /**
  * 轻量 Markdown 渲染：纯 Compose 手写解析，不依赖任何第三方库。
@@ -131,27 +141,47 @@ fun MarkdownText(
      * 否则按钮会被推出气泡外。
      */
     foldToggleInsetX: Dp = 16.dp,
-    foldToggleInsetY: Dp = 12.dp
+    foldToggleInsetY: Dp = 12.dp,
+    /**
+     * 按块双击回调：传入后每个块挂双击手势，参数为该块在块序列中的下标。
+     *
+     * 默认 null：不挂任何手势，长按选字、链接点击与折叠按钮的行为零变化。
+     * 双击只认「按下-抬起且位移未超出手势容差」的两连击：拖动与惯性滑动
+     * 在位移超限的那一刻就取消识别，不会被判成双击（朗读跳段依赖这一保证）。
+     */
+    onBlockDoubleTap: ((Int) -> Unit)? = null
 ) {
-    // 首帧立即解析一次：刚进入屏幕时不能空着等防抖。
-    // 流式逐 token 时 text 每次都变，若每次变化都全文重解析会占满主线程：
-    // 后续变化先记下，80ms 内没有新变化才解析最后那一版；parsedKey 相同则直接跳过。
-    // 这里再套一层进程级 LRU：列表滑出屏幕后 item 会被回收，滑回来 remember 已经没了，
-    // 只靠 remember 的话每次滑回来都要把整段 Markdown 重新切一遍（长对话滚动卡顿的主因）。
+    // 首帧立即解析一次：刚进入屏幕时不能空着等合批。
+    // 流式逐 token 时 text 每次都变，若每次变化都全文重解析会占满主线程；
+    // 此前的「等 80ms 静默再解析」在连续增量下永远等不到静默，只在偶发的长间隔才提交一次，
+    // 表现就是「先出几个字、停住、再整段出现」。改为帧级合批（对齐 DSH 的 notifier：同一帧最多
+    // 发布一次累积状态）：每帧最多解析一次，解析的总是这一帧最新的文本；合批只延迟刷新，不丢文本，
+    // 最后一版一定会在下一帧被处理。这里再套一层进程级 LRU：列表滑出屏幕后 item 会被回收，
+    // 滑回来 remember 已经没了，只靠 remember 的话每次滑回来都要把整段 Markdown 重新切一遍。
     var parsedKey by remember { mutableStateOf(text to keepBlankLines) }
     var blocks by remember { mutableStateOf(parseMarkdownCached(text, keepBlankLines)) }
-    LaunchedEffect(text, keepBlankLines) {
-        val key = text to keepBlankLines
-        if (parsedKey == key) return@LaunchedEffect
-        delay(80)
-        // 防抖期间可能又有新文本进来（本 effect 已被取消），再确认一次才写入
-        if (parsedKey == key) return@LaunchedEffect
-        blocks = parseMarkdownCached(text, keepBlankLines)
-        parsedKey = key
+    val latestText by rememberUpdatedState(text to keepBlankLines)
+    LaunchedEffect(Unit) {
+        snapshotFlow { latestText }
+            // 消费端不重启：解析期间到达的增量只保留最新一版，逐帧推进而不是逐 token 重建
+            .conflate()
+            .collect {
+                if (parsedKey == it) return@collect
+                // 等到下一帧再取值：同一帧内到达的多个增量合并成一次提交
+                withFrameNanos { }
+                val key = latestText
+                if (parsedKey == key) return@collect
+                blocks = parseMarkdownCached(key.first, key.second)
+                parsedKey = key
+            }
     }
     if (foldAt == Dp.Unspecified || foldedHeight == Dp.Unspecified) {
         Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            for (block in blocks) MarkdownBlock(block, fontSize, color, codeBackground)
+            for ((index, block) in blocks.withIndex()) {
+                TappableBlock(index, onBlockDoubleTap) {
+                    MarkdownBlock(block, fontSize, color, codeBackground)
+                }
+            }
         }
         return
     }
@@ -164,7 +194,11 @@ fun MarkdownText(
     Layout(
         modifier = modifier,
         content = {
-            for (block in blocks) MarkdownBlock(block, fontSize, color, codeBackground)
+            for ((index, block) in blocks.withIndex()) {
+                TappableBlock(index, onBlockDoubleTap) {
+                    MarkdownBlock(block, fontSize, color, codeBackground)
+                }
+            }
             // 末尾两个不是正文：遮罩（盖住折叠处最后一行，暗示「下面还有」）与展开 / 收起按钮
             Box(
                 modifier = Modifier
@@ -1124,10 +1158,53 @@ private fun findEmphasisClose(s: String, from: Int, ch: Char, delimLen: Int): In
 
 /* ------------------------------- 块级解析 ------------------------------- */
 
-/** 表格列的对齐方式，来自分隔行里的冒号位置。 */
-private enum class MdAlign { START, CENTER, END }
+/**
+ * 按块包裹双击手势：回调为 null 时不包裹任何内容，也不挂载 `pointerInput` 修饰符，
+ * 调用方的手势行为与启用前完全一致。
+ *
+ * 包裹层仅在回调非空时存在，且不消费单击与长按：子节点的链接点击、代码块横滑
+ * 与外层的选择文本长按均照常生效。拖动与惯性滑动在位移超限时即取消识别，
+ * 不会误触发双击。
+ */
+@Composable
+private fun TappableBlock(
+    index: Int,
+    onDoubleTap: ((Int) -> Unit)?,
+    content: @Composable () -> Unit
+) {
+    // 回调经 rememberUpdatedState 读取：父级每次重组都会新建 lambda，
+    // 若把它放进 pointerInput 的键里，手势状态机将在朗读进度每次刷新时被重置，
+    // 两次点按之间若发生重组，双击将无法被识别。
+    val currentTap by rememberUpdatedState(onDoubleTap)
+    if (onDoubleTap == null) {
+        content()
+    } else {
+        Box(
+            modifier = Modifier.pointerInput(index) {
+                awaitEachGesture {
+                    val down1 = awaitFirstDown(requireUnconsumed = false)
+                    val up1 = waitForUpOrCancellation()
+                    // 返回 null = 抬起前事件被滚动等消费：这是拖动，不是点按
+                    if (up1 == null) return@awaitEachGesture
+                    val down2 = withTimeoutOrNull(viewConfiguration.doubleTapTimeoutMillis * 2L) {
+                        awaitFirstDown(requireUnconsumed = false)
+                    } ?: return@awaitEachGesture
+                    val up2 = waitForUpOrCancellation()
+                    // 同一块内的两次有效点按即跳段：块就是跳转单位，
+                    // 落点在块内的远近不影响语义，因此不再做落点间距校验
+                    if (up2 != null) currentTap?.invoke(index)
+                }
+            }
+        ) {
+            content()
+        }
+    }
+}
 
-private sealed interface MdBlock {
+/** 表格列的对齐方式，来自分隔行里的冒号位置。 */
+internal enum class MdAlign { START, CENTER, END }
+
+internal sealed interface MdBlock {
     data class Paragraph(val content: String) : MdBlock
     data class Heading(val level: Int, val content: String) : MdBlock
     data class ListItem(val marker: String, val content: String, val indent: Int) : MdBlock
@@ -1234,8 +1311,9 @@ private fun parseTableAligns(cells: List<String>): List<MdAlign>? {
  * 容量按条目数设置（长对话单屏十余段，64 条足以覆盖来回滚动），key 使用原文与样式参数，
  * 命中即复用，滑回时不再重新切分与构建 AnnotatedString。
  */
-private val mdBlocksCache = android.util.LruCache<String, List<MdBlock>>(64)
-private val inlineCache = android.util.LruCache<String, AnnotatedString>(128)
+// 懒初始化：JVM 单测直接调用 parseMarkdown 时不能触发 android.util.LruCache 桩的构造
+private val mdBlocksCache by lazy { android.util.LruCache<String, List<MdBlock>>(64) }
+private val inlineCache by lazy { android.util.LruCache<String, AnnotatedString>(128) }
 
 private fun parseMarkdownCached(source: String, keepBlankLines: Boolean): List<MdBlock> {
     // 同一段原文在两种模式下解析结果不同，缓存 key 必须包含模式，否则一种模式会读取另一种模式的结果
@@ -1263,14 +1341,194 @@ private fun inlineAnnotatedCached(
 }
 
 /**
- * 把整段文本切成块。逐行处理，流式输出时没有任何「未完成状态」需要维护：
- * 未闭合的围栏会把剩下的所有行都收进代码块。
+ * 增量 Markdown 解析器。
+ *
+ * 流式回复每帧只在尾部追加文本。除空行去重依赖前一块之外，各块解析互不依赖，
+ * 因此只要找到「追加内容无法再改写的行边界」，边界之前的块整段复用，只重解析边界之后的行。
+ *
+ * 边界规则：
+ *  - 末块仍可能生长（段落、表格、引用、未闭合围栏）→ 复用除末块外的全部块，从末块起始行重解析；
+ *  - 末块已定型且文本以换行结束 → 复用全部块，只重解析末尾空行；
+ *  - 其余（末行还没写完）→ 从末块起始行重解析。
  */
-private fun parseMarkdown(source: String, keepBlankLines: Boolean = false): List<MdBlock> {
-    if (source.isEmpty()) return emptyList()
-    val lines = source.replace("\r\n", "\n").replace('\r', '\n').split('\n')
-    val blocks = ArrayList<MdBlock>(lines.size)
-    var i = 0
+internal class MarkdownParser {
+
+    /** 某个文本前缀的解析快照；多槽位避免「正文与工具输出交替刷新」互相顶掉。 */
+    private class Snapshot(
+        val keepBlankLines: Boolean,
+        val text: String,
+        val lines: List<String>,
+        val blocks: List<MdBlock>,
+        /** 与 [blocks] 一一对应的块起始行。 */
+        val starts: IntArray,
+        /** 下次追加时可从这一行开始重解析。 */
+        val boundary: Int,
+        /** [blocks] 中可复用的前缀块数。 */
+        val reuseBlocks: Int,
+        /** 最后一个非空行块的下标；-1 表示没有。 */
+        val contentIndex: Int,
+        val contentMayGrow: Boolean,
+        /** 最后一个非空行块之前那一块的起始行；-1 表示没有。 */
+        val prevContentStart: Int
+    )
+
+    private val slots = arrayOfNulls<Snapshot>(4)
+
+    @Synchronized
+    fun parse(source: String, keepBlankLines: Boolean): List<MdBlock> {
+        val text = normalizeLineEndings(source)
+        var best: Snapshot? = null
+        for (slot in slots) {
+            if (slot == null || slot.keepBlankLines != keepBlankLines) continue
+            if (slot.text == text) return slot.blocks
+            if (text.startsWith(slot.text) && (best == null || slot.text.length > best.text.length)) best = slot
+        }
+
+        val prev = best
+        val lines: List<String>
+        val reused: List<MdBlock>
+        val from: Int
+        val prior: MdBlock?
+        if (prev == null) {
+            lines = text.split('\n')
+            reused = emptyList()
+            from = 0
+            prior = null
+        } else {
+            // 旧行列表的末行可能被追加内容改写，其余行原样保留，避免整串重新切分
+            val appended = text.substring(prev.text.length)
+            val merged = ArrayList<String>(prev.lines.size + 8)
+            merged.addAll(prev.lines.subList(0, prev.lines.size - 1))
+            merged.addAll((prev.lines.last() + appended).split('\n'))
+            lines = merged
+            reused = prev.blocks.subList(0, prev.reuseBlocks)
+            from = prev.boundary
+            prior = reused.lastOrNull()
+        }
+
+        val tail = parseTail(lines, from, keepBlankLines, prior)
+        val blocks: List<MdBlock>
+        val starts: IntArray
+        if (tail.blocks.isEmpty()) {
+            blocks = reused
+            starts = when {
+                prev == null -> IntArray(0)
+                else -> prev.starts.copyOf(prev.reuseBlocks)
+            }
+        } else {
+            blocks = if (reused.isEmpty()) {
+                tail.blocks
+            } else {
+                ArrayList<MdBlock>(reused.size + tail.blocks.size).apply {
+                    addAll(reused)
+                    addAll(tail.blocks)
+                }
+            }
+            starts = IntArray(reused.size + tail.starts.size) { index ->
+                if (index < reused.size) prev!!.starts[index] else tail.starts[index - reused.size]
+            }
+        }
+
+        val tailContent = lastContentIndex(tail.blocks)
+        val contentIndex: Int
+        val contentMayGrow: Boolean
+        val prevContentStart: Int
+        if (tailContent >= 0) {
+            contentIndex = reused.size + tailContent
+            contentMayGrow = tail.mayGrow[tailContent]
+            prevContentStart = when {
+                tailContent > 0 -> tail.starts[tailContent - 1]
+                reused.isNotEmpty() -> prev!!.starts[reused.size - 1]
+                else -> -1
+            }
+        } else {
+            contentIndex = prev?.contentIndex ?: -1
+            contentMayGrow = prev?.contentMayGrow ?: false
+            prevContentStart = prev?.prevContentStart ?: -1
+        }
+        // 末个非空行块之后的空行不影响它；但空行被写成内容时，可能把前一段「段落」改判为表头。
+        // 只有「末行确实是空行」才能只重解析这一行：形如结束围栏的行单独解析会被当成新的起始围栏。
+        val boundary = when {
+            contentIndex !in blocks.indices -> 0
+            !contentMayGrow && lines.last().isBlank() -> lines.size - 1
+            blocks[contentIndex] is MdBlock.Paragraph && prevContentStart >= 0 -> prevContentStart
+            else -> starts[contentIndex]
+        }
+        val reuseBlocks = countStartsBelow(starts, boundary)
+        remember(
+            Snapshot(
+                keepBlankLines, text, lines, blocks, starts,
+                boundary, reuseBlocks, contentIndex, contentMayGrow, prevContentStart
+            ),
+            prev
+        )
+        return blocks
+    }
+
+    private fun remember(snapshot: Snapshot, prev: Snapshot?) {
+        val old = slots.indexOf(prev)
+        val free = slots.indexOf(null)
+        val index = when {
+            old >= 0 -> old
+            free >= 0 -> free
+            else -> {
+                var victim = 0
+                for (k in 1 until slots.size) {
+                    if (slots[k]!!.text.length < slots[victim]!!.text.length) victim = k
+                }
+                victim
+            }
+        }
+        slots[index] = snapshot
+    }
+}
+
+private class Tail(
+    val blocks: List<MdBlock>,
+    val starts: IntArray,
+    val mayGrow: BooleanArray
+)
+
+private fun lastContentIndex(blocks: List<MdBlock>): Int {
+    for (index in blocks.indices.reversed()) {
+        if (blocks[index] !is MdBlock.Blank) return index
+    }
+    return -1
+}
+
+/** [starts] 升序，返回起始行严格小于 [boundary] 的块数。 */
+private fun countStartsBelow(starts: IntArray, boundary: Int): Int {
+    var low = 0
+    var high = starts.size
+    while (low < high) {
+        val mid = (low + high) ushr 1
+        if (starts[mid] < boundary) low = mid + 1 else high = mid
+    }
+    return low
+}
+
+/**
+ * 从 [from] 行起切片。逐行处理，未闭合的围栏会把剩下的所有行都收进代码块。
+ *
+ * [priorLast] 是复用前缀的最后一块，只用于空行去重（连续空行只留一段留白）。
+ */
+private fun parseTail(
+    lines: List<String>,
+    from: Int,
+    keepBlankLines: Boolean,
+    priorLast: MdBlock?
+): Tail {
+    val blocks = ArrayList<MdBlock>(8)
+    val starts = ArrayList<Int>(8)
+    val grows = ArrayList<Boolean>(8)
+
+    fun add(block: MdBlock, start: Int, mayGrow: Boolean) {
+        blocks.add(block)
+        starts.add(start)
+        grows.add(mayGrow)
+    }
+
+    var i = from
     while (i < lines.size) {
         val raw = lines[i]
         val trimmed = raw.trim()
@@ -1299,7 +1557,8 @@ private fun parseMarkdown(source: String, keepBlankLines: Boolean = false): List
                 j++
             }
             // 只去首尾空行，保留每行前导空格
-            blocks.add(MdBlock.Code(trimBlankEdges(body.toString()), lang))
+            // 未闭合围栏会把后续行继续收进来，属于仍可能生长的末块
+            add(MdBlock.Code(trimBlankEdges(body.toString()), lang), i, mayGrow = !closed)
             i = if (closed) j + 1 else lines.size
             continue
         }
@@ -1307,8 +1566,9 @@ private fun parseMarkdown(source: String, keepBlankLines: Boolean = false): List
         // 2. 空行：默认只作分隔，不产生块（块间距统一由 Column 控制）；
         //    用户气泡打开 keepBlankLines 时留一段空白，连续多个空行也只留一段
         if (trimmed.isEmpty()) {
-            if (keepBlankLines && blocks.isNotEmpty() && blocks.last() !is MdBlock.Blank) {
-                blocks.add(MdBlock.Blank)
+            val last = if (blocks.isNotEmpty()) blocks.last() else priorLast
+            if (keepBlankLines && last != null && last !is MdBlock.Blank) {
+                add(MdBlock.Blank, i, mayGrow = false)
             }
             i++
             continue
@@ -1317,14 +1577,18 @@ private fun parseMarkdown(source: String, keepBlankLines: Boolean = false): List
         // 3. 标题
         val heading = HEADING_REGEX.matchEntire(trimmed)
         if (heading != null) {
-            blocks.add(MdBlock.Heading(heading.groupValues[1].length, heading.groupValues[2].trim()))
+            add(
+                MdBlock.Heading(heading.groupValues[1].length, heading.groupValues[2].trim()),
+                i,
+                mayGrow = false
+            )
             i++
             continue
         }
 
         // 4. 分隔线（先于列表判断，"---" 优先当分隔线）
         if (DIVIDER_REGEX.matches(trimmed)) {
-            blocks.add(MdBlock.Divider)
+            add(MdBlock.Divider, i, mayGrow = false)
             i++
             continue
         }
@@ -1346,7 +1610,8 @@ private fun parseMarkdown(source: String, keepBlankLines: Boolean = false): List
                     rows.add(List(header.size) { index -> cells.getOrElse(index) { "" } })
                     j++
                 }
-                blocks.add(MdBlock.Table(header, aligns, rows))
+                // 后续数据行会继续并入本表，属于仍可能生长的末块
+                add(MdBlock.Table(header, aligns, rows), i, mayGrow = true)
                 i = j
                 continue
             }
@@ -1355,12 +1620,14 @@ private fun parseMarkdown(source: String, keepBlankLines: Boolean = false): List
         // 6. 无序列表
         val bullet = BULLET_REGEX.matchEntire(raw)
         if (bullet != null) {
-            blocks.add(
+            add(
                 MdBlock.ListItem(
                     marker = "• ",
                     content = bullet.groupValues[2].trim(),
                     indent = indentLevelOf(bullet.groupValues[1])
-                )
+                ),
+                i,
+                mayGrow = false
             )
             i++
             continue
@@ -1369,12 +1636,14 @@ private fun parseMarkdown(source: String, keepBlankLines: Boolean = false): List
         // 7. 有序列表：保留原序号
         val ordered = ORDERED_REGEX.matchEntire(raw)
         if (ordered != null) {
-            blocks.add(
+            add(
                 MdBlock.ListItem(
                     marker = ordered.groupValues[2] + ". ",
                     content = ordered.groupValues[3].trim(),
                     indent = indentLevelOf(ordered.groupValues[1])
-                )
+                ),
+                i,
+                mayGrow = false
             )
             i++
             continue
@@ -1389,17 +1658,26 @@ private fun parseMarkdown(source: String, keepBlankLines: Boolean = false): List
                 body.append(lines[j].trim().removePrefix(">").removePrefix(" ").trimEnd())
                 j++
             }
-            blocks.add(MdBlock.Quote(body.toString().trim()))
+            // 后续「>」行会继续并入本段引用
+            add(MdBlock.Quote(body.toString().trim()), i, mayGrow = true)
             i = j
             continue
         }
 
-        // 9. 普通段落
-        blocks.add(MdBlock.Paragraph(trimmed))
+        // 9. 普通段落：下一行若是表格分隔行，本行会改判为表头，属于仍可能生长的末块
+        add(MdBlock.Paragraph(trimmed), i, mayGrow = true)
         i++
     }
-    return blocks
+    return Tail(blocks, starts.toIntArray(), grows.toBooleanArray())
 }
+
+private fun normalizeLineEndings(source: String): String =
+    if (source.indexOf('\r') >= 0) source.replace("\r\n", "\n").replace('\r', '\n') else source
+
+private val markdownParser = MarkdownParser()
+
+internal fun parseMarkdown(source: String, keepBlankLines: Boolean = false): List<MdBlock> =
+    markdownParser.parse(source, keepBlankLines)
 
 /** 行首缩进折算层级（2 空格算一层，最多 3 层，避免深层列表跑出屏幕）。 */
 private fun indentLevelOf(leading: String): Int {

@@ -2,7 +2,9 @@ package com.zmf.agent.capability.config
 import com.zmf.agent.core.llm.ApiDefaults
 
 import android.content.Context
+import com.zmf.agent.core.model.EffortLabels
 import com.zmf.agent.infra.llm.ProviderStore
+import com.zmf.agent.infra.llm.ProviderCatalog
 
 /**
  * 全局 API 配置。
@@ -58,7 +60,7 @@ object ApiConfig {
         val saved = cfg.baseUrl.trim().trimEnd('/')
         // 空地址仅对内置 DeepSeek 回落到官方端点；其他提供商留空则保持为空（DeepSeekProvider 会明确报错），
         // 否则用户填写的自定义 Key 会被发往 DeepSeek 域名
-        return if (saved.isEmpty() && cfg.id == ProviderStore.DEEPSEEK_ID) ApiDefaults.BASE_URL else saved
+        return if (saved.isEmpty() && cfg.id == ProviderStore.DEEPSEEK_ID) ProviderCatalog.DEFAULT_BASE_URL else saved
     }
 
     /** 写回当前 provider 的对话端点，末尾斜杠统一去掉。 */
@@ -74,10 +76,10 @@ object ApiConfig {
      */
     fun loadSearchBaseUrl(context: Context): String {
         val saved = prefs(context).getString(KEY_SEARCH_BASE_URL, null)
-        return if (saved.isNullOrBlank()) ApiDefaults.SEARCH_BASE_URL else saved.trimEnd('/')
+        return if (saved.isNullOrBlank()) ProviderCatalog.SEARCH_BASE_URL else saved.trimEnd('/')
     }
 
-    /** 写回检索端点；保存空串即恢复使用 [ApiDefaults.SEARCH_BASE_URL]。 */
+    /** 写回检索端点；保存空串即恢复使用 [ProviderCatalog.SEARCH_BASE_URL]。 */
     fun saveSearchBaseUrl(context: Context, url: String) {
         val clean = url.trim().trimEnd('/')
         prefs(context).edit().putString(KEY_SEARCH_BASE_URL, clean).apply()
@@ -98,7 +100,7 @@ object ApiConfig {
             // 空列表表示用户自行填写的模型名，按已记录值使用，不做校验
             saved.isNotEmpty() && (cfg.models.isEmpty() || cfg.models.contains(saved)) -> saved
             cfg.models.isNotEmpty() -> cfg.models.first()
-            else -> ApiDefaults.MODEL
+            else -> ProviderCatalog.DEFAULT_MODEL_ID
         }
     }
 
@@ -119,7 +121,7 @@ object ApiConfig {
     /** 思考强度，默认「高」。只在思考开启时随请求发出。 */
     fun loadThinkingEffort(context: Context): String {
         val saved = prefs(context).getString(KEY_EFFORT, null)
-        return if (saved.isNullOrBlank()) ApiDefaults.DEFAULT_EFFORT else saved
+        return if (saved.isNullOrBlank()) ProviderCatalog.DEFAULT_EFFORT else saved
     }
 
     /** 保存思考强度；非法值由 [loadThinkingEffort] 与 [effortLabel] 负责回落。 */
@@ -127,7 +129,7 @@ object ApiConfig {
         prefs(context).edit().putString(KEY_EFFORT, effort).apply()
     }
 
-    /** 强度标签：即接口取值本身（low / high / max），非法值回落为默认值。 */
-    fun effortLabel(effort: String): String =
-        if (ApiDefaults.EFFORTS.contains(effort)) effort else ApiDefaults.DEFAULT_EFFORT
+    /** 强度标签：与会话面板共用 [EffortLabels]，界面显示英文标签，接口取值只在数据层。 */
+    fun effortLabel(effort: String): String = EffortLabels.label(effort)
 }
+

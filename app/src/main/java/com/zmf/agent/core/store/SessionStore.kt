@@ -4,8 +4,10 @@ import android.content.Context
 import com.zmf.agent.core.AppPaths
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.model.ChatMessage
+import com.zmf.agent.core.model.ImageMeta
 import com.zmf.agent.core.model.ORIGIN_USER
 import com.zmf.agent.core.model.ProducedArtifact
+import com.zmf.agent.core.model.SessionPreference
 import com.zmf.agent.core.model.ToolCall
 import org.json.JSONArray
 import org.json.JSONObject
@@ -70,9 +72,29 @@ data class ChatSession(
      *
      * 两项均为 0 表示服务商未返回该项，或本会话确实无缓存；界面显示「—」而非 0%，
      * 虚构 0% 比不显示更具误导性。
+     *
+     * 仅累计**对话请求**的命中/未命中；工具旁路请求（联网检索等）的命中/未命中另记在
+     * [auxCacheHitTokens] / [auxCacheMissTokens]，不参与面板命中率的分母。
      */
     val cacheHitTokens: Int = 0,
     val cacheMissTokens: Int = 0,
+    /**
+     * 本会话累计写入提示词缓存的 tokens。
+     *
+     * 面板命中率与「本轮用量」同口径：`缓存读取 / (未缓存 + 缓存读取 + 缓存写入)`。
+     * 旧文件无此键，读取为 0；历史百分比因此保持不变，不做回填。
+     */
+    val cacheWriteTokens: Int = 0,
+    /**
+     * 工具旁路请求（联网检索等）的缓存命中 / 未命中 tokens。
+     *
+     * 旁路请求是一次性短前缀、命中率天然远低于对话请求（正常在 0–20%）。把两者混在一起
+     * 会让面板命中率被稀释得不可信。洞察页可分别读取两套口径做对照。
+     *
+     * 旧文件无此键，读取为 0；面板命中率只看对话侧（cacheHitTokens + cacheMissTokens）。
+     */
+    val auxCacheHitTokens: Int = 0,
+    val auxCacheMissTokens: Int = 0,
     /**
      * 首 token 等待的累计毫秒与次数（用于计算 TTFT 平均值），以及纯生成时长与对应输出 tokens（用于计算 TPS）。
      * 旧文件读取时均为 0，界面显示「—」。
@@ -142,7 +164,14 @@ data class ChatSession(
      * 消息条数快照：事件流的 meta 里随每次落盘刷新。列表页/索引场景没有正文列表，
      * 「是否已经说过话」这类判定改读该字段，不必解压会话文件。
      */
-    val msgCount: Int = 0
+    val msgCount: Int = 0,
+    /**
+     * 语音朗读提示的注入状态（`none` / `on` / `off-pending`，取值见 [SessionPreference]）。
+     *
+     * 只在回合开局判定并落盘一次，注入文本本身只存在于请求视图、不落盘。
+     * 旧数据缺键按 `none` 读：从未注入过的历史会话在开关关闭后不得出现恢复语。
+     */
+    val ttsPromptState: String = SessionPreference.TTS_PROMPT_NONE
 ) {
     /**
      * 是否已「唤醒」：至少产生过一条正文，或确实发生过一次请求。
@@ -252,6 +281,11 @@ data class SessionUsageDelta(
     val toolCalls: Int = 0,
     val cacheHitTokens: Int = 0,
     val cacheMissTokens: Int = 0,
+    /** 本次写入缓存的 tokens（服务商未上报时传 0）。 */
+    val cacheWriteTokens: Int = 0,
+    /** 工具旁路请求的缓存命中 / 未命中（会话累计里另有 aux 字段对应）。 */
+    val auxCacheHitTokens: Int = 0,
+    val auxCacheMissTokens: Int = 0,
     val composition: SessionComposition = SessionComposition(),
     val modelMillis: Long = 0,
     val toolMillis: Long = 0,
@@ -268,7 +302,9 @@ data class SessionUsageDelta(
     /** 全 0 表示没有可累加的内容：此时按原样写回，不碰这些字段。 */
     val isEmpty: Boolean
         get() = promptTokens == 0 && completionTokens == 0 && requests == 0 && steps == 0 &&
-            toolCalls == 0 && cacheHitTokens == 0 && cacheMissTokens == 0 && composition.isEmpty &&
+            toolCalls == 0 && cacheHitTokens == 0 && cacheMissTokens == 0 &&
+            cacheWriteTokens == 0 && auxCacheHitTokens == 0 && auxCacheMissTokens == 0 &&
+            composition.isEmpty &&
             modelMillis == 0L && toolMillis == 0L && lastTurnModelMillis == 0L &&
             lastTurnCompletionTokens == 0 && ttftMillis == 0L && ttftCount == 0 &&
             genMillis == 0L && genTokens == 0 && reasoningMillis == 0L &&
@@ -291,6 +327,9 @@ fun ChatSession.foldUsage(delta: SessionUsageDelta): ChatSession {
         toolCalls = toolCalls + delta.toolCalls,
         cacheHitTokens = cacheHitTokens + delta.cacheHitTokens,
         cacheMissTokens = cacheMissTokens + delta.cacheMissTokens,
+        cacheWriteTokens = cacheWriteTokens + delta.cacheWriteTokens,
+        auxCacheHitTokens = auxCacheHitTokens + delta.auxCacheHitTokens,
+        auxCacheMissTokens = auxCacheMissTokens + delta.auxCacheMissTokens,
         composition = composition + delta.composition,
         modelMillis = modelMillis + delta.modelMillis,
         toolMillis = toolMillis + delta.toolMillis,
@@ -319,7 +358,7 @@ fun ChatSession.foldUsage(delta: SessionUsageDelta): ChatSession {
  * 3. `removeSession(id)` ＝ 删文件＋删索引；
  * 4. `appendMessages` ＝ 追加 `msg`（无读改写整表）；
  * 5. `addUsage` ＝ meta patch；
- * 6. `save` 收到「比磁盘更短」的消息列表时**不截断**，记一行「忽略疑似过期快照」日志
+ * 6. `save` 收到「比磁盘更短」的消息列表时**不截断**，整份忽略并记一行「忽略疑似过期快照」
  *    （`save` 的调用方从不做截断；截断只发生在界面回滚路径，走 [saveAuthoritative]）。
  *
  * 迁移未完成（`.migrated` 标记不存在）时本类整体降级为旧的单文件整写行为：
@@ -372,6 +411,9 @@ object SessionStore {
     private const val KEY_LAST_TURN_COMPLETION = "lastTurnCompletionTokens"
     private const val KEY_CACHE_HIT_TOKENS = "cacheHitTokens"
     private const val KEY_CACHE_MISS_TOKENS = "cacheMissTokens"
+    private const val KEY_CACHE_WRITE_TOKENS = "cacheWriteTokens"
+    private const val KEY_AUX_CACHE_HIT_TOKENS = "auxCacheHitTokens"
+    private const val KEY_AUX_CACHE_MISS_TOKENS = "auxCacheMissTokens"
     private const val KEY_TTFT_MILLIS = "ttftMillis"
     private const val KEY_TTFT_COUNT = "ttftCount"
     private const val KEY_GEN_MILLIS = "genMillis"
@@ -388,12 +430,21 @@ object SessionStore {
     private const val KEY_ROLE = "role"
     private const val KEY_CONTENT = "content"
     private const val KEY_REASONING = "reasoning"
+    /** 思考块签名（Anthropic Messages 回放用）；旧文件无此键，读取为 null。 */
+    private const val KEY_REASONING_SIG = "reasoningSig"
     private const val KEY_TOOL_CALLS = "toolCalls"
     private const val KEY_TOOL_CALL_ID = "toolCallId"
     private const val KEY_TOOL_NAME = "toolName"
     // 工具结果成败：产物卡据此判断文件是否真的写入成功，不依赖回执文案
     private const val KEY_TOOL_OK = "toolOk"
     private const val KEY_IMAGES = "images"
+    private const val KEY_IMAGE_OFFLOAD = "imageOffload"
+    private const val KEY_IMAGE_META = "imageMeta"
+    private const val KEY_IMAGE_META_PATH = "path"
+    private const val KEY_IMAGE_META_SHA = "sha256"
+    private const val KEY_IMAGE_META_WIDTH = "width"
+    private const val KEY_IMAGE_META_HEIGHT = "height"
+    private const val KEY_IMAGE_META_BYTES = "bytes"
     // 本回合产物：图片、视频、文档等；与 images 分开保存，来源与类别随之落盘
     private const val KEY_PRODUCED = "produced"
     private const val KEY_PRODUCED_PATH = "path"
@@ -414,6 +465,7 @@ object SessionStore {
     private const val KEY_MSG_REASONING_TOKENS = "msgReasoningTokens"
     // 这条 user 消息发出时附带的运行时快照：不渲染，只为了请求前缀逐字节可复现（见 ChatMessage 注释）
     private const val KEY_MSG_SNAPSHOT = "runtimeSnapshot"
+    private const val KEY_MSG_TTS_NOTICE = "ttsNotice"
     // 这条 user 消息是不是 App 代发的：高危确认只认真实用户输入（见 ChatMessage.programmatic）
     private const val KEY_MSG_PROGRAMMATIC = "programmatic"
     // 唤醒来源：用户 / 定时任务；只影响后台统计口径（见 ChatMessage.origin）
@@ -427,6 +479,7 @@ object SessionStore {
     private const val KEY_MSG_ERROR_CODE = "errorCode"
     // P32 / X06 / D1 索引所需的新字段：旧文件无这些键，读取为缺省值
     private const val KEY_TURN_OPEN = "turnOpen"
+    private const val KEY_TTS_PROMPT_STATE = "ttsPromptState"
     private const val KEY_TURNS = "turns"
     private const val KEY_WALL_MS = "wallMs"
     private const val KEY_MSG_COUNT = "msgCount"
@@ -437,7 +490,8 @@ object SessionStore {
      * 这类变化永远不会落盘（历史问题：新建会话发送首条消息后 blank/listed 仍是旧值）。
      * 只列出本类自己管理的键；未来版本新增而本版本不认识的键不在此表，保持原样。
      */
-    private val DEFAULT_FIELDS: Map<String, Any> = mapOf(
+    // internal 供单测断言「新字段的缺省值已登记」；模块外不可见
+    internal val DEFAULT_FIELDS: Map<String, Any> = mapOf(
         KEY_ARCHIVED to false,
         KEY_PINNED to false,
         KEY_WORKSPACE_ID to JSONObject.NULL,
@@ -457,6 +511,8 @@ object SessionStore {
         KEY_LAST_TURN_COMPLETION to 0,
         KEY_CACHE_HIT_TOKENS to 0,
         KEY_CACHE_MISS_TOKENS to 0,
+        KEY_AUX_CACHE_HIT_TOKENS to 0,
+        KEY_AUX_CACHE_MISS_TOKENS to 0,
         KEY_TTFT_MILLIS to 0L,
         KEY_TTFT_COUNT to 0,
         KEY_GEN_MILLIS to 0L,
@@ -470,6 +526,7 @@ object SessionStore {
         KEY_LAST_SUMMARY_AT to 0L,
         KEY_INHERITED_USAGE to JSONObject.NULL,
         KEY_TURN_OPEN to false,
+        KEY_TTS_PROMPT_STATE to SessionPreference.TTS_PROMPT_NONE,
         KEY_TURNS to 0,
         KEY_WALL_MS to 0L,
         KEY_MSG_COUNT to 0
@@ -552,7 +609,13 @@ object SessionStore {
         return SessionIndex.summaries(context).map { healBlank(it.session) }
     }
 
-    /** 读单条会话（正文懒加载用）：只解压这一个文件；不存在或损坏返回 null。 */
+    /**
+     * 读单条会话（正文懒加载用）：只解压这一个文件；不存在或损坏返回 null。
+     *
+     * 与 [load]/[save]/[saveAuthoritative] 共用监视器：`cache` 是普通 HashMap，
+     * 读侧若与写侧并发进出会同时读写折叠缓存。
+     */
+    @Synchronized
     fun loadOne(context: Context, id: String): ChatSession? {
         if (!jsonlMode(context)) return load(context).firstOrNull { it.id == id }
         val fold = foldOf(context, id) ?: return null
@@ -726,6 +789,36 @@ object SessionStore {
     }
 
     /**
+     * 语音朗读提示的注入状态：只改这一个字段（meta-only patch，不碰消息）。
+     *
+     * 与 [setTurnOpen] 同一套写法：值等于磁盘现值时不产生任何写入；
+     * 调用方（聊天页 / 定时任务的回合开局判定）负责先把内存里的会话记录同步一份，
+     * 否则界面随后按内存记录落盘会把这里的补丁冲掉。
+     */
+    @Synchronized
+    fun setTtsPromptState(context: Context, id: String, state: String) {
+        if (!jsonlMode(context)) {
+            val all = load(context)
+            val merged = all.map { if (it.id == id) it.copy(ttsPromptState = state) else it }
+            if (merged != all) legacySave(context, merged)
+            return
+        }
+        val file = sessionFile(context, id)
+        val fold = foldOf(context, id) ?: return
+        val disk = sessionFromFold(fold) ?: return
+        if (disk.ttsPromptState == state) return
+        val events = listOf(
+            SessionLog.metaEvent(0, System.currentTimeMillis(), JSONObject().put(KEY_TTS_PROMPT_STATE, state))
+        )
+        if (SessionLog.appendEvents(file, fold, events)) {
+            cache[id] = FoldCache(fold, file.length(), file.lastModified())
+            refreshIndex(context, id)
+        } else {
+            cache.remove(id)
+        }
+    }
+
+    /**
      * 从磁盘真正删除一条会话（D1.3-H 语义 3）：删文件＋删缓存＋删索引。
      *
      * 事件流下 `save` 不再具备「列表里没有即删除」的语义，删除必须走这里。
@@ -812,24 +905,25 @@ object SessionStore {
             return
         }
         val disk = sessionFromFold(fold) ?: return
-        val events = ArrayList<JSONObject>()
         val at = System.currentTimeMillis()
-        // 1) meta patch：只写变化键
-        val newFields = sessionFieldsToJson(session)
-        val patch = metaPatch(fold.fields, newFields)
-        if (patch.length() > 0) events.add(SessionLog.metaEvent(0, at, patch))
-        // 2) 消息差异
+        // 1) 消息差异先算：save（不允许截断）收到比磁盘短的列表说明这是后台写入之前的旧快照。
+        // 此时整份忽略，连 meta 也不写——否则 msgCount 与累计用量会退回旧值，
+        // 与磁盘新增的消息不一致（定时任务在 App 前台时丢消息的成因之一）。
         val diff = SessionLog.diffEvents(disk.messages, session.messages, allowTruncate)
         if (diff == null) {
-            // save 不允许截断：磁盘更长的尾部保留，本次只应用 meta
             FileLog.log(
                 TAG,
                 "忽略疑似过期快照（会话 " + session.id + "：内存 " + session.messages.size +
                     " 条，磁盘 " + disk.messages.size + " 条）"
             )
-        } else {
-            events.addAll(diff)
+            return
         }
+        val events = ArrayList<JSONObject>()
+        // 2) meta patch：只写变化键
+        val newFields = sessionFieldsToJson(session)
+        val patch = metaPatch(fold.fields, newFields)
+        if (patch.length() > 0) events.add(SessionLog.metaEvent(0, at, patch))
+        events.addAll(diff)
         if (events.isEmpty()) return
         if (SessionLog.appendEvents(file, fold, events)) {
             cache[session.id] = FoldCache(fold, file.length(), file.lastModified())
@@ -1080,6 +1174,7 @@ object SessionStore {
             lastTurnCompletionTokens = base.lastTurnCompletionTokens,
             cacheHitTokens = base.cacheHitTokens,
             cacheMissTokens = base.cacheMissTokens,
+            cacheWriteTokens = base.cacheWriteTokens,
             ttftMillis = base.ttftMillis,
             ttftCount = base.ttftCount,
             genMillis = base.genMillis,
@@ -1223,6 +1318,9 @@ object SessionStore {
         // 缓存与速度的累计值同样仅在存在数值时写入：未使用缓存的会话不应多出六个键
         if (session.cacheHitTokens != 0) obj.put(KEY_CACHE_HIT_TOKENS, session.cacheHitTokens)
         if (session.cacheMissTokens != 0) obj.put(KEY_CACHE_MISS_TOKENS, session.cacheMissTokens)
+        if (session.cacheWriteTokens != 0) obj.put(KEY_CACHE_WRITE_TOKENS, session.cacheWriteTokens)
+        if (session.auxCacheHitTokens != 0) obj.put(KEY_AUX_CACHE_HIT_TOKENS, session.auxCacheHitTokens)
+        if (session.auxCacheMissTokens != 0) obj.put(KEY_AUX_CACHE_MISS_TOKENS, session.auxCacheMissTokens)
         if (session.ttftMillis != 0L) obj.put(KEY_TTFT_MILLIS, session.ttftMillis)
         if (session.ttftCount != 0) obj.put(KEY_TTFT_COUNT, session.ttftCount)
         if (session.genMillis != 0L) obj.put(KEY_GEN_MILLIS, session.genMillis)
@@ -1240,8 +1338,11 @@ object SessionStore {
         if (!session.inheritedUsage.isEmpty) {
             obj.put(KEY_INHERITED_USAGE, inheritedUsageToJson(session.inheritedUsage))
         }
-        // P32 / X06 / msgCount：与缺省值不同才写入
+        // P32 / X06 / msgCount / ttsPromptState：与缺省值不同才写入
         if (session.turnOpen) obj.put(KEY_TURN_OPEN, true)
+        if (session.ttsPromptState != SessionPreference.TTS_PROMPT_NONE) {
+            obj.put(KEY_TTS_PROMPT_STATE, session.ttsPromptState)
+        }
         if (session.turns != 0) obj.put(KEY_TURNS, session.turns)
         if (session.wallMs != 0L) obj.put(KEY_WALL_MS, session.wallMs)
         // 消息条数以调用方给的 messages 列表为准（事件流下与消息事件同步推进）
@@ -1278,6 +1379,9 @@ object SessionStore {
             lastTurnCompletionTokens = fields.optInt(KEY_LAST_TURN_COMPLETION, 0),
             cacheHitTokens = fields.optInt(KEY_CACHE_HIT_TOKENS, 0),
             cacheMissTokens = fields.optInt(KEY_CACHE_MISS_TOKENS, 0),
+            cacheWriteTokens = fields.optInt(KEY_CACHE_WRITE_TOKENS, 0),
+            auxCacheHitTokens = fields.optInt(KEY_AUX_CACHE_HIT_TOKENS, 0),
+            auxCacheMissTokens = fields.optInt(KEY_AUX_CACHE_MISS_TOKENS, 0),
             ttftMillis = fields.optLong(KEY_TTFT_MILLIS, 0L),
             ttftCount = fields.optInt(KEY_TTFT_COUNT, 0),
             genMillis = fields.optLong(KEY_GEN_MILLIS, 0L),
@@ -1293,6 +1397,9 @@ object SessionStore {
                 ?.let { inheritedUsageFromJson(it) }
                 ?: InheritedUsage(),
             turnOpen = fields.optBoolean(KEY_TURN_OPEN, false),
+            ttsPromptState = SessionPreference.ttsPromptStateOrNull(
+                fields.optString(KEY_TTS_PROMPT_STATE, SessionPreference.TTS_PROMPT_NONE)
+            ) ?: SessionPreference.TTS_PROMPT_NONE,
             turns = fields.optInt(KEY_TURNS, 0),
             wallMs = fields.optLong(KEY_WALL_MS, 0L),
             // 正文在场时以正文条数为准；索引条目（无正文）读 msgCount 字段
@@ -1408,6 +1515,7 @@ object SessionStore {
         obj.put(KEY_CONTENT, message.content)
         val reasoning = message.reasoningContent
         if (!reasoning.isNullOrEmpty()) obj.put(KEY_REASONING, reasoning)
+        message.reasoningSignature?.takeIf { it.isNotEmpty() }?.let { obj.put(KEY_REASONING_SIG, it) }
         if (message.toolCalls.isNotEmpty()) {
             val calls = JSONArray()
             for (call in message.toolCalls) {
@@ -1430,6 +1538,27 @@ object SessionStore {
             val images = JSONArray()
             for (path in message.images) images.put(path)
             obj.put(KEY_IMAGES, images)
+        }
+        // 已卸载的图片路径：持久决策，有值才写（旧会话读回空列表）
+        if (message.imageOffload.isNotEmpty()) {
+            val offload = JSONArray()
+            for (path in message.imageOffload) offload.put(path)
+            obj.put(KEY_IMAGE_OFFLOAD, offload)
+        }
+        // 内容指纹：仅在存在时写入，旧会话不因此增大
+        if (message.imageMeta.isNotEmpty()) {
+            val metas = JSONArray()
+            for (meta in message.imageMeta) {
+                metas.put(
+                    JSONObject()
+                        .put(KEY_IMAGE_META_PATH, meta.path)
+                        .put(KEY_IMAGE_META_SHA, meta.sha256)
+                        .put(KEY_IMAGE_META_WIDTH, meta.width)
+                        .put(KEY_IMAGE_META_HEIGHT, meta.height)
+                        .put(KEY_IMAGE_META_BYTES, meta.bytes)
+                )
+            }
+            obj.put(KEY_IMAGE_META, metas)
         }
         if (message.produced.isNotEmpty()) {
             val produced = JSONArray()
@@ -1454,6 +1583,7 @@ object SessionStore {
         message.reasoningTokens?.let { obj.put(KEY_MSG_REASONING_TOKENS, it) }
         if (message.usageModel.isNotEmpty()) obj.put(KEY_MSG_USAGE_MODEL, message.usageModel)
         if (message.runtimeSnapshot.isNotEmpty()) obj.put(KEY_MSG_SNAPSHOT, message.runtimeSnapshot)
+        if (message.ttsNotice.isNotEmpty()) obj.put(KEY_MSG_TTS_NOTICE, message.ttsNotice)
         // 仅写入 true：旧版本无此键，读取为 false 表示用户手动输入
         if (message.programmatic) obj.put(KEY_MSG_PROGRAMMATIC, true)
         // 仅写入非默认来源：旧版本无此键，读取为「用户手动发送」
@@ -1536,6 +1666,7 @@ object SessionStore {
             role = role,
             content = obj.optString(KEY_CONTENT, ""),
             reasoningContent = obj.stringOrNull(KEY_REASONING),
+            reasoningSignature = obj.stringOrNull(KEY_REASONING_SIG),
             toolCalls = calls,
             toolCallId = obj.stringOrNull(KEY_TOOL_CALL_ID),
             toolName = obj.stringOrNull(KEY_TOOL_NAME),
@@ -1543,6 +1674,8 @@ object SessionStore {
             toolOk = if (obj.has(KEY_TOOL_OK)) obj.optBoolean(KEY_TOOL_OK, false) else null,
             // 旧版本落盘无 images，stringList 返回空列表，旧会话可正常打开
             images = obj.stringList(KEY_IMAGES),
+            imageOffload = obj.stringList(KEY_IMAGE_OFFLOAD),
+            imageMeta = obj.imageMetaList(KEY_IMAGE_META),
             produced = obj.producedList(KEY_PRODUCED),
             promptTokens = obj.optInt(KEY_MSG_PROMPT, 0),
             completionTokens = obj.optInt(KEY_MSG_COMPLETION, 0),
@@ -1559,6 +1692,7 @@ object SessionStore {
             usageModel = obj.optString(KEY_MSG_USAGE_MODEL, ""),
             // 旧会话无此键：读取为空串，请求中不拼接，行为与既有实现一致
             runtimeSnapshot = obj.optString(KEY_MSG_SNAPSHOT, ""),
+            ttsNotice = obj.optString(KEY_MSG_TTS_NOTICE, ""),
             // 旧会话无此键：false 表示用户手动输入
             programmatic = obj.optBoolean(KEY_MSG_PROGRAMMATIC, false),
             // 旧会话无此键：默认「用户手动发送」，统计口径与旧版本一致
@@ -1583,6 +1717,28 @@ object SessionStore {
         for (i in 0 until array.length()) {
             val value = array.optString(i, "")
             if (value.isNotEmpty() && value != "null") result.add(value)
+        }
+        return result
+    }
+
+    /** 读取图片内容指纹；键不存在、元素缺路径或摘要时跳过。 */
+    private fun JSONObject.imageMetaList(key: String): List<ImageMeta> {
+        val array = optJSONArray(key) ?: return emptyList()
+        val result = ArrayList<ImageMeta>(array.length())
+        for (i in 0 until array.length()) {
+            val item = array.optJSONObject(i) ?: continue
+            val path = item.optString(KEY_IMAGE_META_PATH, "")
+            val sha = item.optString(KEY_IMAGE_META_SHA, "")
+            if (path.isEmpty() || sha.isEmpty()) continue
+            result.add(
+                ImageMeta(
+                    path = path,
+                    sha256 = sha,
+                    width = item.optInt(KEY_IMAGE_META_WIDTH, 0),
+                    height = item.optInt(KEY_IMAGE_META_HEIGHT, 0),
+                    bytes = item.optLong(KEY_IMAGE_META_BYTES, 0L)
+                )
+            )
         }
         return result
     }

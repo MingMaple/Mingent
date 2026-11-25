@@ -70,6 +70,8 @@ internal enum class AppPage {
     // 轨迹为由主页左滑进入的全屏页，不属于设置层。
     // 统计、提示词、思考三页已并入「上下文洞察」与「模型」：同一功能在两处入口易引起对真实来源的疑问。
     GENERAL, MEMORY, CONTEXT_HUB, CONTEXT_CONFIG, TRACE,
+    // 语音朗读：设置首页 → 语音朗读。引擎、音色、语速与自动朗读均在这一页，返回回设置首页。
+    TTS,
     // 关于为只读页（版本 / 开源地址 / 第三方组件），从设置首页最底部的卡片进入
     ABOUT,
     // 计划页由主页右上角按钮进入的独立页（不挂在设置层下），返回即回主页。
@@ -223,9 +225,6 @@ internal class ChatUiState(context: Context, private val sessionIdOf: () -> Stri
 
     /** 清单条点开后的全表弹窗（只读）。 */
     val todoDialogVisible: MutableState<Boolean> = mutableStateOf(false)
-
-    /** 清单条是否被用户收起：仅影响当前界面，不修改磁盘上的清单。 */
-    val todoBarHidden: MutableState<Boolean> = mutableStateOf(false)
 
     /** 列表当前是否贴底：仅在此处记录，键盘弹起时再查询已过晚。 */
     val wasAtBottom: MutableState<Boolean> = mutableStateOf(true)

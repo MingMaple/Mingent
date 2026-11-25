@@ -2,7 +2,6 @@ package com.zmf.agent.infra.llm
 
 import android.content.Context
 import com.zmf.agent.core.AppPaths
-import com.zmf.agent.core.llm.ApiDefaults
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.security.SecureStore
 import org.json.JSONArray
@@ -10,13 +9,27 @@ import org.json.JSONObject
 import java.io.File
 
 /**
+ * 自定义 provider 的模型级覆盖；内置目录条目不填，由 ProviderCatalog 提供默认值。
+ */
+data class ModelOverride(
+    val displayName: String? = null,
+    val contextWindow: Int? = null,
+    val maxOutput: Int? = null,
+    /** 该模型公布的统一档位（off/minimal/low/medium/high/max）；空 = 不支持思考。 */
+    val thinkingLevels: List<String> = emptyList()
+)
+
+/**
  * 一个可用的模型服务商。
  *
- * 请求侧仅实现 OpenAI 兼容的 /chat/completions（见 [DeepSeekProvider]），因此此处不对 Anthropic
- * 原生协议建模：增加协议类型会使「何种情况下可用」的判断复杂化，而 ollama、vllm 及各云厂商的
- * 兼容端点均可使用同一套字段配置。
+ * 对齐 DSH pi-ai 的 provider + model catalog schema：
+ * 每个 provider 有一个协议类型，决定请求如何序列化；每个模型有一套能力元数据。
+ * 内置 10 家模板，模型能力目录统一在 [ProviderCatalog]；自定义端点仍可走两种已实现的协议。
  *
- * @param id 稳定标识（"deepseek" / "openai" / "kimi" / "custom-<毫秒时间戳>"），会话与偏好都按它引用
+ * @param id 稳定标识（"deepseek" / "custom-<毫秒时间戳>"），会话与偏好都按它引用
+ * @param protocol 协议类型：openai-chat（默认）/ anthropic-messages
+ * @param catalogId 对齐 pi-ai provider catalog 的 id；null = 非内置（没有完整能力目录）
+ * @param enabled 是否在设置页显示；迁移时旧 OpenAI/Kimi 模板会被置 false 以隐去
  * @param models 可用模型 id；空列表表示由用户自行填写，ApiConfig.loadModel 会记住上次使用的模型
  * @param builtIn 来自内置目录的模板（界面上据此显示「内置」并禁止改 id / 删除 id 语义）
  */
@@ -26,7 +39,12 @@ data class ProviderConfig(
     val baseUrl: String,
     val apiKey: String,
     val models: List<String>,
-    val builtIn: Boolean = false
+    /** 模型级覆盖（显示名 / 窗口 / 最大输出 / 思考档位）；内置目录条目通常为空。 */
+    val modelCaps: Map<String, ModelOverride> = emptyMap(),
+    val builtIn: Boolean = false,
+    val protocol: String = "openai-chat",
+    val catalogId: String? = null,
+    val enabled: Boolean = true
 )
 
 /**
@@ -57,7 +75,21 @@ object ProviderStore {
     private const val KEY_BASE_URL = "baseUrl"
     private const val KEY_API_KEY = "apiKey"
     private const val KEY_MODELS = "models"
+    private const val KEY_MODEL_CAPS = "modelCaps"
+    private const val KEY_DISPLAY_NAME = "displayName"
+    private const val KEY_CONTEXT_WINDOW = "contextWindow"
+    private const val KEY_MAX_OUTPUT = "maxOutput"
+    private const val KEY_THINKING_LEVELS = "thinkingLevels"
     private const val KEY_BUILT_IN = "builtIn"
+    private const val KEY_PROTOCOL = "protocol"
+    private const val KEY_CATALOG_ID = "catalogId"
+    private const val KEY_ENABLED = "enabled"
+
+    /** 协议取值：OpenAI 兼容端点（自定义 provider 默认）。 */
+    private const val PROTOCOL_OPENAI = "openai-chat"
+
+    /** 协议取值：Anthropic Messages 原生端点（DeepSeek 官方入口）。 */
+    private const val PROTOCOL_MESSAGES = "anthropic-messages"
 
     /**
      * 迁移时读的旧键名，语义与 ApiConfig 里的同名键一一对应。
@@ -108,6 +140,36 @@ object ProviderStore {
             emptyList()
         }
         if (parsed.isEmpty()) return repair(context)
+        // 两类升级：
+        // 1) 旧版本的 OpenAI/Kimi 模板 → enabled=false，界面不再显示（数据保留待复用）
+        // 2) 内置 DeepSeek → 切到 Messages 原生协议（对齐 DSH），并补齐 catalogId
+        val disabledIds = setOf(OPENAI_ID, KIMI_ID)
+        var needsMigration = false
+        val migrated = parsed.map {
+            var next = it
+            // 仅隐去旧版无 catalogId 的残留模板；新建的 openai 内置条目带 catalogId，不能被误伤
+            if (next.id in disabledIds && next.catalogId == null && next.enabled) {
+                FileLog.log(TAG, "隐去旧模板：" + next.id)
+                next = next.copy(enabled = false)
+                needsMigration = true
+            }
+            if (next.id == DEEPSEEK_ID &&
+                (next.protocol != PROTOCOL_MESSAGES || next.catalogId != ProviderCatalog.CATALOG_DEEPSEEK)
+            ) {
+                FileLog.log(TAG, "DeepSeek 升级为 Messages 原生协议")
+                next = next.copy(
+                    protocol = PROTOCOL_MESSAGES,
+                    catalogId = ProviderCatalog.CATALOG_DEEPSEEK
+                )
+                needsMigration = true
+            }
+            next
+        }
+        if (needsMigration) {
+            save(context, migrated)
+            cache = migrated
+            return migrated
+        }
         cache = parsed
         return parsed
     }
@@ -164,46 +226,101 @@ object ProviderStore {
     }
 
     /**
-     * 内置模板：DeepSeek / OpenAI / Kimi / 自定义（空地址）。
+     * 内置模板：10 家（模型清单与能力表全在 [ProviderCatalog] 一处定义）。
      *
-     * 模板仅包含除 API Key 之外的全部字段，Key 一律留空：模板是供用户参照填写的样例，
-     * 预置任何 Key 都会导致用户误以为使用的是自己的 Key。
+     * 这里只给默认名、端点与协议；模型列表取自目录，用户选中后只需填 API Key。
+     * 「自定义」不再是一条模板：自定义入口在模型页的面板标题右侧。
      */
     fun catalog(): List<ProviderConfig> = listOf(
-        ProviderConfig(
+        template(
             id = DEEPSEEK_ID,
             name = "DeepSeek",
-            baseUrl = ApiDefaults.BASE_URL,
-            apiKey = "",
-            models = ApiDefaults.MODELS.map { it.first },
-            builtIn = true
+            baseUrl = "https://api.deepseek.com",
+            protocol = PROTOCOL_MESSAGES,
+            catalogId = ProviderCatalog.CATALOG_DEEPSEEK
         ),
-        ProviderConfig(
-            id = OPENAI_ID,
+        template(
+            id = ProviderCatalog.CATALOG_OPENAI,
             name = "OpenAI",
-            baseUrl = "https://api.openai.com",
-            apiKey = "",
-            models = listOf("gpt-4o", "gpt-4o-mini", "o4-mini"),
-            builtIn = true
+            baseUrl = "https://api.openai.com/v1",
+            protocol = PROTOCOL_OPENAI,
+            catalogId = ProviderCatalog.CATALOG_OPENAI
         ),
-        ProviderConfig(
-            id = KIMI_ID,
-            name = "Kimi",
-            baseUrl = "https://api.moonshot.cn",
-            apiKey = "",
-            models = listOf("kimi-k2-0905-preview", "moonshot-v1-32k"),
-            builtIn = true
+        template(
+            id = ProviderCatalog.CATALOG_ANTHROPIC,
+            name = "Anthropic",
+            baseUrl = "https://api.anthropic.com",
+            protocol = PROTOCOL_MESSAGES,
+            catalogId = ProviderCatalog.CATALOG_ANTHROPIC
         ),
-        ProviderConfig(
-            id = CUSTOM_PREFIX,
-            name = "自定义",
-            baseUrl = "",
-            apiKey = "",
-            // 自定义模型名仅用户知晓：留空列表即使用用户自行填写的模型（见 ApiConfig.loadModel）
-            models = emptyList(),
-            // 空白模板不标记为内置：由其创建的 provider 应与用户自建的 provider 同等对待
-            builtIn = false
+        template(
+            id = ProviderCatalog.CATALOG_GOOGLE,
+            name = "Google Gemini",
+            baseUrl = "https://generativelanguage.googleapis.com/v1beta/openai",
+            protocol = PROTOCOL_OPENAI,
+            catalogId = ProviderCatalog.CATALOG_GOOGLE
+        ),
+        template(
+            id = ProviderCatalog.CATALOG_MOONSHOT,
+            name = "Moonshot",
+            baseUrl = "https://api.moonshot.cn/v1",
+            protocol = PROTOCOL_OPENAI,
+            catalogId = ProviderCatalog.CATALOG_MOONSHOT
+        ),
+        template(
+            id = ProviderCatalog.CATALOG_ZAI,
+            name = "智谱 GLM",
+            baseUrl = "https://open.bigmodel.cn/api/coding/paas/v4",
+            protocol = PROTOCOL_OPENAI,
+            catalogId = ProviderCatalog.CATALOG_ZAI
+        ),
+        template(
+            id = ProviderCatalog.CATALOG_MINIMAX,
+            name = "MiniMax",
+            baseUrl = "https://api.minimaxi.com/anthropic",
+            protocol = PROTOCOL_MESSAGES,
+            catalogId = ProviderCatalog.CATALOG_MINIMAX
+        ),
+        template(
+            id = ProviderCatalog.CATALOG_XAI,
+            name = "xAI",
+            baseUrl = "https://api.x.ai/v1",
+            protocol = PROTOCOL_OPENAI,
+            catalogId = ProviderCatalog.CATALOG_XAI
+        ),
+        template(
+            id = ProviderCatalog.CATALOG_GROQ,
+            name = "Groq",
+            baseUrl = "https://api.groq.com/openai/v1",
+            protocol = PROTOCOL_OPENAI,
+            catalogId = ProviderCatalog.CATALOG_GROQ
+        ),
+        template(
+            id = ProviderCatalog.CATALOG_OPENROUTER,
+            name = "OpenRouter",
+            baseUrl = "https://openrouter.ai/api/v1",
+            protocol = PROTOCOL_OPENAI,
+            catalogId = ProviderCatalog.CATALOG_OPENROUTER
         )
+    )
+
+    /** 一份内置模板：模型清单直接从目录取，保证 UI 与能力表同源。 */
+    private fun template(
+        id: String,
+        name: String,
+        baseUrl: String,
+        protocol: String,
+        catalogId: String
+    ): ProviderConfig = ProviderConfig(
+        id = id,
+        name = name,
+        baseUrl = baseUrl,
+        apiKey = "",
+        models = ProviderCatalog.modelsOf(catalogId).map { it.modelId },
+        builtIn = true,
+        protocol = protocol,
+        catalogId = catalogId,
+        enabled = true
     )
 
     /** 新增或整条替换（按 id 匹配）；id 为空时直接拒绝：无 id 则无法被引用。 */
@@ -309,17 +426,15 @@ object ProviderStore {
      */
     private fun defaultsFromLegacy(context: Context): List<ProviderConfig> {
         val p = prefs(context)
-        // Key 不做迁移：旧版本可能已把明文留在 pref 中，统一清空并由用户重新填写
         clearLegacyKey(context)
         val base = p.getString(LEGACY_KEY_BASE_URL, null)?.trim()?.trimEnd('/').orEmpty()
-            .ifEmpty { ApiDefaults.BASE_URL }
-        val model = p.getString(LEGACY_KEY_MODEL, null)?.trim().orEmpty().ifEmpty { ApiDefaults.MODEL }
+            .ifEmpty { "https://api.deepseek.com" }
+        val model = p.getString(LEGACY_KEY_MODEL, null)?.trim().orEmpty().ifEmpty { "deepseek-flash" }
 
         val modelKey = KEY_MODEL_PREFIX + DEEPSEEK_ID
         if (!p.contains(modelKey)) p.edit().putString(modelKey, model).apply()
 
-        // 旧模型同样需保留在可用列表中（自定义端点上的模型可能不在 MODELS 中）
-        val models = (ApiDefaults.MODELS.map { it.first } + model).distinct()
+        val models = listOf("deepseek-flash", "deepseek-v4-pro", model).distinct()
         return listOf(
             ProviderConfig(
                 id = DEEPSEEK_ID,
@@ -327,7 +442,10 @@ object ProviderStore {
                 baseUrl = base,
                 apiKey = "",
                 models = models,
-                builtIn = true
+                builtIn = true,
+                protocol = PROTOCOL_MESSAGES,
+                catalogId = ProviderCatalog.CATALOG_DEEPSEEK,
+                enabled = true
             )
         )
     }
@@ -336,12 +454,25 @@ object ProviderStore {
     private fun normalize(cfg: ProviderConfig): ProviderConfig {
         val id = cfg.id.trim()
         val models = cfg.models.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        val caps = cfg.modelCaps
+            .mapKeys { it.key.trim() }
+            .filterKeys { it.isNotEmpty() }
+            .mapValues { (_, cap) ->
+                cap.copy(
+                    displayName = cap.displayName?.trim()?.takeIf { it.isNotEmpty() },
+                    thinkingLevels = cap.thinkingLevels
+                        .map { it.trim() }
+                        .filter { it.isNotEmpty() }
+                        .distinct()
+                )
+            }
         return cfg.copy(
             id = id,
             name = cfg.name.trim().ifEmpty { id },
             baseUrl = cfg.baseUrl.trim().trimEnd('/'),
             apiKey = cfg.apiKey.trim(),
-            models = models
+            models = models,
+            modelCaps = caps
         )
     }
 
@@ -354,7 +485,27 @@ object ProviderStore {
         val array = JSONArray()
         for (model in models) array.put(model)
         obj.put(KEY_MODELS, array)
+        // 只在非空时写：旧版本读不到该键时按空覆盖处理
+        if (modelCaps.isNotEmpty()) {
+            val caps = JSONObject()
+            for ((model, cap) in modelCaps) {
+                val entry = JSONObject()
+                cap.displayName?.takeIf { it.isNotEmpty() }?.let { entry.put(KEY_DISPLAY_NAME, it) }
+                cap.contextWindow?.takeIf { it > 0 }?.let { entry.put(KEY_CONTEXT_WINDOW, it) }
+                cap.maxOutput?.takeIf { it > 0 }?.let { entry.put(KEY_MAX_OUTPUT, it) }
+                if (cap.thinkingLevels.isNotEmpty()) {
+                    val levels = JSONArray()
+                    cap.thinkingLevels.forEach { levels.put(it) }
+                    entry.put(KEY_THINKING_LEVELS, levels)
+                }
+                if (entry.length() > 0) caps.put(model, entry)
+            }
+            if (caps.length() > 0) obj.put(KEY_MODEL_CAPS, caps)
+        }
         obj.put(KEY_BUILT_IN, builtIn)
+        obj.put(KEY_PROTOCOL, protocol)
+        if (!catalogId.isNullOrEmpty()) obj.put(KEY_CATALOG_ID, catalogId)
+        obj.put(KEY_ENABLED, enabled)
         return obj
     }
 
@@ -382,11 +533,43 @@ object ProviderStore {
                     baseUrl = obj.stringOr(KEY_BASE_URL).trimEnd('/'),
                     apiKey = obj.stringOr(KEY_API_KEY),
                     models = models,
-                    builtIn = obj.optBoolean(KEY_BUILT_IN, false)
+                    modelCaps = parseModelCaps(obj),
+                    builtIn = obj.optBoolean(KEY_BUILT_IN, false),
+                    protocol = obj.stringOr(KEY_PROTOCOL).ifEmpty { PROTOCOL_OPENAI },
+                    catalogId = obj.stringOr(KEY_CATALOG_ID).takeIf { it.isNotEmpty() },
+                    enabled = obj.optBoolean(KEY_ENABLED, true)
                 )
             )
         }
         return list
+    }
+
+    /** 解析模型级覆盖；旧 providers.json 没有该键时返回空映射。 */
+    private fun parseModelCaps(obj: JSONObject): Map<String, ModelOverride> {
+        val caps = obj.optJSONObject(KEY_MODEL_CAPS) ?: return emptyMap()
+        val out = LinkedHashMap<String, ModelOverride>()
+        for (key in caps.keys()) {
+            val entry = caps.optJSONObject(key) ?: continue
+            val levels = ArrayList<String>()
+            entry.optJSONArray(KEY_THINKING_LEVELS)?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val level = arr.optString(i, "").trim()
+                    if (level.isNotEmpty() && level != "null") levels.add(level)
+                }
+            }
+            out[key.trim()] = ModelOverride(
+                displayName = entry.stringOr(KEY_DISPLAY_NAME).takeIf { it.isNotEmpty() },
+                contextWindow = entry.optPositiveInt(KEY_CONTEXT_WINDOW),
+                maxOutput = entry.optPositiveInt(KEY_MAX_OUTPUT),
+                thinkingLevels = levels
+            )
+        }
+        return out
+    }
+
+    private fun JSONObject.optPositiveInt(key: String): Int? {
+        if (!has(key) || isNull(key)) return null
+        return optInt(key, 0).takeIf { it > 0 }
     }
 
     /** 读取字符串：键不存在、为 JSON null 或空串时均返回空串（org.json 会将 JSON null 读取为 "null"，同时处理）。 */
@@ -396,3 +579,4 @@ object ProviderStore {
         return if (value == "null") "" else value
     }
 }
+

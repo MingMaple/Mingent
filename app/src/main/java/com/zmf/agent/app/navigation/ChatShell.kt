@@ -20,7 +20,6 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.zmf.agent.capability.subagent.SubAgentRegistry
 import com.zmf.agent.core.model.TextMode
@@ -54,7 +53,6 @@ internal fun ChatShell(
     statusRounds: Int,
     statusSteps: Int,
     subAgentEntries: List<SubAgentRegistry.Entry>,
-    imePad: Dp,
     imeVisible: Boolean,
     themeMode: ThemeMode,
     onThemeModeChange: (ThemeMode) -> Unit,
@@ -118,7 +116,6 @@ internal fun ChatShell(
                                     statusRounds = statusRounds,
                                     statusSteps = statusSteps,
                                     subAgentEntries = subAgentEntries,
-                                    imePad = imePad,
                                     imeVisible = imeVisible,
                                     baseFontSp = baseFontSp,
                                     onBaseFontSpChange = onBaseFontSpChange,
@@ -165,7 +162,6 @@ internal fun ChatShell(
                             statusRounds = statusRounds,
                             statusSteps = statusSteps,
                             subAgentEntries = subAgentEntries,
-                            imePad = imePad,
                             imeVisible = imeVisible,
                             baseFontSp = baseFontSp,
                             onBaseFontSpChange = onBaseFontSpChange,

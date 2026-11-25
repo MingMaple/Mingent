@@ -55,7 +55,7 @@ class HiddenProcess internal constructor(
 }
 
 /**
- * 终端能力的唯一入口：全工程只有这里可以 import `com.ai.assistance.operit.*`。
+ * 终端能力的唯一入口：全工程只有这个包可以 import `com.ai.assistance.operit.*`。
  *
  * 用法：`TerminalApi.exec(context, command, key, timeoutMs)`。上游实现内部会阻塞等待，
  * 调用方必须置于 `withContext(Dispatchers.IO)`，不得直接在主线程调用。

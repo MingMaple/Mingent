@@ -3,7 +3,7 @@ import re
 import sqlite3
 
 from .decay import age_days, decayed
-from .settings import (DEFAULT_LIMIT, DENSE_ADMIT_ABS, DENSE_ADMIT_MAX, DENSE_ADMIT_REL,
+from .settings import (DEFAULT_LIMIT, DENSE_ADMIT_ABS, DENSE_ADMIT_MAX,
                       DENSE_W,
                       GRAPH_FILL, GRAPH_HOPS, HOP_DECAY, MIN_SCORE, RECENCY_TAU_DAYS,
                       REL_KEEP_RATIO, RRF_K, SEAM_CREDIT, W_CH, W_E,

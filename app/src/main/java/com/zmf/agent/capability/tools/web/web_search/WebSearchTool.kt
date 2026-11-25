@@ -1,5 +1,4 @@
 package com.zmf.agent.capability.tools.web.web_search
-import com.zmf.agent.core.llm.ApiDefaults
 
 import com.zmf.agent.capability.config.ApiConfig
 import com.zmf.agent.core.log.FileLog
@@ -28,6 +27,7 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.InterruptedIOException
 import java.util.concurrent.TimeUnit
+import com.zmf.agent.infra.llm.ProviderCatalog
 
 /**
  * 联网检索：借官方「服务端 web_search 工具」拿结果，不在本地抓搜索页。
@@ -143,7 +143,7 @@ class WebSearchTool : Tool {
 
                 val text = format(queries, mergeAnswer(answers), shown, all.size, maxResults)
                 if (text.length > MAX_TEXT_CHARS) {
-                    // 父会话以后会把超长输出交给 SpillStore 落盘；这里先截断，保证单条工具消息不失控
+                    // 上游若接入 SpillStore 落盘，可在此改交；这里先截断，保证单条工具消息不失控
                     ToolResult.Ok(
                         text.take(MAX_TEXT_CHARS) +
                             "\n…（已截断：原始输出 " + text.length + " 字符，只保留前 " + MAX_TEXT_CHARS + " 字符）"
@@ -206,7 +206,7 @@ class WebSearchTool : Tool {
     }
 
     private fun buildBody(query: String): JSONObject = JSONObject()
-        .put("model", ApiDefaults.SEARCH_MODEL)
+        .put("model", ProviderCatalog.SEARCH_MODEL)
         .put("max_tokens", MAX_TOKENS)
         // 关掉思考：DSH 同款通道明确带 thinking:{type:"disabled"}，若不关闭，模型可能
         // 进入思考分支而不调用服务端检索工具，结果块不会返回（表现为「没有 web_search_tool_result」）
@@ -349,7 +349,7 @@ class WebSearchTool : Tool {
         )
         ctx.onAuxUsage(
             AuxUsage(
-                model = "deepseek/" + ApiDefaults.SEARCH_MODEL,
+                model = "deepseek/" + ProviderCatalog.SEARCH_MODEL,
                 modelRequests = usages.size,
                 promptTokens = prompt,
                 uncachedInputTokens = input,
@@ -521,3 +521,4 @@ class WebSearchTool : Tool {
             .build()
     }
 }
+

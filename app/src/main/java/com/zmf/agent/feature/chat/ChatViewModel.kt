@@ -7,7 +7,6 @@ import com.zmf.agent.core.store.DraftStore
 import com.zmf.agent.core.model.wireName
 import com.zmf.agent.core.model.SessionPreference
 import com.zmf.agent.core.model.BusySendMode
-import com.zmf.agent.core.llm.ApiDefaults
 
 import android.content.Context
 import android.os.Build
@@ -15,6 +14,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -34,14 +34,16 @@ import com.zmf.agent.capability.permission.PermissionStore
 import com.zmf.agent.capability.prompt.PromptBuilder
 import com.zmf.agent.capability.prompt.PromptInput
 import com.zmf.agent.capability.prompt.PromptStore
-import com.zmf.agent.capability.skill.SkillStore
+import com.zmf.agent.core.store.SkillStore
 import com.zmf.agent.infra.llm.LlmProvider
 import com.zmf.agent.infra.llm.ProviderConfig
+import com.zmf.agent.infra.llm.ProviderStore
 import com.zmf.agent.core.store.ChatSession
 import com.zmf.agent.core.store.InsightGlobalView
 import com.zmf.agent.core.store.InsightRange
 import com.zmf.agent.core.store.InsightSessionView
 import com.zmf.agent.core.store.PlanDoc
+import com.zmf.agent.core.store.StorageKind
 import com.zmf.agent.core.store.Todo
 import com.zmf.agent.core.store.UsageLedger
 import com.zmf.agent.core.store.WorkspaceIo
@@ -51,7 +53,6 @@ import com.zmf.agent.core.store.WorkSpace
 import com.zmf.agent.core.store.WorkSpaceStore
 import com.zmf.agent.infra.backup.BackupManifest
 import com.zmf.agent.infra.backup.BackupOptions
-import com.zmf.agent.infra.backup.ImportReport
 import com.zmf.agent.core.log.AuditLog
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.model.ChatMessage
@@ -69,6 +70,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import java.io.File
+import com.zmf.agent.infra.llm.ProviderCatalog
 
 /**
  * 图片路径说明这段文字在提问里的固定开头。
@@ -295,6 +297,17 @@ class ChatViewModel(context: Context) {
     var startupReady by mutableStateOf(false)
         private set
 
+    /**
+     * 会话正文的版本号：启动预热（[SessionController.warmUpSessions]）把其余会话的正文补进内存后 +1。
+     *
+     * 首屏已提前放行，预热在其后约 0.4 s 才完成。依赖「非当前会话正文」的展示（洞察页的
+     * 本会话卡片、全局会话列表）在窗口期打开会读到偏小的数字，而它们开页时只按 `viewedId` /
+     * `range` 现算一次、不订阅会话表。把本值并入那两处的加载键，预热完成即在原位重算一次，
+     * 不需要用户切会话或重进页面。预热早已完成的启动里本值在开页前就已是终值，不产生额外重算。
+     */
+    var sessionDataEpoch by mutableIntStateOf(0)
+        private set
+
     /** 系统当前是否有可用网络（监听默认网络回调，不需要主动发请求）。 */
     var networkAvailable by mutableStateOf(true)
         private set
@@ -368,7 +381,12 @@ class ChatViewModel(context: Context) {
     private val composer = ComposerState(
         appContext = appContext,
         workspaceRoot = { currentWorkspaceRoot() },
-        sessionsReferencingUploads = { sessionsOfCurrentWorkspace() },
+        // 预热完成前会话只有索引摘要、没有正文，而附件「是否被引用」要从正文里读路径。
+        // 此时返回 null（判不了），让占用文案标注「统计中」、清理入口拒绝执行：
+        // 整批移入回收站不可逆，不能拿空正文当「没有任何引用」。
+        sessionsReferencingUploads = {
+            if (sessionDataEpoch == 0) null else sessionsOfCurrentWorkspace()
+        },
         scope = summaryScope,
         reportError = { lastError = it },
         // 待发附件与待发图片按会话分槽：当前显示哪条会话，就暴露哪条会话的槽
@@ -397,6 +415,7 @@ class ChatViewModel(context: Context) {
         appContext = appContext,
         scope = summaryScope,
         messagesOf = { id -> messagesOf(id) },
+        loadedMessages = { loadedMessages() },
         currentSessionId = { currentSessionId },
         sessions = { sessionList },
         writeSessions = { sessionStore.replaceSessions(it) },
@@ -446,6 +465,11 @@ class ChatViewModel(context: Context) {
         endTurn = { id -> endTurn(id) },
         context = this.context,
         session = sessionStore,
+        // 图片预算按当前 provider + 模型的目录条目分档：目录里没有的模型走内联档
+        capabilityOf = {
+            val cfg = ProviderStore.current(appContext)
+            ProviderCatalog.capabilityOf(cfg.catalogId ?: cfg.id, llm.model)
+        },
         composer = composer,
         scope = summaryScope,
         // 每回合一个新循环实例：并行时共用一份会把计时与缓存指纹互相覆盖
@@ -465,7 +489,7 @@ class ChatViewModel(context: Context) {
         setGoal = { planGoal.applyGoal(it) },
         reloadTodos = { reloadTodos() },
         reloadPlans = { reloadPlans() },
-        dropFinishedTodos = { id -> dropFinishedTodosBeforeNewRound(id) },
+        clearTodos = { id -> clearTodosBeforeNewRound(id) },
         abandonPendingPlans = { id -> abandonPendingPlansBeforeNewTurn(id) }
     )
 
@@ -505,6 +529,15 @@ class ChatViewModel(context: Context) {
 
     /** 繁忙时的发送行为；只读转发。 */
     val busyMode: BusySendMode get() = sender.busyMode
+
+    /** 缺件拦截的待确认请求；非 null 时界面弹窗询问是否跳过。 */
+    val missingImagesRequest: MissingImagesRequest? get() = sender.missingImagesRequest
+
+    /** 用户选择「这一张不发、其余继续」。 */
+    fun skipMissingImagesAndContinue() = sender.skipMissingImagesAndContinue()
+
+    /** 用户取消本次发送。 */
+    fun cancelMissingImages() = sender.cancelMissingImages()
 
     /** 当前会话排队待发的消息；只读转发（界面只读，改动都走 [takeBackQueued] / [deleteQueued]）。 */
     val pendingQueue: SnapshotStateList<QueuedMessage> get() = sender.queueOf(currentSessionId)
@@ -598,40 +631,64 @@ class ChatViewModel(context: Context) {
                 }
                 // 工作区表与会话表读回来，决定当前会话并载入它的消息
                 sessionStore.loadInitial()
-                // D1 启动预热：首屏已按索引渲染，这里把各会话正文从事件流折回内存，
-                // 让总账回填等依赖正文的消费者读到全量数据（只补空记录，不覆盖在跑回合）
-                runCatching { sessionStore.warmUpSessions() }
-                    .onFailure { FileLog.log("session", "会话预热失败：" + (it.message ?: it.javaClass.simpleName)) }
+                // ---- 首屏必需的四步：只依赖「会话表 + 当前会话那一份正文」，loadInitial 已就绪 ----
                 // P33：按会话恢复「繁忙时排队」的待发消息（崩溃前排的队，重启后接着发）
                 runCatching { sender.restoreQueues() }
                     .onFailure { FileLog.log("queue", "队列恢复失败：" + (it.message ?: it.javaClass.simpleName)) }
-                // 费用与轮次总账回填：按现存会话逐条计算，仅写统计文件，不影响首帧内容
-                runCatching {
-                    withContext(Dispatchers.IO) {
-                        UsageLedger.backfillCost(
-                            appContext,
-                            sessionList.flatMap { it.messages.drop(it.inheritedUsage.messages) }
-                        )
-                        UsageLedger.backfillRounds(appContext, sessionList)
-                    }
-                }.onFailure { FileLog.log("usage", "总账回填失败：" + (it.message ?: it.javaClass.simpleName)) }
+                // 启动时先算一次水位：进来的第一眼顶部状态就是对的（有历史会话时尤其重要）
+                refreshContext()
+                // 按当前会话重新计算统计：缺少该步骤时，冷启动首屏的轮数/步数为 0，
+                // 因为 stats 初始是空快照，要靠 resetStats 从会话记录里把累计读回来
+                resetStats()
                 // 待办清单跟着会话走：当前会话此时已载入，读回来的才是这一条的清单
                 reloadTodos()
+                // 首屏需要呈现的内容（消息区、状态行统计、水位、待办、待发队列）此刻全部就位，先放行界面：
+                // 下面几步只是「给其余会话补正文 + 回填总账」，不参与首屏绘制，不必再挡着用户。
+                // 首屏放行打一条日志：压测以这里为「首屏数据就绪」的时间点，后面的预热与回填不再计入
+                FileLog.log("chat", "首屏就绪：会话 " + sessionList.size + " 条，当前消息 " + messages.size + " 条")
+                startupReady = true
+                // D1 启动预热：首屏已按索引渲染，这里把各会话正文从事件流折回内存，
+                // 让总账回填等依赖正文的消费者读到全量数据（只补空记录，不覆盖在跑回合）。
+                // 已转后台继续，不再占首屏关键路径；切到尚未预热的会话时由 SessionController.open 懒加载兜底。
+                runCatching { sessionStore.warmUpSessions() }
+                    .onFailure { FileLog.log("session", "会话预热失败：" + (it.message ?: it.javaClass.simpleName)) }
+                // 预热到此结束（sessionStore.warmUpSessions() 返回时 sessions 已整体换成带正文的那份）：
+                // 自增正文版本号，让窗口期内已打开的洞察页在原位重算一次。
+                // 无条件自增：预热没补任何正文（或失败）时重算结果与现值相同，界面无可见变化；
+                // 而漏掉自增会让「预热完成」这一事实永远传不到页面。
+                sessionDataEpoch++
+                // 预热补完正文后，若设置页此前已统计过附件占用，重算一次：
+                // 否则在「首屏已放行、预热未完成」的窗口里开过那一页，会把仍被会话引用的附件算成「未引用」。
+                // 只在已经显示过数字时重算（null 表示那一页还没打开过，不必为它多扫一次 uploads）。
+                if (attachmentUsageText != null) refreshAttachmentUsage()
+                // 费用与轮次总账回填：按现存会话逐条计算，仅写统计文件，不影响首帧内容。
+                // 两者各自只在首次（或标记丢失时）真正执行，因此先在闸门外判断：已经回填过就
+                // 连入参都不构造——`flatMap` 拼的是全部会话的正文，白拼一遍是纯浪费。
+                // 首次启动仍排在预热之后，读到的仍是全量正文，落盘结果与改动前一致。
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        if (UsageLedger.needsCostBackfill(appContext)) {
+                            UsageLedger.backfillCost(
+                                appContext,
+                                sessionList.flatMap { it.messages.drop(it.inheritedUsage.messages) }
+                            )
+                        }
+                        if (UsageLedger.needsRoundsBackfill(appContext)) {
+                            UsageLedger.backfillRounds(appContext, sessionList)
+                        }
+                    }
+                }.onFailure { FileLog.log("usage", "总账回填失败：" + (it.message ?: it.javaClass.simpleName)) }
                 FileLog.log("chat", "初始化完成，权限=" + permissionLevel.displayName())
                 FileLog.log(
                     "session",
                     "载入 " + sessionList.size + " 个会话、" + workspaceList.size + " 个工作区，当前=" + currentSessionId +
                         "，工作区=" + (currentWorkspaceId ?: "未分类") + "，消息 " + messages.size + " 条"
                 )
-                // 启动时先算一次水位：进来的第一眼顶部状态就是对的（有历史会话时尤其重要）
-                refreshContext()
-                // 最后按「已载入的会话」重新计算统计：缺少该步骤时，冷启动首屏的轮数/步数为 0，
-                // 因为 stats 初始是空快照，要靠 resetStats 从会话记录里把累计读回来
-                resetStats()
             } catch (e: Exception) {
                 // 读盘失败也必须放行界面，否则 startupReady 永远为 false，聊天页一直停在空白
                 FileLog.log("session", "启动读盘失败：" + (e.message ?: e.javaClass.simpleName))
             } finally {
+                // 兜底：上面已在首屏数据就绪时置位，这里只覆盖「读盘抛异常」的路径（同值赋值不触发重组）
                 startupReady = true
             }
         }
@@ -761,14 +818,25 @@ class ChatViewModel(context: Context) {
     /** 保存并立即生效（重建 provider 与 loop）。 */
     fun applyApiKey(newKey: String) = llm.applyApiKey(newKey)
 
-    /** 切换模型：落盘并重建请求链路。 */
-    fun applyModel(newModel: String) = llm.applyModel(newModel)
+    /** 切换模型：落盘并重建请求链路；窗口随模型变化，换完立即按新窗口重算水位。 */
+    fun applyModel(newModel: String) {
+        llm.applyModel(newModel)
+        context.refreshContext()
+    }
 
     /** 保存当前 provider 的对话端点并立刻生效。 */
     fun applyBaseUrl(url: String) = llm.applyBaseUrl(url)
 
-    /** 切换当前提供商：落盘 + 重建请求链路 + 刷新列表状态。 */
-    fun selectProvider(id: String) = llm.selectProvider(id)
+    /**
+     * 切换当前提供商：落盘 + 重建请求链路 + 刷新列表状态。
+     *
+     * 提供商带着自己的「上次使用的模型」，模型与窗口可能同时变化；这里也重算一次水位，
+     * 因为若选中的模型恰好等于新提供商记住的模型，后续 [applyModel] 会早退、不触发重算。
+     */
+    fun selectProvider(id: String) {
+        llm.selectProvider(id)
+        context.refreshContext()
+    }
 
     /** 新增或整条替换一个提供商。 */
     fun saveProvider(cfg: ProviderConfig) = llm.saveProvider(cfg)
@@ -957,11 +1025,16 @@ class ChatViewModel(context: Context) {
     /** 清空全部待发图片（普通附件不受影响）。 */
     fun clearPendingImages() = composer.clearPendingImages()
 
-    /** 设置页进入时刷一次占用：IO 里扫 uploads 目录，回来只更新一句文本。 */
-    fun refreshAttachmentUsage() = composer.refreshAttachmentUsage()
+    /** 当前会话的存储单元是否支持「清理未引用附件」：用户自选的实际目录不显示该入口。 */
+    val attachmentCleanupAvailable: Boolean
+        get() = sessionStore.currentStorageKind() != StorageKind.EXTERNAL
 
-    /** 清理当前工作区里没有被任何会话引用的附件（设置页「清理未引用附件」）。 */
-    fun cleanOrphanImages(onDone: (String) -> Unit) = composer.cleanOrphanImages(onDone)
+    /** 设置页进入时刷一次占用：IO 里扫 uploads 目录，回来只更新一句文本。 */
+    fun refreshAttachmentUsage() =
+        composer.refreshAttachmentUsage(attachmentCleanupAvailable)
+
+    /** 把当前工作区里没有被任何会话引用的附件整批移入回收站（设置页「清理未引用附件」）。 */
+    fun moveOrphanImagesToTrash(onDone: (String) -> Unit) = composer.moveOrphanImagesToTrash(onDone)
 
     // ---- 系统分享入口：解析、去重与落盘见 ShareIntake.kt，面板见 SharePanel.kt（主页底部槽位），这里只负责「把面板拼好的内容发出去」这一条路径 ----
 
@@ -1134,10 +1207,15 @@ class ChatViewModel(context: Context) {
     private fun reloadTodos() = todoStore.reloadTodos()
 
     /**
-     * 新一轮提问前清掉指定会话上一轮「全部完成」的清单（口径见 [TodoController.dropFinishedTodosBeforeNewRound]）。
+     * 删除当前会话的待办清单并落盘（口径见 [TodoController.dismissTodos]）。
      */
-    private fun dropFinishedTodosBeforeNewRound(sessionId: String) =
-        todoStore.dropFinishedTodosBeforeNewRound(sessionId)
+    fun dismissTodos() = todoStore.dismissTodos()
+
+    /**
+     * 新一轮用户提问前清空指定会话的清单（口径见 [TodoController.clearTodosBeforeNewRound]）。
+     */
+    private fun clearTodosBeforeNewRound(sessionId: String) =
+        todoStore.clearTodosBeforeNewRound(sessionId)
 
     // ---- 备份 / 恢复（状态与实现见 BackupController.kt，这里只留对外的调用口）----
 
@@ -1153,9 +1231,6 @@ class ChatViewModel(context: Context) {
     /** 导入前的清单摘要；非空时界面弹确认框。 */
     val pendingManifest: BackupManifest? get() = backup.pendingManifest
 
-    /** 导入结果；非空时界面弹报告。 */
-    val importReport: ImportReport? get() = backup.importReport
-
     /** 刚导入完、还没重启：此时发送直接拒绝、落盘全部跳过。 */
     val needsRestart: Boolean get() = backup.needsRestart
 
@@ -1168,9 +1243,6 @@ class ChatViewModel(context: Context) {
 
     /** 放弃已解析但还没确认导入的备份：只清待确认状态，不动磁盘数据。 */
     fun cancelImport() = backup.cancelImport()
-
-    /** 关掉导入结果报告；报告本身是界面状态，关掉不影响已导入的数据。 */
-    fun dismissImportReport() = backup.dismissImportReport()
 
     /** 开始导入备份文件。 */
     fun importData(uri: Uri, scope: CoroutineScope) = backup.importData(uri, scope)
@@ -1429,7 +1501,8 @@ class ChatViewModel(context: Context) {
         val provider = providers.firstOrNull { it.id == currentProviderId }?.id
             ?: currentProviderId.takeIf { it.isNotBlank() }
             ?: "内置"
-        val model = model.takeIf { it.isNotBlank() } ?: ApiDefaults.MODEL
+        val model = model.takeIf { it.isNotBlank() } ?: ProviderCatalog.DEFAULT_MODEL_ID
         return provider + "/" + model
     }
 }
+

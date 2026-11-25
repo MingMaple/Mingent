@@ -61,6 +61,19 @@ data class LedgerUsage(
     val steps: Int = 0,
     val cacheHit: Int = 0,
     val cacheMiss: Int = 0,
+    /** 对话侧缓存写入：进全局命中率分母（与 [cacheHit] / [cacheMiss] 同口径）。旧账本无此键，读取为 0。 */
+    val cacheWrite: Int = 0,
+    // 旁路请求的缓存写入：只备案，不进任何命中率分母（与 auxCacheHit/auxCacheMiss 同口径）
+    val auxCacheWrite: Int = 0,
+    /**
+     * 工具旁路请求（联网检索等）的缓存命中 / 未命中。
+     *
+     * 全局命中率只取对话侧两条（[cacheHit] / [cacheMiss]）：旁路是一次性短前缀，
+     * 混入后会把命中率稀释到不可信。总量字段（prompt / completion / requests / costCny）不受影响。
+     * 旧账本无这两个键，读取为 0。
+     */
+    val auxCacheHit: Int = 0,
+    val auxCacheMiss: Int = 0,
     val modelMs: Long = 0L,
     val toolMs: Long = 0L,
     val activeMs: Long = 0L,
@@ -121,6 +134,10 @@ data class LedgerSnapshot(
             steps = (total.steps - sum.steps).coerceAtLeast(0),
             cacheHit = (total.cacheHit - sum.cacheHit).coerceAtLeast(0),
             cacheMiss = (total.cacheMiss - sum.cacheMiss).coerceAtLeast(0),
+            cacheWrite = (total.cacheWrite - sum.cacheWrite).coerceAtLeast(0),
+            auxCacheWrite = (total.auxCacheWrite - sum.auxCacheWrite).coerceAtLeast(0),
+            auxCacheHit = (total.auxCacheHit - sum.auxCacheHit).coerceAtLeast(0),
+            auxCacheMiss = (total.auxCacheMiss - sum.auxCacheMiss).coerceAtLeast(0),
             modelMs = (total.modelMs - sum.modelMs).coerceAtLeast(0L),
             toolMs = (total.toolMs - sum.toolMs).coerceAtLeast(0L),
             activeMs = (total.activeMs - sum.activeMs).coerceAtLeast(0L),
@@ -166,6 +183,10 @@ internal fun LedgerUsage.merge(other: LedgerUsage): LedgerUsage = LedgerUsage(
     steps = steps + other.steps,
     cacheHit = cacheHit + other.cacheHit,
     cacheMiss = cacheMiss + other.cacheMiss,
+    cacheWrite = cacheWrite + other.cacheWrite,
+    auxCacheWrite = auxCacheWrite + other.auxCacheWrite,
+    auxCacheHit = auxCacheHit + other.auxCacheHit,
+    auxCacheMiss = auxCacheMiss + other.auxCacheMiss,
     modelMs = modelMs + other.modelMs,
     toolMs = toolMs + other.toolMs,
     activeMs = activeMs + other.activeMs,
@@ -212,8 +233,8 @@ internal fun hourlyBucketsOf(hours: Map<String, LedgerUsage>, date: String): Lis
 internal fun legacyCoversRange(allRange: Boolean, firstUsageDay: String, windowStartDate: String): Boolean =
     allRange || firstUsageDay.isEmpty() || windowStartDate < firstUsageDay
 
-/** 逐字段相减并夹到 0：用于求「当天桶里尚未分到小时」的差额。 */
-private fun LedgerUsage.minusFloor(other: LedgerUsage): LedgerUsage = LedgerUsage(
+/** 逐字段相减并夹到 0：用于求「当天桶里尚未分到小时」的差额。internal 以便直接单测。 */
+internal fun LedgerUsage.minusFloor(other: LedgerUsage): LedgerUsage = LedgerUsage(
     prompt = (prompt - other.prompt).coerceAtLeast(0),
     completion = (completion - other.completion).coerceAtLeast(0),
     requests = (requests - other.requests).coerceAtLeast(0),
@@ -222,6 +243,10 @@ private fun LedgerUsage.minusFloor(other: LedgerUsage): LedgerUsage = LedgerUsag
     steps = (steps - other.steps).coerceAtLeast(0),
     cacheHit = (cacheHit - other.cacheHit).coerceAtLeast(0),
     cacheMiss = (cacheMiss - other.cacheMiss).coerceAtLeast(0),
+    cacheWrite = (cacheWrite - other.cacheWrite).coerceAtLeast(0),
+    auxCacheWrite = (auxCacheWrite - other.auxCacheWrite).coerceAtLeast(0),
+    auxCacheHit = (auxCacheHit - other.auxCacheHit).coerceAtLeast(0),
+    auxCacheMiss = (auxCacheMiss - other.auxCacheMiss).coerceAtLeast(0),
     modelMs = (modelMs - other.modelMs).coerceAtLeast(0L),
     toolMs = (toolMs - other.toolMs).coerceAtLeast(0L),
     activeMs = (activeMs - other.activeMs).coerceAtLeast(0L),
@@ -238,7 +263,9 @@ private fun LedgerUsage.minusFloor(other: LedgerUsage): LedgerUsage = LedgerUsag
 /** 全字段为 0（含构成为空）。 */
 private fun LedgerUsage.isZero(): Boolean =
     prompt == 0 && completion == 0 && requests == 0 && searches == 0 && rounds == 0 && steps == 0 &&
-        cacheHit == 0 && cacheMiss == 0 && modelMs == 0L && toolMs == 0L && activeMs == 0L &&
+        cacheHit == 0 && cacheMiss == 0 && cacheWrite == 0 && auxCacheWrite == 0 &&
+        auxCacheHit == 0 && auxCacheMiss == 0 && modelMs == 0L &&
+        toolMs == 0L && activeMs == 0L &&
         ttftMs == 0L && genMs == 0L && reasoningMs == 0L && textMs == 0L && toolArgMs == 0L &&
         genTokens == 0 && toolCalls == 0 && costCny == 0.0 && composition.isEmpty
 
@@ -396,6 +423,31 @@ object UsageLedger {
     }
 
     /**
+     * 本次启动是否还需要回填历史费用；与 [backfillCost] 的幂等闸同源。
+     *
+     * 存在的意义是让调用方在**构造入参之前**判断：回填的入参是全部会话的正文，
+     * 已经回填过时那份列表纯属无用构造（首次启动之外每次都要白拼一遍）。
+     * 只读：不改内存状态，也不写盘。
+     */
+    @Synchronized
+    fun needsCostBackfill(context: Context): Boolean {
+        load(context)
+        return !costBackfilled
+    }
+
+    /**
+     * 本次启动是否还需要回填历史轮次；与 [backfillRounds] 的幂等闸同源。
+     *
+     * 与 [needsCostBackfill] 分开的理由：两者各自落标记，进程在两次回填之间被杀时
+     * 会出现「费用已回填、轮次未回填」的状态，此时只需为轮次再准备一次会话表。
+     */
+    @Synchronized
+    fun needsRoundsBackfill(context: Context): Boolean {
+        load(context)
+        return !roundsBackfilled
+    }
+
+    /**
      * 一次性回填历史费用：按现存会话自己的消息（分叉克隆段不计）逐轮算钱，写进按天桶与总额。
      *
      * 这样费用像 token 总账一样持久：之后删会话不会让费用下降。
@@ -472,6 +524,8 @@ object UsageLedger {
      *
      * @param requests 本次请求数；联网检索这类一次调用里含多条 query 的旁路请求按实际条数传
      * @param searches 本次会话侧服务端检索次数；只计次、不占 token
+     * @param aux 本次是否为工具旁路请求：缓存命中 / 未命中 / 写入改记 [LedgerUsage.auxCacheHit] /
+     *   [LedgerUsage.auxCacheMiss] / [LedgerUsage.auxCacheWrite]，不进全局命中率的分母。总量字段的写法不变
      */
     @Synchronized
     fun record(
@@ -483,7 +537,9 @@ object UsageLedger {
         composition: LedgerComposition = LedgerComposition(),
         costCny: Double = 0.0,
         requests: Int = 1,
-        searches: Int = 0
+        searches: Int = 0,
+        aux: Boolean = false,
+        cacheWriteTokens: Int = 0
     ) {
         load(context)
         val now = System.currentTimeMillis()
@@ -493,8 +549,12 @@ object UsageLedger {
             completion = completionTokens,
             requests = requests.coerceAtLeast(0),
             searches = searches.coerceAtLeast(0),
-            cacheHit = cacheHitTokens,
-            cacheMiss = cacheMissTokens,
+            cacheHit = if (aux) 0 else cacheHitTokens,
+            cacheMiss = if (aux) 0 else cacheMissTokens,
+            cacheWrite = if (aux) 0 else cacheWriteTokens,
+            auxCacheWrite = if (aux) cacheWriteTokens else 0,
+            auxCacheHit = if (aux) cacheHitTokens else 0,
+            auxCacheMiss = if (aux) cacheMissTokens else 0,
             costCny = costCny,
             composition = composition
         )
@@ -651,7 +711,8 @@ object UsageLedger {
         }
     }
 
-    private fun usageToJson(usage: LedgerUsage): JSONObject = JSONObject().apply {
+    // internal 以便直接单测（JSON 落盘 / 旧账缺键的读取口径）
+    internal fun usageToJson(usage: LedgerUsage): JSONObject = JSONObject().apply {
         put("prompt", usage.prompt)
         put("completion", usage.completion)
         put("requests", usage.requests)
@@ -660,6 +721,10 @@ object UsageLedger {
         put("steps", usage.steps)
         put("cacheHit", usage.cacheHit)
         put("cacheMiss", usage.cacheMiss)
+        if (usage.cacheWrite != 0) put("cacheWrite", usage.cacheWrite)
+        if (usage.auxCacheWrite != 0) put("auxCacheWrite", usage.auxCacheWrite)
+        if (usage.auxCacheHit != 0) put("auxCacheHit", usage.auxCacheHit)
+        if (usage.auxCacheMiss != 0) put("auxCacheMiss", usage.auxCacheMiss)
         put("modelMs", usage.modelMs)
         put("toolMs", usage.toolMs)
         put("activeMs", usage.activeMs)
@@ -676,7 +741,7 @@ object UsageLedger {
         }
     }
 
-    private fun usageFromJson(obj: JSONObject?): LedgerUsage {
+    internal fun usageFromJson(obj: JSONObject?): LedgerUsage {
         if (obj == null) return LedgerUsage()
         return LedgerUsage(
             prompt = obj.optInt("prompt", 0),
@@ -687,6 +752,10 @@ object UsageLedger {
             steps = obj.optInt("steps", 0),
             cacheHit = obj.optInt("cacheHit", 0),
             cacheMiss = obj.optInt("cacheMiss", 0),
+            cacheWrite = obj.optInt("cacheWrite", 0),
+            auxCacheWrite = obj.optInt("auxCacheWrite", 0),
+            auxCacheHit = obj.optInt("auxCacheHit", 0),
+            auxCacheMiss = obj.optInt("auxCacheMiss", 0),
             modelMs = obj.optLong("modelMs", 0L),
             toolMs = obj.optLong("toolMs", 0L),
             activeMs = obj.optLong("activeMs", 0L),

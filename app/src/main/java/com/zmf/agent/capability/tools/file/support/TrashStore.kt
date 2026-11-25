@@ -2,6 +2,7 @@ package com.zmf.agent.capability.tools.file.support
 
 import android.content.Context
 import android.system.Os
+import com.zmf.agent.capability.tools.HighRiskGate
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.fs.PathGate
 import org.json.JSONObject
@@ -114,6 +115,18 @@ object TrashStore {
 
     /** 恢复/清空的结论：成功与否 + 给用户看的一句话。 */
     data class Outcome(val ok: Boolean, val message: String)
+
+    /**
+     * 一批文件整体入回收站的结果。
+     *
+     * [entry] 为 null 表示一条都没移入（池不可用或全部失败）；[failed] 是仍留在原处的文件数。
+     */
+    data class BatchOutcome(
+        val entry: Entry?,
+        val moved: Int,
+        val failed: Int,
+        val bytes: Long
+    )
 
     // 卷池
 
@@ -247,6 +260,68 @@ object TrashStore {
             entryOf(entryDir, meta)
         }
 
+    /**
+     * 将一批文件整体移入回收站的**一条**目录型条目，条目内保留原文件名。
+     *
+     * 与 [moveInto] 的差别：多份文件共用一条记录，便于用户一次性导出；
+     * `localPath` 留空（这批文件没有单一可恢复的原路径），界面据此只提供导出与永久删除。
+     *
+     * 失败语义：池不可用或全部 rename 失败时返回 `entry = null`；部分失败时返回已移入的条目，
+     * 并由 [BatchOutcome.failed] 报告仍留在原处的文件数——**任何失败都不删除原文件**。
+     */
+    fun moveBatchInto(context: Context, files: List<File>, sessionId: String, tool: String): BatchOutcome {
+        val targets = files.filter { it.isFile }
+        if (targets.isEmpty()) return BatchOutcome(null, 0, files.size - targets.size, 0L)
+        val pool = poolFor(context, targets.first()) ?: return BatchOutcome(null, 0, targets.size, 0L)
+        synchronized(lock) {
+            val entryDir = reserve(pool, sessionId) ?: return BatchOutcome(null, 0, targets.size, 0L)
+            val payload = File(entryDir, PAYLOAD_NAME)
+            if (!payload.mkdirs()) {
+                entryDir.deleteRecursively()
+                return BatchOutcome(null, 0, targets.size, 0L)
+            }
+            val moved = ArrayList<Pair<File, File>>(targets.size)
+            var bytes = 0L
+            var failed = 0
+            for (file in targets) {
+                val dest = File(payload, file.name)
+                if (dest.exists()) {
+                    failed++
+                    continue
+                }
+                if (file.renameTo(dest)) {
+                    moved += file to dest
+                    bytes += runCatching { dest.length() }.getOrDefault(0L)
+                } else {
+                    failed++
+                }
+            }
+            if (moved.isEmpty()) {
+                entryDir.deleteRecursively()
+                return BatchOutcome(null, 0, targets.size, 0L)
+            }
+            val meta = metaJson(
+                originalPath = targets.first().parentFile?.absolutePath.orEmpty(),
+                localPath = null,
+                stats = Stats(bytes, moved.size, 0),
+                sessionId = sessionId,
+                tool = tool,
+                poolRoot = pool
+            )
+            if (!writeMeta(entryDir, meta)) {
+                // 记账失败就把已移入的文件全部放回原处，宁可整批不作数，也不留下无记录的删除
+                var restored = 0
+                for ((source, dest) in moved) {
+                    if (dest.renameTo(source)) restored++
+                }
+                entryDir.deleteRecursively()
+                val kept = files.size - restored
+                return BatchOutcome(null, 0, kept, 0L)
+            }
+            return BatchOutcome(entryOf(entryDir, meta), moved.size, failed, bytes)
+        }
+    }
+
     private fun reserve(poolRoot: File, sessionId: String): File? {
         if (!poolRoot.exists() && !poolRoot.mkdirs()) return null
         val marker = File(poolRoot, ".nomedia")
@@ -293,10 +368,12 @@ object TrashStore {
         sessionId = meta.optString("sessionId"),
         originalPath = meta.optString("originalPath"),
         localPath = meta.optString("localPath").takeIf { it.isNotEmpty() && it != "null" },
-        bytes = meta.optLong("bytes", 0L),
-        files = meta.optInt("files", 0),
-        dirs = meta.optInt("dirs", 0),
-        time = meta.optLong("time", 0L),
+        // 负数与缺失都按 0 读：一个被改坏的 bytes 会让池容量统计反向抵消，连带挤掉别的条目
+        bytes = meta.optLong("bytes", 0L).coerceAtLeast(0L),
+        files = meta.optInt("files", 0).coerceAtLeast(0),
+        dirs = meta.optInt("dirs", 0).coerceAtLeast(0),
+        // 时间缺失或非正时用条目目录的修改时间兜底：按 0 读会让刚生成的条目立刻被判过期清掉
+        time = meta.optLong("time", 0L).takeIf { it > 0L } ?: entryDir.lastModified(),
         volume = meta.optString("volume"),
         tool = meta.optString("tool"),
         // 旧条目没有 kind / name：按普通条目处理
@@ -368,6 +445,11 @@ object TrashStore {
             return Outcome(false, "这条记录来自系统授权目录，推不出本地路径，无法自动恢复")
         }
         val target = File(local)
+        // 落点校验：localPath 只是我们当初写下的记录，文件被改过就不可信。
+        // App 私有数据目录（含 appdata、shared_prefs、logs）不接受回填，避免「恢复」变成一次越权写入
+        if (HighRiskGate.protectedWriteReason(target) != null) {
+            return Outcome(false, "原位置落在应用数据目录内，不自动恢复；可先导出，再自行放回原处")
+        }
         if (target.exists() || PathGate.isSymlink(target)) {
             return Outcome(false, "原位置已经有同名条目，请先改名或删除它")
         }
@@ -443,10 +525,12 @@ object TrashStore {
 
     /** 永久删除一条记录（调用方是用户手势，不经 Agent）。阻塞调用，须在 IO 线程执行。 */
     fun deleteEntry(entry: Entry): Boolean = synchronized(lock) {
-        val ok = SafeDelete.delete(entry.payload).existed
+        SafeDelete.delete(entry.payload)
         entry.dir.deleteRecursively()
         cleanEmptyBuckets(entry.dir.parentFile)
-        ok
+        // 判据是条目目录有没有消失：payload 早已不存在时 SafeDelete 返回 existed=false，
+        // 而条目确实被清掉了，界面不该因此报「删除失败」
+        !entry.dir.exists()
     }
 
     /** 清空全部池；返回「清掉的条数 to 释放字节数」。 */

@@ -7,16 +7,19 @@ import com.zmf.agent.capability.context.sanitizeToolPairing
 import com.zmf.agent.capability.prompt.AgentInstructions
 import com.zmf.agent.capability.prompt.PromptBuilder
 import com.zmf.agent.capability.prompt.PromptInput
+import com.zmf.agent.infra.llm.AnthropicMessagesProvider
 import com.zmf.agent.infra.llm.ChatRequest
 import com.zmf.agent.infra.llm.LlmEvent
 import com.zmf.agent.infra.llm.LlmFailureCodes
 import com.zmf.agent.infra.llm.LlmProvider
+import com.zmf.agent.infra.llm.ProviderCatalog
 import com.zmf.agent.infra.llm.ToolSpec
 import com.zmf.agent.infra.llm.UsageBuckets
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.llm.CacheAudit
 import com.zmf.agent.capability.tools.displayName
 import com.zmf.agent.core.model.ChatMessage
+import com.zmf.agent.core.model.ImageMeta
 import com.zmf.agent.core.model.ORIGIN_JOB
 import com.zmf.agent.core.model.ORIGIN_RECOVERY
 import com.zmf.agent.core.model.ORIGIN_SUBAGENT
@@ -97,7 +100,8 @@ data class ModelRetryInfo(
     val failureMessage: String
 )
 
-/** 输出侧统计；[ttftCount] 为请求次数，[ttftMillis] 为这些请求的首字等待之和。 */data class OutputTiming(
+/** 输出侧统计；[ttftCount] 为请求次数，[ttftMillis] 为这些请求的首字等待之和。 */
+data class OutputTiming(
     val ttftMillis: Long = 0,
     val ttftCount: Int = 0,
     val genMillis: Long = 0,
@@ -144,7 +148,13 @@ class AgentLoop(
      * 同样每次请求前读取：切换工作区、权限档或附加指令，均无需重建 AgentLoop。
      * 默认值为兜底输入，调用方尚未接线时也能获得身份、环境与「工作区档」提示。
      */
-    private val promptProvider: () -> PromptInput = { PromptInput() }
+    private val promptProvider: () -> PromptInput = { PromptInput() },
+    /**
+     * 当前 provider × 模型的窗口，仅用于提示词「偏长」告警线。
+     *
+     * 以前这里取默认 1,048,576，小窗口模型会算出错误的告警线；默认值保留只为未接线的调用方兜底。
+     */
+    private val windowTokens: () -> Int = { ProviderCatalog.DEFAULT_CONTEXT_WINDOW }
 ) {
 
     /**
@@ -154,6 +164,31 @@ class AgentLoop(
      * 按指纹跳过将导致第 2..N 轮工具调用缺少工作区约定。
      */
     private var injectedInstructionsHash: String? = null
+
+    /**
+     * 本回合「尚未发出」的消息下标下界，由 [run] 在开局时确定。
+     *
+     * 运行时快照只允许挂在这个下标及之后的消息上：这条消息是本回合新出现的，
+     * 还没进过任何请求，所以写它不会改动已发出的历史字节。下标低于它的消息一律只读，
+     * 需要更新状态时改为在请求末尾追加一条独立快照消息。
+     */
+    private var turnSnapshotFrom = Int.MAX_VALUE
+
+    /**
+     * 本回合是否已经做过快照落位（挂载或决定追加）。
+     *
+     * 挂载只允许发生在**本回合首次组装请求**时：一旦请求发出去，那条 user 消息就成了历史，
+     * 再回填就等于改写历史中段字节。此后本回合的快照变化一律在请求末尾追加。
+     */
+    private var snapshotDecided = false
+
+    /**
+     * 本回合进入快照落位判定的请求序号（从 1 起），**仅用于日志，不参与判定**。
+     *
+     * 快照落位原先是静默的，真机日志无法区分「挂载 / 追加 / 判定不发」；
+     * 这个序号只给 `snapshot` 前缀的日志提供「本回合第几次请求」的上下文，不参与任何分支条件。
+     */
+    private var snapshotSeq = 0
 
     /**
      * 上一轮 provider 流的毫秒数。
@@ -224,6 +259,17 @@ class AgentLoop(
          */
         const val PLAN_TOOL = "write_plan"
 
+        /** 序列哈希的分隔符：消息之间与角色/正文之间各一个，避开正文常见字符组合。 */
+        private const val SEQ_DELIM = "\u0001"
+        private const val SEQ_ROLE_DELIM = "\u0002"
+
+        /**
+         * 按会话记录上一请求的「条数 / 序列哈希 / 仅请求视图尾差条数」，
+         * 供序列前缀断言跨回合比较（[AgentLoop] 每回合新建实例，实例字段跨不了回合）。
+         * 每次请求整条覆盖，不积累历史。
+         */
+        private val lastSeqBySession = java.util.concurrent.ConcurrentHashMap<String, Triple<Int, String, Int>>()
+
         /**
          * 状态变化时写入运行时快照「本轮变化」行的短句。
          *
@@ -251,6 +297,32 @@ class AgentLoop(
         const val RETRY_INITIAL_DELAY_MS = 500L
         const val RETRY_MAX_DELAY_MS = 10_000L
         const val RETRY_JITTER_RATIO = 0.1
+
+        /**
+         * 每个会话「位置 0 固定使用」的稳定层原始文本（进程内存，键为会话 id）。
+         *
+         * 首次见到某会话时写入当次文本，此后**永不改写**：位置 0 是 provider 前缀缓存的第一段，
+         * 改写它会让整段历史从第一个字节起失效，所以哪怕文本后来变了，前缀也只能保持最初那份。
+         *
+         * messages 不保存 system 消息，稳定层无法从历史重建，故不落盘：
+         * 重启后映射丢失，首个请求按当时文本重新定 origin（等价于替换一次），这是已知边界。
+         * 子智能体不写入（固定 systemOverride，稳定层恒定，无追加需求）。
+         * 每个会话只留一份文本，规模随进程内出现过的会话数增长。
+         */
+        private val pinnedOrigin = java.util.concurrent.ConcurrentHashMap<String, String>()
+
+        /**
+         * 每个会话「最后一次发出」的稳定层文本（进程内存，键为会话 id）。
+         *
+         * 追加判定的基准必须是最新那条 system 的文本，而不是位置 0 的原始文本：
+         * 否则基准永远落后于最新文本，同一份新文本会在之后**每一条**请求里被重复追加。
+         * 初始值与 [pinnedOrigin] 相同，每次真追加后更新为追加的那份文本。
+         *
+         * 与 [pinnedOrigin] 一样只存在进程内存：messages 里没有 system 消息可回溯，
+         * 落盘也只会得到一份无法与端点缓存状态对齐的陈旧副本。重启后两个映射同时丢失，
+         * 首次请求按当前文本重置基准。规模同样随进程内出现过的会话数增长（每会话两份文本）。
+         */
+        private val pinnedEmitted = java.util.concurrent.ConcurrentHashMap<String, String>()
     }
 
     /** 上一次请求的前缀指纹（system 长度 / 摘要 + 工具表摘要）：变化时记录一行 [cache] 日志。 */
@@ -266,6 +338,65 @@ class AgentLoop(
             out.append("0123456789abcdef"[v shr 4]).append("0123456789abcdef"[v and 0x0F])
         }
         return out.toString()
+    }
+
+    /** 日志摘录一条请求消息：角色 + 正文前缀（换行折叠成空格），用于核对注入点相邻关系。 */
+    private fun describeTail(message: ChatMessage?): String =
+        if (message == null) {
+            "无"
+        } else {
+            message.role + ":" + message.content.replace("\n", " ").take(48)
+        }
+
+    /** 当前路由是否支持「历史内 system 更新」：只有原生协议且模型能力位为真时才成立。 */
+    private fun supportsMidConvoSystem(): Boolean =
+        (provider as? AnthropicMessagesProvider)?.supportsMidConvoSystemMessages(model) == true
+
+    /**
+     * 当前路由是否走 Files 的「路径直传」：图片由 provider 按工作区路径逐张读文件上传。
+     *
+     * 为真时请求视图里不再挂任何 base64——挂载会把全部历史图同时驻留内存，正是 OOM 峰值来源。
+     * 判定与 provider 内部同源（[AnthropicMessagesProvider.usesFileImages]），两处不能各说各话：
+     * 一边不挂 base64、另一边却要内联，图片会静默丢失。
+     */
+    private fun usesFileImages(): Boolean =
+        (provider as? AnthropicMessagesProvider)?.usesFileImages(model) == true
+
+    /**
+     * 稳定层在请求里的落位：位置 0 的文本一经发出即固定，文本变化改为在历史之后追加。
+     *
+     * 位置 0 是 provider 前缀缓存的第一段，替换它会让整段历史从第一个字节起失效。
+     * 因此文本变化时保留位置 0 的旧文本不动，把**完整的新稳定层**追加到请求末尾，
+     * 由端点按「最新一条 system 即完整有效提示」解读（与 DSH 的 node 0 + 追加节点同构）。
+     * 追加只进请求视图：不写回 messages、不落盘。
+     *
+     * 按会话记两份进程内存状态（[pinnedOrigin] / [pinnedEmitted]）：messages 从不保存 system 消息，
+     * 稳定层也无法从历史重建，所以进程重启后只能按当前文本重新定基准（本次请求为替换）。
+     *
+     * 判定基准是**最后一次发出的文本**（DSH `SystemPromptProjection.project` 取 latest 的语义）：
+     * 文本与上次发出的一致就不追加，因此同一份新文本只会追加一次，不会逐条请求重复。
+     * 位置 0 则**始终**用最初的原始文本，绝不用最新文本——那等于改写前缀，正是本方法要避免的。
+     *
+     * 不做追加的两种情况：子智能体（固定 systemOverride，稳定层恒定，没有可追加的内容）、
+     * 通道不支持历史内 system（没有追加通道，只能替换位置 0，保持原行为）。
+     *
+     * @return 位置 0 的文本 to 需要追加到末尾的文本；前者为 null 表示本次不输出 system
+     */
+    private fun stableSystemFor(toolContext: ToolContext, current: String?): Pair<String?, String?> {
+        if (current == null) return null to null
+        if (toolContext.isSubAgent || !supportsMidConvoSystem()) return current to null
+        val key = toolContext.sessionId.ifBlank { "default" }
+        val origin = pinnedOrigin.getOrPut(key) { current }
+        val emitted = pinnedEmitted[key] ?: origin
+        if (current == emitted) return origin to null
+        pinnedEmitted[key] = current
+        // 变更只在真发生时记一行：稳定层通常逐轮不变，安静才说明前缀没被动过
+        FileLog.log(
+            "prompt",
+            "稳定层文本已变：位置 0 保留旧文本（" + origin.length + " 字），" +
+                "末尾追加新文本（" + current.length + " 字）"
+        )
+        return origin to current
     }
 
     /**
@@ -306,6 +437,14 @@ class AgentLoop(
          */
         imageDataUrls: List<String> = emptyList(),
         /**
+         * 历史图片 + 本轮新图的 base64 override：key = 图片相对路径（如 uploads/img-xxx.png），value = dataUrl。
+         *
+         * 不修改 Session 的 messages 对象（否则 base64 在内存中累积导致 OOM），
+         * 仅在组装 request 视图时，对每条带 images 路径的 user 消息按路径查此 Map，
+         * 命中则 clone 消息 + 临时挂上 base64，用完 GC 回收。
+         */
+        imageDataUrlByPath: Map<String, String> = emptyMap(),
+        /**
          * 上下文溢出的恢复入口：返回 true = 已经压过、请求视图需要重建。
          *
          * 默认 null：子智能体与定时任务没有摘要能力，也不应被这条恢复路径改变行为。
@@ -334,7 +473,14 @@ class AgentLoop(
          * 为 true 时，达到工具轮数上限不直接报错收尾，而是追加代发指令、以空工具表再请求一次，
          * 保证后台路径仍产出正文；聊天页保持 false，行为与原来一致。
          */
-        unattended: Boolean = false
+        unattended: Boolean = false,
+        /**
+         * 语音朗读提示文本：仅在**本回合由循环代为追加 opener**（[userText] 非空）时使用，
+         * 写进该条 opener 的 `ttsNotice` 字段并随消息持久化。聊天页的 opener 由调用方
+         * 先行追加（字段已在消息上），传默认值即可。判定与状态机见
+         * [com.zmf.agent.capability.prompt.TtsPromptInjection]。
+         */
+        ttsNoticeOnUserText: String? = null
     ): Int {
         if (userText != null) {
             messages.add(
@@ -343,10 +489,16 @@ class AgentLoop(
                     content = userText,
                     images = images,
                     imageDataUrls = imageDataUrls,
-                    programmatic = userTextProgrammatic
+                    programmatic = userTextProgrammatic,
+                    ttsNotice = ttsNoticeOnUserText.orEmpty()
                 )
             )
         }
+        // 本回合的开局边界：最后一条是 user 时它可能还没发出（调用方在起跑前写入正文），
+        // 允许挂快照；否则只有本回合内新增的消息（下标 >= 当前长度）才允许挂。
+        turnSnapshotFrom = if (messages.lastOrNull()?.role == "user") messages.size - 1 else messages.size
+        snapshotDecided = false
+        snapshotSeq = 0
         seedBaseline(messages)
         var round = 0
         var modelMillis = 0L
@@ -418,7 +570,10 @@ class AgentLoop(
                 var assistantIndex = messages.size
                 messages.add(ChatMessage(role = "assistant", content = ""))
                 var completed =
-                    streamOnce(messages, assistantIndex, thinking, thinkingEffort, toolContext, ui, onCheckpoint)
+                    streamOnce(
+                        messages, assistantIndex, thinking, thinkingEffort, toolContext, ui, onCheckpoint,
+                        imageDataUrlByPath = imageDataUrlByPath
+                    )
                 accrue()
 
                 // 溢出恢复：只提供一次机会。
@@ -435,7 +590,10 @@ class AgentLoop(
                         assistantIndex = messages.size
                         messages.add(ChatMessage(role = "assistant", content = ""))
                         completed =
-                            streamOnce(messages, assistantIndex, thinking, thinkingEffort, toolContext, ui, onCheckpoint)
+                            streamOnce(
+                                messages, assistantIndex, thinking, thinkingEffort, toolContext, ui, onCheckpoint,
+                                imageDataUrlByPath = imageDataUrlByPath
+                            )
                         accrue()
                     }
                 }
@@ -558,7 +716,8 @@ class AgentLoop(
                     toolContext = toolContext,
                     ui = ui,
                     onCheckpoint = onCheckpoint,
-                    tools = emptyList()
+                    tools = emptyList(),
+                    imageDataUrlByPath = imageDataUrlByPath
                 )
                 accrue()
                 // 收尾请求本身失败时仍要留一句原因：调用方据此区分「未产出答复」与「请求失败」
@@ -611,6 +770,19 @@ class AgentLoop(
     }
 
     /**
+     * 被卸载图片的模型可见占位文本，对齐 DSH 的 `offloadedImageText`。
+     *
+     * 含当前路径与可用时的规范化尺寸、字节数。措辞固定：同一历史每轮生成的文本必须逐字一致，
+     * 否则占位文本进入请求正文后会让前缀缓存失效。
+     */
+    private fun offloadedImageText(path: String, meta: ImageMeta?): String {
+        val detail = if (meta != null && meta.width > 0 && meta.height > 0) {
+            "（" + meta.width + "x" + meta.height + "，" + (meta.bytes / 1024 / 1024) + "MB）"
+        } else ""
+        return "［图片已省略：" + path + detail + " 因超出单次请求图片预算未传输］"
+    }
+
+    /**
      * 这次失败值不值得试一次「压缩后重发」。
      *
      * 三个条件缺一不可：调用方给了压缩入口、压缩功能是开的、失败原因确实是上下文超限。
@@ -657,7 +829,9 @@ class AgentLoop(
         ui: AgentUi,
         onCheckpoint: (suspend (String) -> Unit)? = null,
         /** 本次请求下发的工具表；null = 使用注册表当前快照，空表 = 声明「本轮不能调用工具」。 */
-        tools: List<ToolSpec>? = null
+        tools: List<ToolSpec>? = null,
+        /** 按图片相对路径查 base64 dataUrl，为 request 视图临时挂到消息上。 */
+        imageDataUrlByPath: Map<String, String> = emptyMap()
     ): Boolean {
         // 先清零：请求拼装阶段就抛异常时，调用方读到的应该是「这一轮没等到模型」，
         // 而不是上一轮留下的旧耗时
@@ -703,7 +877,7 @@ class AgentLoop(
         // 摘要不再进入快照 / 提示词：它作为独立的检查点消息插在历史之前（见下方 withSummary 部分）。
         val input = promptProvider()
 
-        // 运行时快照：挂在本轮那条 user 消息上，**只写一次**，此后逐字节复用。
+        // 运行时快照：只挂在本回合新出现、尚未发出的那条 user 消息上，**只写一次**，此后逐字节复用。
         // 必须在下方 sanitized / request 组装**之前**挂载：组装读取的是消息对象，挂载晚一步这一轮
         // 的快照就无法发出，只会在下一轮出现（模型会回答「本轮没有附带新的状态块」）。
         // 「本轮变化」由**历史中最后一份快照**比对得出，不使用实例字段（字段在 run() 开头即被清空，
@@ -721,13 +895,36 @@ class AgentLoop(
             }
         }
         val snapshotOwner = messages.indexOfLast { it.role == "user" }
-        PromptBuilder.buildRuntimeSnapshot(input, changeLines)?.let { snapshot ->
-            if (snapshotOwner >= 0 && messages[snapshotOwner].runtimeSnapshot.isEmpty() &&
-                previous != snapshot
+        // 已发出的消息不得回填快照：回填会改动历史中段字节，从该条起的前缀缓存全部失效。
+        // 因此挂载只发生在**本回合首次组装请求**时，且目标必须是本回合新出现的消息
+        // （下标不早于 [turnSnapshotFrom]）；之后（工具循环跨分钟、溢出重发、插话续跑）
+        // 一律改为在请求末尾追加一条独立快照消息，不写回 messages。
+        var appendedSnapshot: String? = null
+        PromptBuilder.buildRuntimeSnapshot(input, changeLines, windowTokens())?.let { snapshot ->
+            snapshotSeq++
+            if (!snapshotDecided && snapshotOwner >= turnSnapshotFrom &&
+                messages[snapshotOwner].runtimeSnapshot.isEmpty() && previous != snapshot
             ) {
                 messages[snapshotOwner] = messages[snapshotOwner].copy(runtimeSnapshot = snapshot)
+                FileLog.log("snapshot",
+                    "挂载到第 " + snapshotOwner + " 条 user（本回合首步），长度 " +
+                        snapshot.length + "，sha8 " + shortHash(snapshot))
+            } else if (snapshot != previous) {
+                // 基准 = 历史里最后一份快照（落盘的那份）。追加消息不写回 [ChatMessage]、不落盘，
+                // 上一轮的追加在本次请求里已不存在，因此不能用「本回合追加过的文本」当基准，
+                // 否则会把旧快照当成已发出的最新状态而漏发。同一文本不重复追加。
+                appendedSnapshot = snapshot
+                FileLog.log("snapshot",
+                    "末尾追加（本回合第 " + snapshotSeq + " 次请求），长度 " + snapshot.length +
+                        "，sha8 " + shortHash(snapshot) + "，基准 sha8 " + (previous?.let { shortHash(it) } ?: "无"))
+            } else {
+                FileLog.log("snapshot",
+                    "本轮不追加：文本与已发出的最后一份相同（sha8 " + shortHash(snapshot) + "）")
             }
-        }
+            // 无论这次是挂载、追加还是判定「无需发送」，本回合的快照落位到此为止：
+            // 下一次组装请求时，任何已有消息都已经被发出去过，只能追加。
+            snapshotDecided = true
+        } ?: FileLog.log("snapshot", "本轮无快照（构建返回 null）")
         // [history] 是本函数开头从 messages 拷贝出来的一份（同对象引用）：刚替换的那条必须同步回去，
         // 否则下方 sanitized / request 获取到的仍为**没有快照的旧对象**：
         // 此处曾两次出现同一问题，第一次是在 request 组装之后才挂载快照。
@@ -749,8 +946,11 @@ class AgentLoop(
          // 计划确认 / Skill / 附加指令）：
          // 契约是同一会话内**一字不变**：它位于请求最前缀，只有保持恒定才能命中 provider 的前缀缓存。
         // 会变的（权限档 / 计划模式 / 工作区 / 时间 / 摘要）全部走末尾的运行时快照。
-        val systemText = PromptBuilder.buildStable(input)
-        if (systemText != null) request.add(ChatMessage(role = "system", content = systemText))
+        // 用户改附加指令 / 导入删除 Skill 时稳定层文本会变：位置 0 一经发出即固定，变化改为
+        // 在历史之后追加一条完整的新 system（见 [stableSystemFor]），只有通道不支持历史内 system 时才替换。
+        val systemText = PromptBuilder.buildStable(input, windowTokens())
+        val (slotSystem, appendedSystem) = stableSystemFor(toolContext, systemText)
+        if (slotSystem != null) request.add(ChatMessage(role = "system", content = slotSystem))
 
         // 工作区指令文件（AGENTS.md / CLAUDE.md 系列）：每次请求前读取，用户修改文件后下一轮即生效。
          // 存在时必须每轮携带：指令仅进入请求视图、不写入 messages，请求视图每轮重建，
@@ -789,13 +989,20 @@ class AgentLoop(
         }
         request.addAll(viewMessages)
 
-         // 运行状态以**独立的一条 user 消息**跟在所属用户消息之后，不得拼入用户消息正文：
-         // 拼入时模型会将其视为用户原话的一部分，曾两次回答「本轮消息未附带状态块」。
+        // 运行状态以**独立的一条 user 消息**跟在所属用户消息之后，不得拼入用户消息正文：
+        // 拼入时模型会将其视为用户原话的一部分，曾两次回答「本轮消息未附带状态块」。
         // 只识别新格式（抬头 = PromptBuilder.SNAPSHOT_MARKER）：旧会话中的旧快照带有权限档 / 计划模式，
         // 拼回请求等于将过期状态重新提供给模型，一律跳过。
+        // 语音朗读提示（ttsNotice）同样在此展开：写入时即随消息持久化，位置随历史固定，
+        // 每轮请求在该消息之后展开为一条独立 system 消息（DSH RuntimeContextProjection 的
+        // retained-diff 语义——只在状态变化时写入一次，此后由历史原样携带，跨回合前缀不移动）。
+        val ttsNoticeSeen = request.any { it.role == "user" && it.ttsNotice.isNotEmpty() }
         val withState = ArrayList<ChatMessage>(request.size + 4)
         for (message in request) {
             withState.add(message)
+            if (message.role == "user" && message.ttsNotice.isNotEmpty()) {
+                withState.add(ChatMessage(role = "system", content = message.ttsNotice))
+            }
             if (message.role == "user" &&
                 message.runtimeSnapshot.startsWith(PromptBuilder.SNAPSHOT_MARKER)
             ) {
@@ -804,9 +1011,55 @@ class AgentLoop(
         }
         request.clear()
         request.addAll(withState)
+        // 两条只存在于请求视图的追加消息，顺序固定：历史 → 追加 system（稳定层变化）→ 追加快照（状态变化）。
+        // 都不写回 messages、不落盘：下一轮请求按原历史重建，历史段因此逐字节不变。
+        appendedSnapshot?.let { request.add(ChatMessage(role = "user", content = it)) }
+        if (appendedSystem != null) {
+            // 末尾是快照时把 system 插在它之前，请求保持「最后一条是 user」的形状
+            val trailingSnapshot = request.lastOrNull()?.let {
+                it.role == "user" && it.content.startsWith(PromptBuilder.SNAPSHOT_MARKER)
+            } == true
+            request.add(
+                if (trailingSnapshot) request.size - 1 else request.size,
+                ChatMessage(role = "system", content = appendedSystem)
+            )
+        }
+        // 序列前缀断言（仅 tts 生效会话记录）：把本次请求的消息序列与同一会话上一请求对比——
+        // 前 K 条（K = 上一请求条数 − 其仅存在于请求视图的尾差）必须逐字节一致。
+        // 朗读提示随消息持久化、位置恒定，属于序列的稳定部分；相邻请求（跨回合亦然）一致
+        // ⇒ 历史段未被改写、注入只出现在历史追加位，服务端前缀缓存可完整复用。
+        // 尾差 = 上一请求末尾「不写回消息」的追加条（追加快照 / 追加 system），本就不该出现在下一请求里。
+        if (ttsNoticeSeen) {
+            val seqHash = shortHash(request.joinToString(SEQ_DELIM) { it.role + SEQ_ROLE_DELIM + it.content })
+            val prev = lastSeqBySession[toolContext.sessionId]
+            val tailOnly = (if (appendedSnapshot != null) 1 else 0) + (if (appendedSystem != null) 1 else 0)
+            val verdict = if (prev == null) {
+                "本进程该会话首次记录"
+            } else {
+                val comparableCount = prev.first - prev.third
+                if (comparableCount in 1..request.size) {
+                    val prefixHash = shortHash(
+                        request.take(comparableCount).joinToString(SEQ_DELIM) { it.role + SEQ_ROLE_DELIM + it.content }
+                    )
+                    if (prefixHash == prev.second) {
+                        "与上一请求前 " + comparableCount + " 条一致（历史段未改写）"
+                    } else {
+                        "与上一请求前 " + comparableCount + " 条不一致（历史段被改写，需排查）"
+                    }
+                } else {
+                    "上一请求序列 " + prev.first + " 条不可比（超出本次范围）"
+                }
+            }
+            lastSeqBySession[toolContext.sessionId] = Triple(request.size, seqHash, tailOnly)
+            FileLog.log(
+                "tts",
+                "请求序列 " + request.size + " 条 sha8 " + seqHash + "；" + verdict +
+                    "；尾部摘录：" + request.takeLast(4).joinToString(" | ") { describeTail(it) }
+            )
+        }
          // 模式 / 权限档的「刚刚变了」语句不再单独发送：它已作为「本轮变化」写入运行时快照
         // （见上方 changeLines），与状态行同处一块。位置与来源仅保留一处，模型不会在
-         // 「快照与末尾提示不一致」之间作出选择。
+        // 「快照与末尾提示不一致」之间作出选择。
         if (start > 0 || withSummary) {
             FileLog.log(
                 "context",
@@ -848,6 +1101,7 @@ class AgentLoop(
         val calls = LinkedHashMap<Int, ToolCall>()
         var content = ""
         var reasoning = ""
+        var reasoningSignature = ""
         var failed = false
         // 本次尝试的失败分类与等待时长：重试判定、退避等待与最终错误节点都用这一份
         var attemptFailureCode = ""
@@ -874,13 +1128,37 @@ class AgentLoop(
             lastGenMillis = totalGenMs
         }
 
-        /** 把流里的当前内容写回 messages 的 assistant 占位：替换同一个下标，界面才能实时刷新。 */
-        fun publish() {
+        /**
+         * 界面写入节流窗：约一帧。
+         *
+         * 一次 `messages[index] = ...` 是整表一条状态记录，一次替换会让所有读过该列表的组合
+         * （顶部状态行、输入区、消息列、每个可见回合）在同一帧里全部失效重组。模型输出速率
+         * 高于刷新率时，这些重组叠加在同一帧上，是流式掉帧的主因；而 MarkdownText 本身已按帧
+         * 合批（`snapshotFlow` + `conflate` + `withFrameNanos`），逐 token 写入换不来任何多出的
+         * 可见帧——同一帧内被丢弃的中间版本，在改动前也从未被渲染过。
+         *
+         * 因此写入降到「至多约每帧一次」：中间版本直接丢弃，不排队。丢弃只延迟刷新，不丢文本：
+         * 流正常结束、被取消、抛异常三条路径都会调用一次 `publish(force = true)`。
+         */
+        val publishIntervalNanos = 16_000_000L
+        var lastPublishAtNanos = 0L
+
+        /**
+         * 把流里的当前内容写回 messages 的 assistant 占位：替换同一个下标，界面才能实时刷新。
+         *
+         * [force] 为 true 时跳过节流窗，立即写入——用于流结束、取消、异常这三处收尾，
+         * 保证落盘与重试判定读到的一定是最后一个 token 之后的最新内容。
+         */
+        fun publish(force: Boolean = false) {
             if (index !in messages.indices) return
+            val now = System.nanoTime()
+            if (!force && now - lastPublishAtNanos < publishIntervalNanos) return
+            lastPublishAtNanos = now
             messages[index] = ChatMessage(
                 role = "assistant",
                 content = content,
                 reasoningContent = reasoning.ifEmpty { null },
+                reasoningSignature = reasoningSignature.ifEmpty { null },
                 toolCalls = calls.values.toList()
             )
         }
@@ -896,6 +1174,8 @@ class AgentLoop(
             reasoning = ""
             calls.clear()
             failed = false
+            // 新一次尝试必须有独立的节流窗：清零后第一次增量立即上屏，不等上一轮遗留的时间戳
+            lastPublishAtNanos = 0L
             attemptFailureCode = ""
             attemptRetryAfterMs = null
             attemptFailureText = ""
@@ -941,6 +1221,41 @@ class AgentLoop(
              // 屏障①：发送请求前落盘。此刻历史中已有用户提问与上次的工具结果，
             // 在此崩溃仅丢失「尚未生成的回答」，不会产生无法解释的不完整记录。
             checkpoint(onCheckpoint, "before-request")
+            // 图片 base64 只为 request 视图临时挂上：不修改 messages（那会累积 base64 导致 OOM），
+            // 只替换 request ArrayList 里的引用——克隆消息、挂 imageDataUrls，用完 GC 回收。
+            // 被卸载的图片（消息自带 imageOffload）不挂 base64，改为在正文末尾追加占位文本。
+            //
+            // Files 通道反过来：图片由 provider 按路径逐张读文件上传，请求视图里一张 base64 都不挂——
+            // 挂载会把全部历史图同时驻留内存（OOM 峰值的来源）。占位文本仍要追加给模型。
+            val fileImages = usesFileImages()
+            if (fileImages) {
+                if (request.any { it.imageOffload.isNotEmpty() }) {
+                    for (i in request.indices) {
+                        val m = request[i]
+                        if (m.role != "user" || m.images.isEmpty() || m.imageOffload.isEmpty()) continue
+                        val notes = m.images.filter { it in m.imageOffload }
+                            .map { offloadedImageText(it, m.imageMeta.firstOrNull { meta -> meta.path == it }) }
+                        if (notes.isEmpty()) continue
+                        request[i] = m.copy(content = m.content + "\n\n" + notes.joinToString("\n"))
+                    }
+                }
+            } else if (imageDataUrlByPath.isNotEmpty() || request.any { it.imageOffload.isNotEmpty() }) {
+                for (i in request.indices) {
+                    val m = request[i]
+                    if (m.role != "user" || m.images.isEmpty()) continue
+                    val urls = if (imageDataUrlByPath.isEmpty()) emptyList()
+                    else m.images.mapNotNull { imageDataUrlByPath[it] }
+                    val notes = if (m.imageOffload.isEmpty()) emptyList()
+                    else m.images.filter { it in m.imageOffload }
+                        .map { offloadedImageText(it, m.imageMeta.firstOrNull { meta -> meta.path == it }) }
+                    if (urls.isEmpty() && notes.isEmpty()) continue
+                    request[i] = m.copy(
+                        content = if (notes.isEmpty()) m.content
+                        else m.content + "\n\n" + notes.joinToString("\n"),
+                        imageDataUrls = urls
+                    )
+                }
+            }
 
         try {
             provider.stream(
@@ -949,7 +1264,10 @@ class AgentLoop(
                     messages = request,
                     tools = specs,
                     thinking = thinking,
-                    reasoningEffort = if (thinking) thinkingEffort else null
+                    reasoningEffort = if (thinking) thinkingEffort else null,
+                    // Files 通道把根目录交给 provider：它按 messages 里的相对路径逐张读文件上传，
+                    // 请求期不生成任何 base64；内联通道保持 null，行为完全不变。
+                    imageRoot = if (fileImages) toolContext.workspaceRoot.absolutePath else null
                 )
             ).collect { event ->
                 when (event) {
@@ -961,6 +1279,11 @@ class AgentLoop(
                             reasoning += visible
                             publish()
                         }
+                    }
+
+                    is LlmEvent.ReasoningSignature -> {
+                        // 只累计，不触发界面刷新：签名不是给人看的内容
+                        reasoningSignature += event.signature
                     }
 
                     is LlmEvent.ContentDelta -> {
@@ -1064,6 +1387,10 @@ class AgentLoop(
                 }
             }
         } catch (e: CancellationException) {
+            // 用户点停止 / 切走会话 / 回合被取消：节流窗里可能还压着最后一两个 token，
+            // 这里补写一次再抛出，否则落盘正文会比改动前（逐 token 写入）少一截。
+            // 只补写，不 flush 过滤器尾部缓冲——那是既有的取消语义，不在这里改变。
+            publish(force = true)
             throw e
         } catch (e: Exception) {
             failed = true
@@ -1106,6 +1433,10 @@ class AgentLoop(
             attemptFailureRaw = "模型没有返回任何内容"
             attemptFailureText = "模型没有返回任何内容"
         }
+        // 收尾强制写入：把过滤器 flush 出来的尾部，以及节流窗内压着的最后一个增量落到 messages。
+        // 后续的重试判定（本轮有没有产出、有没有工具调用）、工具执行与落盘都读这一份，
+        // 因此这里不能依赖节流窗——改动前每个 token 都写，最后一次写入恰好也在这一刻。
+        publish(force = true)
         return !failed
         }
 

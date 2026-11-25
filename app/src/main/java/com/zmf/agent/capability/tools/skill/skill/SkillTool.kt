@@ -1,6 +1,6 @@
 package com.zmf.agent.capability.tools.skill.skill
 
-import com.zmf.agent.capability.skill.SkillStore
+import com.zmf.agent.core.store.SkillStore
 import com.zmf.agent.core.model.PermissionLevel
 import com.zmf.agent.capability.tools.Tool
 import com.zmf.agent.capability.tools.ToolContext

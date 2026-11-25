@@ -4,6 +4,7 @@ import com.zmf.agent.capability.storage.StorageReclaimer
 import com.zmf.agent.capability.tools.Tool
 import com.zmf.agent.capability.tools.ToolContext
 import com.zmf.agent.capability.tools.ToolResult
+import com.zmf.agent.capability.tools.session.support.SessionRecords
 import com.zmf.agent.core.model.PermissionLevel
 import com.zmf.agent.core.store.SessionStore
 import com.zmf.agent.core.store.WorkSpaceStore
@@ -48,10 +49,14 @@ class WorkspaceDeleteTool : Tool {
         WorkSpaceStore.save(ctx.context, remaining)
         // 其下空白会话直接删除：它从未转正，留在未分类只会成为不可见的残留
         val sessions = SessionStore.load(ctx.context)
+        val blanks = sessions.filter { it.workspaceId == id && it.blank }
         val keep = sessions.filterNot { it.workspaceId == id && it.blank }
         val released = keep.map { if (it.workspaceId == id) it.copy(workspaceId = null) else it }
         // 有变化才写盘：无变化时避免整表重写会话文件
         if (released != sessions) SessionStore.save(ctx.context, released)
+        // 空白会话是被真删掉的：save 只做逐会话 upsert，不显式清就会在磁盘上留下
+        // 没有归属的正文、索引项与旁路 JSON（计划／目标／待办／草稿／队列／格局键）
+        blanks.forEach { SessionRecords.purge(ctx.context, it.id) }
         val outcome = StorageReclaimer.reclaim(ctx.context, space.storageId, space.name, remaining, released)
         val suffix = when (outcome.result) {
             StorageReclaimer.Result.TRASHED -> "；内置目录已移入回收站，保留 30 天"

@@ -64,16 +64,25 @@ object BalanceClient {
     /**
      * 查一次余额。
      *
-     * [apiKey] / [baseUrl] 由调用方完整传入，此处不读取配置：配置读取属于上层职责（上层知晓当前 provider），
-     * infra 仅负责发送请求；此处不回落至配置读取层，以避免 infra 反向依赖业务配置层。
+     * [apiKey] / [baseUrl] / [balancePath] 由调用方完整传入，此处不读取配置：配置读取属于上层职责
+     * （上层知晓当前 provider），infra 仅负责发送请求；此处不回落至配置读取层，以避免 infra 反向依赖业务配置层。
+     *
+     * [balancePath] 为 null 表示当前 provider 尚未登记余额接口；此时直接返回「不支持」，不发起请求。
      */
-    suspend fun fetchBalance(apiKey: String, baseUrl: String): BalanceResult {
+    suspend fun fetchBalance(
+        apiKey: String,
+        baseUrl: String,
+        balancePath: String? = PATH_BALANCE
+    ): BalanceResult {
         val key = apiKey.trim()
         val trimmedBase = baseUrl.trim().trimEnd('/')
         if (key.isEmpty() || trimmedBase.isEmpty()) {
             return BalanceResult(ok = false, error = "还没有配置 API 密钥或端点，请在设置 → 模型里填写。")
         }
-        val endpoint = trimmedBase + PATH_BALANCE
+        if (balancePath.isNullOrBlank()) {
+            return BalanceResult(ok = false, error = "当前模型提供商暂不支持余额查询。")
+        }
+        val endpoint = trimmedBase + balancePath
 
         return try {
             withContext(Dispatchers.IO) { request(endpoint, key) }

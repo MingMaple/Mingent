@@ -382,4 +382,29 @@ object DshIcons {
         strokePath("M15.0 12.2H19.8", width = ICON_STROKE)
         strokePath("M9.0 12.2C9.0 13.7 10.3 14.9 12.0 14.9C13.7 14.9 15.0 13.7 15.0 12.2", width = ICON_STROKE)
     }.build()
+
+    /**
+     * 语音朗读：一只喇叭与两道声波，表示「把文字读出来」。
+     *
+     * 与上面同一套 24 网格、1.8 线宽、仅描边；两道声波分别对应近距离与远距离的音量。
+     */
+    val Speaker: ImageVector = saltIcon24().apply {
+        strokePath("M11.4 6.3L7.4 9.7H4.6V14.3H7.4L11.4 17.7Z", width = ICON_STROKE)
+        strokePath("M14.5 9.5C15.5 10.5 15.5 13.5 14.5 14.5", width = ICON_STROKE)
+        strokePath("M17.2 7.1C19.2 9.1 19.2 14.9 17.2 16.9", width = ICON_STROKE)
+    }.build()
+
+    /**
+     * 分享：三个节点与两条连线，即系统里通行的「交给其他应用」符号。
+     *
+     * 用于预览页顶栏。原入口是「↗」，与浏览页的「转发」同形，两个不同动作共用一个字形会误读；
+     * 分享要表达的是「这份内容由用户挑一个应用接手」，节点图正好表示一物分发给多方。
+     */
+    val Share: ImageVector = saltIcon24().apply {
+        strokePath("M15.2 6A2.4 2.4 0 1 0 20 6A2.4 2.4 0 1 0 15.2 6", width = ICON_STROKE)
+        strokePath("M4 12A2.4 2.4 0 1 0 8.8 12A2.4 2.4 0 1 0 4 12", width = ICON_STROKE)
+        strokePath("M15.2 18A2.4 2.4 0 1 0 20 18A2.4 2.4 0 1 0 15.2 18", width = ICON_STROKE)
+        strokePath("M15.1 7.4L8.9 10.6", width = ICON_STROKE)
+        strokePath("M8.9 13.4L15.1 16.6", width = ICON_STROKE)
+    }.build()
 }

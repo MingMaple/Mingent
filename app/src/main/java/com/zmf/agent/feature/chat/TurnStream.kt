@@ -8,7 +8,6 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -52,7 +51,7 @@ import androidx.compose.ui.unit.sp
 import com.zmf.agent.capability.loop.ModelRetryInfo
 import com.zmf.agent.capability.tools.ToolCategory
 import com.zmf.agent.capability.tools.toolCategoryOf
-import com.zmf.agent.capability.tools.toolHeadline
+import com.zmf.agent.capability.tools.stepDescription
 import com.zmf.agent.core.model.ChatMessage
 import com.zmf.agent.core.model.ToolCall
 import com.zmf.agent.uikit.common.BoundedScrollColumn
@@ -279,17 +278,17 @@ private data class LiveHeader(val label: String, val detail: String)
 /** 分析档的组头标题：DSH 在没有运行中的工具时给出的就是这一句（`stepProcess.thinking`）。 */
 private const val LIVE_ANALYZING = "正在分析请求"
 
-/** 缺省档的细节里，最近一次调用的标题只留一小截：同一行还要放「已调用 N 次工具」。 */
-private const val LIVE_RECENT_LIMIT = 26
-
 /**
- * 运行中组头：活动（哪个工具在跑）+ 细节（工具调用本身或最新流式文本）。
+ * 运行中组头：活动（哪个工具在跑）+ 细节（模型写的目的，或最新流式文本）。
  *
  * 三种情况依次判定，与 DSH 的 `processActivity` 同序：
- * 1. 有未返回的调用 → 活动取该调用的类别动词，细节取它的 [toolHeadline]（工具名与参数，即「工具调用」本身）；
+ * 1. 有未返回的调用 → 活动取该调用的类别动词，细节只取模型写的 [stepDescription]；
  * 2. 没有未返回的调用、最后一段是思考 → 活动回到分析档，细节取最新完成段落的首行（流式文本）；
- * 3. 工具已返回、下一段还没到 → 活动仍是分析档，细节报出已调用次数与最近一次调用的标题；
+ * 3. 工具已返回、下一段还没到 → 活动仍是分析档，细节报出已调用次数并附最近一次调用的目的。
  *    这一档原来写作「正在准备下一步…」，一句话里既没有工具也没有文本，等于整行没有信息。
+ *
+ * 细节不得退回参数摘要：组头只有一行，路径与命令撑长后必被省略号截断，反而读不出这一步在做什么。
+ * 模型没写目的时宁可不显示细节，只留类别动词一句。
  */
 private fun liveHeader(group: ProcessGroup, all: List<ChatMessage>): LiveHeader {
     val calls = group.members.filterIsInstance<TurnSegment.Call>()
@@ -297,13 +296,13 @@ private fun liveHeader(group: ProcessGroup, all: List<ChatMessage>): LiveHeader 
     if (pending != null) {
         return LiveHeader(
             runningLabel(toolCategoryOf(pending.call.name)),
-            toolHeadline(pending.call.name, pending.call.arguments)
+            stepDescription(pending.call.arguments).orEmpty()
         )
     }
     val tail = group.members.lastOrNull()
     if (tail is TurnSegment.Think) return LiveHeader(LIVE_ANALYZING, livePreview(tail.text))
     val last = calls.lastOrNull() ?: return LiveHeader(LIVE_ANALYZING, "")
-    val recent = toolHeadline(last.call.name, last.call.arguments, LIVE_RECENT_LIMIT)
+    val recent = stepDescription(last.call.arguments).orEmpty()
     val detail = buildString {
         append("已调用 ").append(calls.size).append(" 次工具")
         if (recent.isNotBlank()) append(" · ").append(recent)
@@ -601,7 +600,12 @@ internal fun TurnStream(
     bubbleColor: Color,
     cardColor: Color,
     // 置入过程底板时为 true：思考与旁白让位于底板，工具卡保持卡片形态
-    inPanel: Boolean = false
+    inPanel: Boolean = false,
+    /**
+     * 按块双击回调（消息下标, 块下标）：仅当本条正在被朗读时由调用方传入，
+     * 供「双击某段从该段重听」使用；null 时正文气泡不挂双击手势，行为零变化。
+     */
+    onBodyDoubleTap: ((Int, Int) -> Unit)? = null
 ) {
     val gap = if (inPanel) 6.dp else 8.dp
     Column(verticalArrangement = Arrangement.spacedBy(gap)) {
@@ -622,13 +626,12 @@ internal fun TurnStream(
 
                     is TurnSegment.Body -> TurnBodyBubble(
                         text = segment.text,
-                        // 光标只画在「最后一小段正文」上：流式途中正文可能分几段落下，
-                        // 每段均挂光标会显得多处同时输入
-                        showCaret = streaming &&
-                            segment.messageIndex == lastMessageIndex &&
-                            position == segments.lastIndex,
                         bubbleColor = bubbleColor,
-                        inPanel = inPanel
+                        inPanel = inPanel,
+                        messageIndex = segment.messageIndex,
+                        onDoubleTap = onBodyDoubleTap?.let { callback ->
+                            { block: Int -> callback(segment.messageIndex, block) }
+                        }
                     )
 
                     is TurnSegment.Call -> {
@@ -715,9 +718,12 @@ internal fun TurnProcessPanel(content: @Composable () -> Unit) {
 @Composable
 private fun TurnBodyBubble(
     text: String,
-    showCaret: Boolean,
     bubbleColor: Color,
-    inPanel: Boolean = false
+    inPanel: Boolean = false,
+    /** 本条正文所属消息的首条下标：双击跳段需要它把块下标换算到脚本单元。 */
+    messageIndex: Int = -1,
+    /** 双击该气泡内某块时回调块下标；null 表示不挂双击手势。 */
+    onDoubleTap: ((Int) -> Unit)? = null
 ) {
     // 过程区中的旁白不使用气泡：直接铺于底板上、字号降低一档、颜色退一档，
     // 使其明显弱于下方最终回复：需要区分的正是这两者。
@@ -725,7 +731,8 @@ private fun TurnBodyBubble(
         MarkdownText(
             text = text,
             fontSize = 13.5.sp,
-            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.82f)
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.82f),
+            onBlockDoubleTap = onDoubleTap
         )
         return
     }
@@ -745,9 +752,10 @@ private fun TurnBodyBubble(
     ) {
         Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
             MarkdownText(
-                text = if (showCaret) text + "▍" else text,
+                text = text,
                 fontSize = 15.sp,
-                color = MaterialTheme.colorScheme.onSurface
+                color = MaterialTheme.colorScheme.onSurface,
+                onBlockDoubleTap = onDoubleTap
             )
         }
     }

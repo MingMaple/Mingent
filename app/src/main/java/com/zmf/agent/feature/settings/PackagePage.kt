@@ -62,10 +62,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.zmf.agent.capability.mcp.McpManager
-import com.zmf.agent.capability.mcp.McpServer
-import com.zmf.agent.capability.mcp.McpServerStore
-import com.zmf.agent.capability.skill.SkillEntry
-import com.zmf.agent.capability.skill.SkillStore
+import com.zmf.agent.core.store.McpServer
+import com.zmf.agent.core.store.McpServerStore
+import com.zmf.agent.core.store.SkillEntry
+import com.zmf.agent.core.store.SkillStore
 import com.zmf.agent.capability.tools.ToolRegistry
 import com.zmf.agent.uikit.common.saltRowClickable
 import com.zmf.agent.uikit.common.stableStatusBarPadding

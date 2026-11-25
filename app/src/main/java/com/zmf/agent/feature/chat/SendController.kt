@@ -1,6 +1,8 @@
 package com.zmf.agent.feature.chat
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
@@ -26,6 +28,7 @@ import com.zmf.agent.core.model.BusySendMode
 import com.zmf.agent.core.model.ABORTED_BEFORE_DISPATCH
 import com.zmf.agent.core.model.ABORTED_IN_FLIGHT
 import com.zmf.agent.core.model.ChatMessage
+import com.zmf.agent.core.model.ImageMeta
 import com.zmf.agent.core.model.PermissionLevel
 import com.zmf.agent.core.model.ProducedArtifact
 import com.zmf.agent.core.notify.Notifier
@@ -37,16 +40,20 @@ import com.zmf.agent.core.store.SessionBusy
 import com.zmf.agent.core.store.UploadStore
 import com.zmf.agent.core.store.UsageLedger
 import com.zmf.agent.core.prefs.GeneralPrefs
+import com.zmf.agent.infra.llm.ModelCapability
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.MessageDigest
 
 /**
  * 目标自动续跑的轮次上限。
@@ -66,6 +73,20 @@ internal const val MAX_CONSECUTIVE_WAKES = 3
 
 /** 中止等待的记账间隔：组件不响应取消时，按这个节奏把已等待时长写进日志。 */
 private const val ABORT_WATCH_STEP_MS = 5_000L
+
+/**
+ * 单张图片的发送投影上限，与 DSH 的 DeepSeek 路由对齐。
+ *
+ * 请求体是基64后的全部历史图片之和：31 张 3.4MB 原图会膨胀到 114MB，组 JSON 时
+ * 单次分配 288MB 直接 OOM。DSH 的做法是给每张图定编码后字节目标（2MB）与边长上限
+ * （4096），再按像素预算（约 1024 视觉 token）缩小；我们照此投影，小图原样不动。
+ */
+private const val REQUEST_IMAGE_MAX_BYTES = 2 * 1024 * 1024
+private const val REQUEST_IMAGE_MAX_DIMENSION = 4096
+private const val REQUEST_IMAGE_MAX_PIXELS = 1024L * 1024L
+
+/** 质量阶梯：从高到低逐档试，命中字节目标即停；全不命中时取最后一档（最小）。 */
+private val REQUEST_IMAGE_QUALITIES = intArrayOf(85, 75, 65, 55, 45)
 
 /** 中止等待日志的 logcat 标签（真机 logcat 无输出时以文件日志为准）。 */
 private const val ABORT_LOG_TAG = "MingentAbort"
@@ -94,6 +115,8 @@ class SendController(
     private val endTurn: (String) -> Unit,
     private val context: ContextState,
     private val session: SessionController,
+    /** 该会话当前模型的能力（图片预算按 Files / 内联分档）；入参 sessionId。 */
+    private val capabilityOf: (String) -> ModelCapability,
     private val composer: ComposerState,
     private val scope: CoroutineScope,
     /** 每个回合新建一个循环实例：共用一个会互相覆盖计时与缓存指纹等账目（见 [LlmConfigController.newLoop]）。 */
@@ -114,7 +137,7 @@ class SendController(
     private val reloadTodos: () -> Unit,
     private val reloadPlans: () -> Unit,
     /** 收尾动作一律带会话：清的是**发起回合的那条会话**的清单与待执行计划。 */
-    private val dropFinishedTodos: (String) -> Unit,
+    private val clearTodos: (String) -> Unit,
     private val abandonPendingPlans: (String) -> Unit
 ) {
 
@@ -163,6 +186,40 @@ class SendController(
     /** 繁忙（正在生成回复）时又发消息的行为：排队等本轮结束，或插进正在跑的这一轮。 */
     var busyMode by mutableStateOf(GeneralPrefs.loadBusyMode(appContext))
         private set
+
+    /**
+     * 缺件拦截：本次发送里有图片在工作区中已缺失或已被替换。
+     *
+     * 非 null 时界面弹窗，用户可选择「这一张不发、其余继续」或取消本次发送。
+     * 只列出文件名，完整路径写在日志里。
+     */
+    var missingImagesRequest by mutableStateOf<MissingImagesRequest?>(null)
+        private set
+
+    /** 用户确认跳过缺件后要继续的那次发送；取消时清空，输入区内容原样保留。 */
+    private var pendingMissingRetry: (() -> Unit)? = null
+
+    /**
+     * 正在做摘要校验的会话。
+     *
+     * 校验要读盘，只能异步完成；这段时间里会话尚未进入回合状态，再次发送会绕过繁忙判断，
+     * 因此用这个集合挡住重复发送，避免同一批图片被两次校验、两个回合同时起跑。
+     */
+    private val imageGates = mutableSetOf<String>()
+
+    /** 用户选择「这一张不发、其余继续」。 */
+    fun skipMissingImagesAndContinue() {
+        val retry = pendingMissingRetry
+        pendingMissingRetry = null
+        missingImagesRequest = null
+        retry?.invoke()
+    }
+
+    /** 用户取消本次发送：不产生任何副作用，附件与草稿仍在输入区。 */
+    fun cancelMissingImages() {
+        pendingMissingRetry = null
+        missingImagesRequest = null
+    }
 
     /** 排队待发的消息，按会话分开：B 的队列不该被 A 的回合结束触发。 */
     private val queues = mutableMapOf<String, SnapshotStateList<QueuedMessage>>()
@@ -652,25 +709,128 @@ class SendController(
         redactBody: Boolean,
         titleSource: String?,
         /** 目标会话：省略＝当前显示的会话。队列补发会把原会话显式带回来。 */
-        sessionId: String = session.currentSessionId
+        sessionId: String = session.currentSessionId,
+        /** 用户已确认跳过的缺件路径：本轮不再尝试读取或发送这些图片。 */
+        skipImages: Set<String> = emptySet()
     ): Boolean {
+        // 用户确认跳过的那几张先摘掉，后续上限、正文说明与请求都只面对剩下的图
+        val sendableImages = images.filterNot { it.relPath in skipImages }
         // 只发附件 / 只发图片、不写字也算一次提问；三者都空才真的没得发
-        if (text.isBlank() && files.isEmpty() && images.isEmpty()) return false
+        if (text.isBlank() && files.isEmpty() && sendableImages.isEmpty()) return false
         // 会话被后台定时回合占着：在产生任何副作用（记轮次、收清单）之前就拒绝，避免白记一次
         if (SessionBusy.isBusy(sessionId)) {
             reportError("该会话正在后台执行定时任务，请稍后重试")
             return false
         }
+        // 缺件拦截必须排在一切副作用之前：图片缺失或被替换时先问用户，不静默改前缀
+        if (skipImages.isEmpty()) {
+            val unusable = unusableImages(session.currentWorkspaceRoot(), sessionId, sendableImages)
+            if (unusable.isNotEmpty()) {
+                requestSkipImages(unusable, text, files, images, scope, programmatic, clearComposer, redactBody, titleSource, sessionId, skipImages)
+                return false
+            }
+        }
+        // 摘要校验同样要读盘，而拦截必须发生在一切副作用之前：先在 IO 里读一次并顺带完成编码，
+        // 通过后再进入 [proceedDispatch]；编码结果直接复用，整轮只读一次盘。
+        val plan = digestPlan(sessionId, sendableImages, skipImages)
+        if (plan != null) {
+            if (!imageGates.add(sessionId)) {
+                reportError("正在校验图片，请稍候再发送")
+                return false
+            }
+            val root = session.currentWorkspaceRoot()
+            // Files 通道的图片在请求期由 provider 按路径读文件上传，校验只需摘要/尺寸，不必编码 base64
+            val encodeInline = !capabilityOf(sessionId).compatFlags.supportsFilesApi
+            this.scope.launch {
+                try {
+                    val checked = preflightImages(root, plan, encodeInline)
+                    withContext(Dispatchers.Main) {
+                        if (checked.unusable.isNotEmpty()) {
+                            requestSkipImages(
+                                checked.unusable, text, files, images, scope, programmatic,
+                                clearComposer, redactBody, titleSource, sessionId, skipImages
+                            )
+                        } else {
+                            proceedDispatch(
+                                text, files, images, scope, programmatic, clearComposer, redactBody,
+                                titleSource, sessionId, skipImages, checked.encoded
+                            )
+                        }
+                    }
+                } finally {
+                    imageGates.remove(sessionId)
+                }
+            }
+            return true
+        }
+        return proceedDispatch(
+            text, files, images, scope, programmatic, clearComposer, redactBody,
+            titleSource, sessionId, skipImages, emptyMap()
+        )
+    }
+
+    /** 记下不可用的图片并挂起本次发送，等用户选择跳过或取消。 */
+    private fun requestSkipImages(
+        unusable: List<String>,
+        text: String,
+        files: List<PendingFile>,
+        images: List<PendingFile>,
+        scope: CoroutineScope,
+        programmatic: Boolean,
+        clearComposer: Boolean,
+        redactBody: Boolean,
+        titleSource: String?,
+        sessionId: String,
+        skipImages: Set<String>
+    ) {
+        FileLog.log("chat", "发送前发现图片缺件或被替换：" + unusable.joinToString("、"))
+        pendingMissingRetry = {
+            dispatch(
+                text = text,
+                files = files,
+                images = images,
+                scope = scope,
+                programmatic = programmatic,
+                clearComposer = clearComposer,
+                redactBody = redactBody,
+                titleSource = titleSource,
+                sessionId = sessionId,
+                skipImages = skipImages + unusable
+            )
+        }
+        missingImagesRequest = MissingImagesRequest(unusable.map { File(it).name })
+    }
+
+    /**
+     * 缺件与摘要校验都通过之后的开跑路径：从这里开始才产生可观察的副作用。
+     *
+     * @param preloaded 摘要校验时已读盘并编码好的图片，按工作区相对路径索引；编码阶段直接复用。
+     */
+    private fun proceedDispatch(
+        text: String,
+        files: List<PendingFile>,
+        images: List<PendingFile>,
+        scope: CoroutineScope,
+        programmatic: Boolean,
+        clearComposer: Boolean,
+        redactBody: Boolean,
+        titleSource: String?,
+        sessionId: String,
+        skipImages: Set<String>,
+        preloaded: Map<String, EncodedImage>
+    ): Boolean {
+        val sendableImages = images.filterNot { it.relPath in skipImages }
         // 用户开口了：连续唤醒的预算复位（封顶只约束「用户不在场时的自激链」）
         if (!programmatic) consecutiveWakes.remove(sessionId)
-        // 新一轮提问：上一轮已经全部打勾的清单在这里收掉（必须在开跑前同步做完，见函数注释）。
-        // 一律带本回合的会话：在 B 发一句话不得动 A 的清单与计划
-        dropFinishedTodos(sessionId)
+        // 新一轮用户提问：上一轮清单无条件作废（不再判断是否全部完成，必须在开跑前同步做完）。
+        // 一律带本回合的会话：在 B 发一句话不得动 A 的清单与计划。
+        // App 代发（定时任务、后台结算、peer 投递）不算用户提问，不碰 TodoStore。
+        if (!programmatic) clearTodos(sessionId)
         // 用户没点按钮就直接接着聊：那份计划就此作废（按钮变灰），要执行得重新交一份新的
         abandonPendingPlans(sessionId)
         // 兜底再夹一次上限：入队时已经卡过，这里防的是历史队列里带回来的超量图片
-        val used = images.take(MAX_IMAGES)
-        val tooManyImages = images.size > MAX_IMAGES
+        val used = sendableImages.take(MAX_IMAGES)
+        val tooManyImages = sendableImages.size > MAX_IMAGES
         val prompt = promptWithAttachments(text, files, used)
 
         // 用户亲手提问记一轮：轮次进总账，删会话不会让全局轮次下降（App 代发不算）
@@ -693,10 +853,68 @@ class SendController(
             programmatic = programmatic,
             clearComposer = clearComposer,
             redactBody = redactBody,
-            sessionId = sessionId
+            sessionId = sessionId,
+            skipImages = skipImages,
+            preloaded = preloaded
         )
         return true
     }
+
+    /**
+     * 本轮需要做摘要校验的图片集合；null 表示无需前置校验。
+     *
+     * 只覆盖本轮**必然会读盘**的图片：本次待发图片，以及尚无 data URL 的历史 user 图片。
+     * 已有 data URL 的历史图片本轮不读盘，只由存在性与字节数两项快速检查把关，
+     * 这样摘要校验不会额外多读一遍文件。
+     *
+     * @return 待校验路径与落盘摘要索引；集合里没有任何可比对的摘要时返回 null
+     */
+    private fun digestPlan(
+        sessionId: String,
+        sendable: List<PendingFile>,
+        skipImages: Set<String>
+    ): DigestPlan? {
+        val recorded = HashMap<String, ImageMeta>()
+        for (message in messagesOf(sessionId)) {
+            for (meta in message.imageMeta) recorded[meta.path] = meta
+        }
+        val targets = LinkedHashSet<String>()
+        for (image in sendable.take(MAX_IMAGES)) targets.add(image.relPath)
+        for (message in messagesOf(sessionId)) {
+            if (message.role != "user" || message.images.isEmpty() || message.imageDataUrls.isNotEmpty()) continue
+            // 已卸载的图不参与本次发送，文件即使丢失或被替换也不该弹窗
+            targets.addAll(message.images.filterNot { it in message.imageOffload })
+        }
+        targets.removeAll(skipImages)
+        val verifiable = targets.any { recorded[it]?.sha256?.isNotEmpty() == true }
+        return if (verifiable) DigestPlan(targets.toList(), recorded) else null
+    }
+
+    /**
+     * 在 IO 中逐张读盘、校验摘要并编码；读盘只发生这一遍。
+     *
+     * 读不到的图片与摘要不一致的图片都算不可用：前者等价于缺件，后者说明工作区副本已被替换。
+     * 摘要不一致的前后值由 [encodeOne] 写入日志，这里只负责分类。
+     *
+     * @param encode false = Files 通道：只读盘算摘要/尺寸，不编码 base64（见 [encodeOne]）。
+     */
+    private suspend fun preflightImages(root: File, plan: DigestPlan, encode: Boolean = true): ImagePreflight =
+        withContext(Dispatchers.IO) {
+            val encoded = LinkedHashMap<String, EncodedImage>()
+            val unusable = ArrayList<String>()
+            for (rel in plan.paths) {
+                val image = encodeOne(root, rel, plan.recorded[rel], encode)
+                val recorded = plan.recorded[rel]
+                if (image == null || (recorded != null && recorded.sha256.isNotEmpty() &&
+                        recorded.sha256 != image.meta.sha256)
+                ) {
+                    unusable.add(rel)
+                } else {
+                    encoded[rel] = image
+                }
+            }
+            ImagePreflight(unusable, encoded)
+        }
 
     /**
      * 起一个回复回合（校验通过之后的一切都在这里）。
@@ -721,7 +939,11 @@ class SendController(
         clearComposer: Boolean = true,
         redactBody: Boolean = false,
         /** 这一轮在*哪条会话*里跑：必填。并行时代会各跑各的，不能跟着「当前显示的会话」走。 */
-        sessionId: String
+        sessionId: String,
+        /** 用户已确认跳过的缺件路径：历史消息里的这些图不再尝试重编。 */
+        skipImages: Set<String> = emptySet(),
+        /** 摘要校验阶段已读盘并编码好的图片：编码阶段直接复用，不再二次读盘。 */
+        preloaded: Map<String, EncodedImage> = emptyMap()
     ) {
         reportError(null)
         // 会话级串行：定时任务正在同一会话执行时不再起新回合，否则两侧整份覆盖写会丢消息
@@ -816,6 +1038,13 @@ class SendController(
             // 用户消息在起跑前就已追加（见上方 userMessageIndex），因此起点就是它。
             var turnStart = userMessageIndex ?: turnMessages.size
             try {
+                // ⚠️ 防御性清理：Session 的 messages 可能残留修复前累积的 base64（导致 OOM），
+                // 也可能被并发回调写入。每次 startTurn 开头清一次，确保从干净状态起步。
+                for ((idx, m) in turnMessages.withIndex()) {
+                    if (m.imageDataUrls.isNotEmpty()) {
+                        turnMessages[idx] = m.copy(imageDataUrls = emptyList())
+                    }
+                }
                 // 发送前置检查：命中闸门时先摘要（阻塞，失败时静默回退兜底），摘要完成后再发送主请求
                 if (context.shouldSummarize(turnSessionId)) {
                     setActivity(turnSessionId, "正在压缩上下文…")
@@ -825,20 +1054,166 @@ class SendController(
                 }
                 // 工具的根目录取会话自身的存储单元：分组变化不会让运行根漂移
                 val root = session.currentWorkspaceRoot()
-                // 图片按路径现读现编成 data URL：只对这一次请求有效，不写进会话
-                val imagePaths = images.map { it.relPath }
-                val imageDataUrls = if (imagePaths.isEmpty()) {
-                    emptyList<String>()
+                // Files 通道：图片不在这里编码，交给 provider 按路径逐张读文件上传（请求期不驻留 base64）；
+                // 内联通道保持原行为（整批编码成 data URL）。
+                val fileImages = capabilityOf(turnSessionId).compatFlags.supportsFilesApi
+                // 本轮新消息的图片按路径现读现编成 data URL（只对这一次请求有效，不写进会话），
+                // 同时记下内容指纹，供后续发送校验缺件与替换。
+                val newImagePaths = images.map { it.relPath }
+                val newEncoded = if (newImagePaths.isEmpty()) {
+                    emptyList()
                 } else {
-                    encodeImages(root, imagePaths)
+                    encodeImages(root, newImagePaths, preloaded = preloaded, encode = !fileImages)
                 }
-                // 图片的 data URL 只在这一份内存正文上补齐：落盘时会排除（见 SessionStore）
-                if (userMessageIndex != null && imageDataUrls.isNotEmpty()) {
-                    turnMessages.getOrNull(userMessageIndex)?.let {
-                        turnMessages[userMessageIndex] = it.copy(imageDataUrls = imageDataUrls)
+                val newImageDataUrls = if (fileImages) emptyList() else newEncoded.mapNotNull { it?.dataUrl }
+                // 用户已确认跳过的缺件路径：从历史消息里摘掉引用，后续发送不再重复提示。
+                // 这是用户明确选择的结果，不属于静默改写；气泡上对应的缩略图随之消失。
+                if (skipImages.isNotEmpty()) {
+                    for ((idx, m) in turnMessages.withIndex()) {
+                        if (m.role != "user" || m.images.none { it in skipImages }) continue
+                        turnMessages[idx] = m.copy(
+                            images = m.images.filterNot { it in skipImages },
+                            // 引用已移除，卸载标记同步清理，避免残留路径占用预算计数
+                            imageOffload = m.imageOffload.filterNot { it in skipImages },
+                            imageMeta = m.imageMeta.filterNot { it.path in skipImages }
+                        )
                     }
                 }
+                // ⚠️ 关键：base64 是请求期临时数据，绝不写回 Session 的 turnMessages 对象——
+                // 否则历史每轮积累下来，组装请求 JSONObject 时会 OOM（实测 288MB 分配失败）。
+                // 所有编码结果收进 imageDataUrlByPath（图片路径 → dataUrl），
+                // 由 AgentLoop 在组装 request 视图时按路径临时给消息克隆挂上去，用完 GC 回收。
+                //
+                // 历史 user 消息的图片路径也要重新编码：APP 重启后 base64 丢失、只剩 images 相对路径；
+                // DSH 每次组装请求时遍历全部历史消息现读现编，我们这里等价处理。
+                // 用户已确认跳过的缺件路径不再重试。
+                val imageDataUrlByPath = LinkedHashMap<String, String>()
+                // 本轮新图的编码结果：按路径写进 Map。Files 通道不产出 base64，Map 保持为空。
+                if (!fileImages) {
+                    for ((i, path) in newImagePaths.withIndex()) {
+                        val url = newImageDataUrls.getOrNull(i)
+                        if (url != null) imageDataUrlByPath[path] = url
+                    }
+                }
+                // imageMeta 要落盘（摘要校验用），写回 messages（不是 base64，字节很小）
+                if (userMessageIndex != null && newEncoded.isNotEmpty()) {
+                    turnMessages[userMessageIndex] = turnMessages[userMessageIndex].copy(
+                        imageMeta = newEncoded.mapNotNull { image -> image?.meta }
+                    )
+                }
+                // 历史图编码：已卸载的路径不再读盘（卸载是持久决策，见 ChatMessage.imageOffload）
+                // Files 通道整段跳过：provider 请求时按路径逐张读文件，这里再编码一遍等于白驻留 base64。
+                if (!fileImages) {
+                    val pendingEncodes = mutableMapOf<Int, List<String>>()
+                    for ((idx, m) in turnMessages.withIndex()) {
+                        if (idx == userMessageIndex) continue
+                        if (m.role != "user" || m.images.isEmpty()) continue
+                        val paths = m.images.filterNot { it in skipImages || it in m.imageOffload }
+                        if (paths.isNotEmpty()) pendingEncodes[idx] = paths
+                    }
+                    if (pendingEncodes.isNotEmpty()) {
+                        val uniquePaths = pendingEncodes.values.flatten().distinct()
+                        val knownMeta = turnMessages.flatMap { it.imageMeta }.associateBy { it.path }
+                        val encoded = uniquePaths.zip(encodeImages(root, uniquePaths, knownMeta, preloaded))
+                            .mapNotNull { (path, image) -> image?.let { path to it } }
+                            .toMap()
+                        for ((path, image) in encoded) {
+                            imageDataUrlByPath[path] = image.dataUrl
+                        }
+                    }
+                }
+                // 图片投影汇总：只统计本次真正参与发送的图（已卸载的不算），
+                // 便于从日志直接看出「原图多大、投影后多大、还有多少没发」
+                if (imageDataUrlByPath.isNotEmpty()) {
+                    val projected = imageDataUrlByPath.values.sumOf { it.length }
+                    val kept = imageDataUrlByPath.keys
+                    val origin = turnMessages.flatMap { it.imageMeta }
+                        .filter { it.path in kept }.sumOf { it.bytes }
+                    FileLog.log(
+                        "chat",
+                        "发送图片投影：" + imageDataUrlByPath.size + " 张，原图 " +
+                            (origin / 1024 / 1024) + "MB，请求体 " + (projected / 1024 / 1024) + "MB"
+                    )
+                }
+                // 请求体图片预算按会话当前模型的通道分档（Files 128MiB / 内联 20MiB，DSH 口径）：
+                // 字节或数量超限时从最旧前缀开始卸载，一次一个量子（字节 / 数量），把整块余量
+                // 留给后续新增图片，避免每加一张图就改写前缀。卸载决策写回会话（持久化），之后不再重试。
+                //
+                // 口径按通道分开：Files 上传的是原始文件，预算按**原始字节**累计（与 DSH 的
+                // maxRequestFilesBytes 同口径）；内联请求体是 base64，按**字符数**累计才是真实增量。
+                run {
+                    val limits = capabilityOf(turnSessionId).inputLimits.images
+                    val requestBytes = limits.requestBytes
+                    val maxPerRequest = limits.maxPerRequest
+                    val metaByPath = turnMessages.flatMap { it.imageMeta }.associateBy { it.path }
+                    // 单张图计入预算的重量；缺失指纹时退回文件实际大小。
+                    val weightOf: (String) -> Long = { rel ->
+                        if (fileImages) {
+                            metaByPath[rel]?.bytes?.takeIf { it > 0L } ?: File(root, rel).length()
+                        } else {
+                            imageDataUrlByPath[rel]?.length?.toLong() ?: 0L
+                        }
+                    }
+                    // 参与本次发送的图片：Files 通道看「未卸载的路径」，内联通道看「已编码的路径」
+                    val active = LinkedHashSet<String>()
+                    for (m in turnMessages) {
+                        if (m.role != "user" || m.images.isEmpty()) continue
+                        for (rel in m.images) {
+                            if (rel in m.imageOffload) continue
+                            if (!fileImages && imageDataUrlByPath[rel] == null) continue
+                            active.add(rel)
+                        }
+                    }
+                    var budgetBytes = active.sumOf { weightOf(it) }
+                    var activeCount = active.size
+                    // 能力表为 null 即「不限」：不回退到任何默认值
+                    val overBytes = requestBytes != null && budgetBytes > requestBytes
+                    val overCount = maxPerRequest != null && activeCount > maxPerRequest
+                    if (!overBytes && !overCount) return@run
+                    val byteTarget = requestBytes?.let { it - (limits.offloadByteQuantum ?: 0L) } ?: Long.MAX_VALUE
+                    val countTarget = maxPerRequest?.let { it - (limits.offloadCountQuantum ?: 0) } ?: Int.MAX_VALUE
+                    var added = 0
+                    outer@ for ((idx, m) in turnMessages.withIndex()) {
+                        if (m.role != "user" || m.images.isEmpty()) continue
+                        if (budgetBytes <= byteTarget && activeCount <= countTarget) break
+                        val offloaded = m.imageOffload.toMutableSet()
+                        var changed = false
+                        for (path in m.images) {
+                            if (budgetBytes <= byteTarget && activeCount <= countTarget) break
+                            if (!active.remove(path)) continue
+                            // 先按当前口径减重，再清掉内联 map（Files 通道的 map 本就为空）
+                            budgetBytes -= weightOf(path)
+                            imageDataUrlByPath.remove(path)
+                            activeCount -= 1
+                            offloaded.add(path)
+                            changed = true
+                            added += 1
+                        }
+                        if (changed) {
+                            turnMessages[idx] = m.copy(imageOffload = offloaded.toList())
+                        }
+                        if (budgetBytes <= byteTarget && activeCount <= countTarget) break@outer
+                    }
+                    // 日志里带上本次实际用的是哪一档预算与计量口径，便于和服务端口径对时
+                    val budgetText =
+                        (requestBytes?.let { (it / 1024 / 1024).toString() + "MB" } ?: "不限") + " / " +
+                            (maxPerRequest?.let { it.toString() + " 张" } ?: "不限")
+                    FileLog.log(
+                        "chat",
+                        "图片卸载（" + (if (fileImages) "按原始字节" else "按 base64") + "）：新增 " +
+                            added + " 张最旧图片改为占位文本（累计 " +
+                            turnMessages.sumOf { it.imageOffload.size } + " 张），预算 " + budgetText +
+                            "，请求体剩余 " +
+                            (budgetBytes / 1024 / 1024) + "MB / " + activeCount + " 张"
+                    )
+                }
                 // 每个回合一个新循环实例：共用会把计时与缓存指纹等账目互相覆盖
+                // 朗读提示在本回合首请求前判定一次并写入本轮 opener（随消息持久化、位置随历史固定）；
+                // 判定此刻才落盘，回合没跑起来就不消耗恢复语
+                val ttsNotice = context.ttsPromptInjection(turnSessionId, userMessageIndex != null)
+                if (ttsNotice != null && userMessageIndex != null) {
+                    turnMessages[userMessageIndex] = turnMessages[userMessageIndex].copy(ttsNotice = ttsNotice)
+                }
                 val rounds = newLoop().run(
                     messages = turnMessages,
                     // null = 历史中已包含这条用户消息（本轮已在起跑前追加 / 插话续跑），循环不得再追加
@@ -864,8 +1239,12 @@ class SendController(
                     ),
                     ui = ui,
                     // 计划模式不作为参数传递：AgentLoop 每轮从 promptInput().planMode 实时读取
-                    images = imagePaths,
-                    imageDataUrls = imageDataUrls,
+                    images = newImagePaths,
+                    imageDataUrls = newImageDataUrls,
+                    // 历史图 + 本轮新图的 base64 override：key = 图片相对路径，value = dataUrl
+                    // AgentLoop 在组装 request 视图时按路径临时给消息克隆挂 base64，不污染 Session 的 messages
+                    // 被卸载的图不在这个 Map 里，AgentLoop 按消息自带的 imageOffload 生成占位文本
+                    imageDataUrlByPath = imageDataUrlByPath,
                     // 上下文溢出时压一次再重发（true = 压成了）。只从聊天页接：子智能体/定时任务
                     // 没有摘要能力，行为不该被这条路径改变
                     onOverflow = { context.onOverflowCompaction(turnSessionId) },
@@ -896,79 +1275,87 @@ class SendController(
                 )
                 FileLog.log("error", "运行异常：" + e, sessionId = turnSessionId)
             } finally {
-                setActivity(turnSessionId, null)
-                // 用户中止：半截内容照常落盘，但要打 interrupted 标记，并为未返回的调用补合成结果。
-                // 必须在下方落盘之前完成，否则重进会话看到的仍是「执行中…」且没有「已停止」。
-                if (stopped) {
-                    closeInterruptedTurn(turnMessages, turnStart, ui.startedCalls)
-                }
-                // 本轮用量写入气泡：必须位于下方落盘之前，否则该数字需等待
-                // 下一次保存才进盘；被用户停止时也已经收到的 usage 一样写进去，不丢。
-                context.writeTurnUsage(turnSessionId)
-                // 本次回复的步数只在这里加一次：本会话累计 + 全局总账（放 onRound 里会重复计）
-                context.commitSteps(turnSessionId)
-                // 时间账同理：一次回复只加一次，切会话回来还能接上。
-                // X06：本轮追加过用户消息才计一轮；墙钟与轮数一并折进会话字段（重启后累计仍在）
-                context.commitTiming(turnSessionId, turnCounts = userText != null)
-                // P32：回合已收尾，开合标记复位（放在落盘之前，meta 与消息事件同批进盘）
-                session.setTurnOpen(turnSessionId, false)
-                // 本轮产物：只认本回合内执行成功的 present 调用，挂到本轮最后一条 assistant 消息上
-                attachProduced(turnMessages, PresentArtifacts.collect(turnMessages.drop(turnStart)), turnStart)
-                // 终态失败写进消息流：与 DSH 的 turn-error 同口径，重进会话仍可见，
-                // 输入框上方不再内嵌「请求失败」。用户主动停止不算失败，不写。
-                if (!stopped) {
-                    val failText = ui.failure?.takeIf { it != imageNotice } ?: turnErrorText
-                    val failCode = ui.failureCode ?: turnErrorCode
-                    if (!failText.isNullOrBlank()) attachTurnError(turnMessages, failText, failCode)
-                }
-                // 回合已收尾：重试倒计时节点一并收起（成功 / 放弃 / 停止都要收）
-                ui.onModelRetry(null)
-                // 本轮浏览器租赁随之解除；失败不影响回合收尾
-                runCatching { BrowserAutomation.release() }
-                // 一轮（或被停止）结束后落盘：本会话必落一次，
-                // 再把其余在跑的会话与当前显示的会话一并折回
-                session.persistSessionNow(turnSessionId)
-                session.persistCurrent()
-                session.persistAll()
-                // 新消息改变了请求视图：水位、轮数、步数一起重算（refreshStats 内部就带 refreshContext，
-                // 下一次 send 的闸门判断同样使用该值）。仅刷新 refreshContext 不足：状态行与上下文圆环此前
-                // 读的是 stats 里那几项，而 stats 只在进统计页时才刷，用户得切会话再切回来才看到数字变。
-                context.refreshStats(turnSessionId)
-                // 这轮跑过 todo_write 的话清单已经变了：重读一次，界面上的进度条跟上
-                reloadTodos()
-                // 计划同理：本轮可能刚用 write_plan 追加了新计划，计划预览与入口要立刻是对的
-                reloadPlans()
-                // 人不在前台才提醒（Notifier 内部不判前后台，这里判）；整段 runCatching：
-                // 通知失败最多是少一条提醒，绝不能把回合结果带崩
-                if (!AppForeground.isForeground && !stopped) {
-                    runCatching {
-                        // 只认本回合自己的失败：并行时旁边会话的失败不该把这条成功回合报成失败
-                        val failure = ui.failure?.takeIf { it != imageNotice }
-                        if (failure.isNullOrBlank()) {
-                            Notifier.notifyReply(
-                                appContext,
-                                "回复完成",
-                                turnReply.ifBlank { "（本轮已结束，没有正文输出）" },
-                                turnSessionId
-                            )
-                        } else {
-                            Notifier.notifyReply(appContext, "回复失败", failure, turnSessionId)
-                        }
-                    }.onFailure {
-                        FileLog.log("notify", "通知失败：" + (it.message ?: it.javaClass.simpleName))
+                // 收尾必须在 NonCancellable 中完成：点「停止」时本协程已被取消，任何挂起点都会立即抛出
+                // CancellationException，导致中止回合不落盘、会话占用不释放、界面停在「中止中」。
+                // 与 DSH 在 abort 后仍写入 assistant(interrupted) 与 turn/end(aborted) 同口径。
+                withContext(NonCancellable) {
+                    setActivity(turnSessionId, null)
+                    // 用户中止：半截内容照常落盘，但要打 interrupted 标记，并为未返回的调用补合成结果。
+                    // 必须在下方落盘之前完成，否则重进会话看到的仍是「执行中…」且没有「已停止」。
+                    if (stopped) {
+                        closeInterruptedTurn(turnMessages, turnStart, ui.startedCalls)
                     }
+                    // 本轮用量写入气泡：必须位于下方落盘之前，否则该数字需等待
+                    // 下一次保存才进盘；被用户停止时也已经收到的 usage 一样写进去，不丢。
+                    context.writeTurnUsage(turnSessionId)
+                    // 本次回复的步数只在这里加一次：本会话累计 + 全局总账（放 onRound 里会重复计）
+                    context.commitSteps(turnSessionId)
+                    // 时间账同理：一次回复只加一次，切会话回来还能接上。
+                    // X06：本轮追加过用户消息才计一轮；墙钟与轮数一并折进会话字段（重启后累计仍在）
+                    context.commitTiming(turnSessionId, turnCounts = userText != null)
+                    // P32：回合已收尾，开合标记复位（放在落盘之前，meta 与消息事件同批进盘）
+                    session.setTurnOpen(turnSessionId, false)
+                    // 本轮产物：只认本回合内执行成功的 present 调用，挂到本轮最后一条 assistant 消息上
+                    attachProduced(turnMessages, PresentArtifacts.collect(turnMessages.drop(turnStart)), turnStart)
+                    // 终态失败写进消息流：与 DSH 的 turn-error 同口径，重进会话仍可见，
+                    // 输入框上方不再内嵌「请求失败」。用户主动停止不算失败，不写。
+                    if (!stopped) {
+                        val failText = ui.failure?.takeIf { it != imageNotice } ?: turnErrorText
+                        val failCode = ui.failureCode ?: turnErrorCode
+                        if (!failText.isNullOrBlank()) attachTurnError(turnMessages, failText, failCode)
+                    }
+                    // 回合已收尾：重试倒计时节点一并收起（成功 / 放弃 / 停止都要收）
+                    ui.onModelRetry(null)
+                    // 本轮浏览器租赁随之解除；失败不影响回合收尾
+                    runCatching { BrowserAutomation.release() }
+                    // 第八批：收尾前先同步落定本回合正文。快照必须在此刻的主线程取（Compose 状态不得在 IO 读），
+                    // 写盘在 IO 执行并等待完成；必须早于 SessionBusy.release——释放后定时回合可能插进来写同一会话。
+                    session.persistTurnFinalSync(turnSessionId, messagesOf(turnSessionId).toList())
+                    // 一轮（或被停止）结束后落盘：本会话必落一次，
+                    // 再把其余在跑的会话与当前显示的会话一并折回
+                    session.persistSessionNow(turnSessionId)
+                    session.persistCurrent()
+                    session.persistAll()
+                    // 新消息改变了请求视图：水位、轮数、步数一起重算（refreshStats 内部就带 refreshContext，
+                    // 下一次 send 的闸门判断同样使用该值）。仅刷新 refreshContext 不足：状态行与上下文圆环此前
+                    // 读的是 stats 里那几项，而 stats 只在进统计页时才刷，用户得切会话再切回来才看到数字变。
+                    context.refreshStats(turnSessionId)
+                    // 这轮跑过 todo_write 的话清单已经变了：重读一次，界面上的进度条跟上
+                    reloadTodos()
+                    // 计划同理：本轮可能刚用 write_plan 追加了新计划，计划预览与入口要立刻是对的
+                    reloadPlans()
+                    // 人不在前台才提醒（Notifier 内部不判前后台，这里判）；整段 runCatching：
+                    // 通知失败最多是少一条提醒，绝不能把回合结果带崩
+                    if (!AppForeground.isForeground && !stopped) {
+                        runCatching {
+                            // 只认本回合自己的失败：并行时旁边会话的失败不该把这条成功回合报成失败
+                            val failure = ui.failure?.takeIf { it != imageNotice }
+                            if (failure.isNullOrBlank()) {
+                                Notifier.notifyReply(
+                                    appContext,
+                                    "回复完成",
+                                    turnReply.ifBlank { "（本轮已结束，没有正文输出）" },
+                                    turnSessionId
+                                )
+                            } else {
+                                Notifier.notifyReply(appContext, "回复失败", failure, turnSessionId)
+                            }
+                        }.onFailure {
+                            FileLog.log("notify", "通知失败：" + (it.message ?: it.javaClass.simpleName))
+                        }
+                    }
+                    // 落盘完成后再释放会话占用：释放过早会让定时回合在界面写盘期间插进来，被旧快照覆盖
+                    SessionBusy.release(turnSessionId)
+                    // 忙状态释放之后才转空闲：界面切到「可发送」的那一刻，定时任务与新一轮发送都不会再撞上忙状态
+                    abortWatchdogs.remove(turnSessionId)?.cancel()
+                    phases.remove(turnSessionId)
+                    turns.remove(turnSessionId)
+                    // 收尾链放在最后：状态、落盘、通知都做完，才轮到「接着再跑一个回合」。
+                    // 续跑必须显式带上本回合的会话 id：用户可能已经切走了，不能跟着当前会话走
+                    if (!stopped) continueAfterTurn(this@SendController.scope, turnSessionId)
+                    // 回合彻底收尾：解除这条会话的钉住
+                    endTurn(turnSessionId)
                 }
-                // 落盘完成后再释放会话占用：释放过早会让定时回合在界面写盘期间插进来，被旧快照覆盖
-                SessionBusy.release(turnSessionId)
-                // 忙状态释放之后才转空闲：界面切到「可发送」的那一刻，定时任务与新一轮发送都不会再撞上忙状态
-                abortWatchdogs.remove(turnSessionId)?.cancel()
-                phases.remove(turnSessionId)
-                turns.remove(turnSessionId)
-                // 收尾链放在最后：状态、落盘、通知都做完，才轮到「接着再跑一个回合」。
-                // 续跑必须显式带上本回合的会话 id：用户可能已经切走了，不能跟着当前会话走
-                if (!stopped) continueAfterTurn(this@SendController.scope, turnSessionId)
-                // 回合彻底收尾：解除这条会话的钉住
-                endTurn(turnSessionId)
             }
         }
         // 状态与任务同点登记：此后 stop() 能拿到 job，界面也立刻看到「运行中」
@@ -1123,7 +1510,7 @@ class SendController(
         FileLog.log("chat", "重新生成：" + userText.take(80))
         send(userText, scope, programmatic = programmatic)
         // send 内部流结束时也会落盘；这里再写一次，覆盖「send 提前返回」的情况
-        session.persistCurrent()
+        session.persistAfterCut()
         session.persistAll()
     }
 
@@ -1149,7 +1536,7 @@ class SendController(
         // X06：截断了历史，轮数字段按剩余消息反向修正
         context.recountTurns(session.currentSessionId)
         FileLog.log("chat", "回滚到第 " + userIndex + " 条（共剩 " + messages.size + " 条）")
-        session.persistCurrent()
+        session.persistAfterCut()
         session.persistAll()
         logOrphansAfterRollback()
     }
@@ -1260,7 +1647,7 @@ class SendController(
         context.refreshStats()
         // X06：删的可能正是 user 消息，轮数字段同步修正
         context.recountTurns(session.currentSessionId)
-        session.persistCurrent()
+        session.persistAfterCut()
         session.persistAll()
         FileLog.log("chat", "删除第 " + index + " 条消息（连带到第 " + (end - 1) + " 条）")
     }
@@ -1290,7 +1677,7 @@ class SendController(
         // send 实际启动后清空输入框：该文本已成为一条消息，保留副本会造成重复
         if (isStreamingFor(session.currentSessionId)) composer.inputText = TextFieldValue("")
         // send 内部流结束时也会落盘；这里再写一次，覆盖「send 提前返回」的情况
-        session.persistCurrent()
+        session.persistAfterCut()
         session.persistAll()
     }
 
@@ -1462,28 +1849,206 @@ class SendController(
     }
 
     /**
-     * 图片的相对路径 → data URL（"data:image/jpeg;base64,..."）。
+     * 发送前的缺件预检：返回不可用的图片路径。
+     *
+     * 判据只有两条 O(1) 检查——文件不存在，或字节数与落盘指纹不符（被替换）。
+     * 不在这里读图片内容：主线程调用，几十 MB 的读盘会明显卡顿；
+     * 字节数相同的替换由 [preflightImages] 在同一遍读盘中按 sha256 比对后拦截。
+     *
+     * 范围同时覆盖本次待发图片与历史 user 消息引用的图片：两者都会进入本轮请求前缀。
+     * 已卸载（`imageOffload`）的图不在此列——它们已永久改为占位文本，不再读盘。
+     */
+    private fun unusableImages(root: File, sessionId: String, images: List<PendingFile>): List<String> {
+        val recorded = HashMap<String, ImageMeta>()
+        for (message in messagesOf(sessionId)) {
+            for (meta in message.imageMeta) recorded[meta.path] = meta
+        }
+        val candidates = LinkedHashSet<String>()
+        for (image in images) candidates.add(image.relPath)
+        for (message in messagesOf(sessionId)) {
+            // 与 digestPlan / encodeImages 同口径：已进 imageOffload 的图永远不会再读盘发送，
+            // 文件丢失也不弹窗（卸载是持久决策，见 ChatMessage.imageOffload）
+            if (message.role == "user") candidates.addAll(message.images.filterNot { it in message.imageOffload })
+        }
+        return candidates.filter { rel ->
+            val file = File(root, rel)
+            val meta = recorded[rel]
+            !file.isFile || (meta != null && meta.bytes > 0L && file.length() != meta.bytes)
+        }
+    }
+
+    /**
+     * 图片的相对路径 → data URL 与内容指纹。
      *
      * MIME 按扩展名推导：图片归一化后可能是 JPEG、WebP（透明图）或原样透传的 PNG/WebP，
      * 一律写死 image/jpeg 会让 data URL 的类型与真实字节不符。
      * 读盘 + base64 一律在 IO：单张最大 4MB，主线程做会明显卡一帧。
-     * 单张失败只丢这一张（记日志），不让整条提问发不出去。
+     *
+     * 返回列表与 [relPaths] 一一对应，失败项为 null：读不到时记日志并跳过这一张。
+     * 调用方已在发送前拦截缺件，这里失败属于读取过程中的意外，日志带摘要便于追溯。
+     *
+     * @param known 落盘的内容指纹；摘要不一致说明文件被替换，日志留痕并按当前内容更新指纹
+     * @param preloaded 发送前摘要校验已读盘并编码好的结果；命中时直接复用，不再读盘
+     * @param encode false = Files 通道：只读盘算摘要/尺寸，不产出 base64
      */
-    private suspend fun encodeImages(root: File, relPaths: List<String>): List<String> =
+    private suspend fun encodeImages(
+        root: File,
+        relPaths: List<String>,
+        known: Map<String, ImageMeta> = emptyMap(),
+        preloaded: Map<String, EncodedImage> = emptyMap(),
+        encode: Boolean = true
+    ): List<EncodedImage?> =
         withContext(Dispatchers.IO) {
-            relPaths.mapNotNull { rel ->
-                runCatching {
-                    val bytes = File(root, rel).readBytes()
-                    "data:" + imageMimeOf(rel) + ";base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
-                }.onFailure {
-                    FileLog.log(
-                        "chat",
-                        "图片编码失败：" + rel + " / " + (it.message ?: it.javaClass.simpleName)
-                    )
-                }.getOrNull()
-            }
+            relPaths.map { rel -> preloaded[rel] ?: encodeOne(root, rel, known[rel], encode) }
         }
+
+    /**
+     * 单张图片的读盘、摘要与编码。
+     *
+     * 读盘只有一次：发送前校验与编码共用这一份结果，避免长会话带图时重复读盘。
+     * 读盘失败时记日志并返回 null，由调用方决定是拦截还是跳过。
+     *
+     * 发送内容不等于原文件：与 DSH 的 DeepSeek 路由同构，超限图先按像素预算缩小、
+     * 再沿质量阶梯压到编码后不超过 [REQUEST_IMAGE_MAX_BYTES]，避免长会话带多张大图时
+     * 请求体撑爆 Android 堆（实测 31 张 3.4MB 原图 base64 后 114MB，组 JSON 时 OOM）。
+     * 小图（本来就在预算内）原样发送，不重编码，保证内容与字节不变。
+     */
+    private fun encodeOne(root: File, rel: String, recorded: ImageMeta?, encode: Boolean = true): EncodedImage? =
+        runCatching {
+            val bytes = File(root, rel).readBytes()
+            val sha = sha256(bytes)
+            if (recorded != null && recorded.sha256 != sha) {
+                FileLog.log(
+                    "chat",
+                    "图片内容已变更：" + rel + "（记录 " + recorded.sha256.take(12) +
+                        "，当前 " + sha.take(12) + "）"
+                )
+            }
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            EncodedImage(
+                // Files 通道不在这里编码：base64 由 provider 按路径逐张现读现编，读一张传一张，
+                // 整批驻留 base64 正是 OOM 峰值的来源。仅保留摘要/尺寸，供缺件校验与落盘。
+                dataUrl = if (encode) projectRequestImage(bytes, rel, bounds.outWidth, bounds.outHeight) else "",
+                meta = ImageMeta(
+                    path = rel,
+                    sha256 = sha,
+                    width = bounds.outWidth.coerceAtLeast(0),
+                    height = bounds.outHeight.coerceAtLeast(0),
+                    bytes = bytes.size.toLong()
+                )
+            )
+        }.onFailure {
+            FileLog.log(
+                "chat",
+                "图片编码失败：" + rel + " / " + (it.message ?: it.javaClass.simpleName)
+            )
+        }.getOrNull()
+
+    /**
+     * 生成发送用的 data URL（请求期投影）。
+     *
+     * 与 DSH 同构的取舍：小图（长边 ≤ [REQUEST_IMAGE_MAX_DIMENSION]、像素 ≤ 预算、
+     * 字节 ≤ [REQUEST_IMAGE_MAX_BYTES]）原样 base64，不重编码——内容逐字节一致，
+     * 也让绝大多数普通截图/照片的请求前缀保持稳定，不影响前缀缓存命中率。
+     * 只有超限图才缩放 + 压缩；压缩是确定性的（同输入同输出），每轮投影一致。
+     */
+    private fun projectRequestImage(bytes: ByteArray, rel: String, width: Int, height: Int): String {
+        val mime = imageMimeOf(rel)
+        val pixels = width.toLong() * height.toLong()
+        val fits = width in 1..REQUEST_IMAGE_MAX_DIMENSION &&
+            height in 1..REQUEST_IMAGE_MAX_DIMENSION &&
+            pixels in 1..REQUEST_IMAGE_MAX_PIXELS &&
+            bytes.size <= REQUEST_IMAGE_MAX_BYTES
+        if (fits) return "data:" + mime + ";base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
+
+        // 粗降采样，避免原图解码本身就占满堆
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sampleSizeFor(width, height, REQUEST_IMAGE_MAX_PIXELS)
+        }
+        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            ?: return "data:" + mime + ";base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
+
+        val scale = run {
+            val px = decoded.width.toLong() * decoded.height.toLong()
+            if (px <= REQUEST_IMAGE_MAX_PIXELS) 1.0
+            else Math.sqrt(REQUEST_IMAGE_MAX_PIXELS.toDouble() / px)
+        }
+        val targetW = (decoded.width * scale).toInt().coerceAtLeast(1)
+        val targetH = (decoded.height * scale).toInt().coerceAtLeast(1)
+        val scaled = if (scale < 1.0) {
+            Bitmap.createScaledBitmap(decoded, targetW, targetH, true).also {
+                if (it !== decoded) decoded.recycle()
+            }
+        } else decoded
+
+        val hasAlpha = scaled.hasAlpha()
+        val encoded = if (hasAlpha) {
+            // 透明图保留 PNG：JPEG 会把透明区压成黑色，改变可见内容
+            val out = ByteArrayOutputStream()
+            scaled.compress(Bitmap.CompressFormat.PNG, 100, out)
+            EncodedPayload(out.toByteArray(), "image/png")
+        } else {
+            var best: ByteArray? = null
+            for (quality in REQUEST_IMAGE_QUALITIES) {
+                val out = ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, quality, out)
+                val arr = out.toByteArray()
+                best = arr
+                if (arr.size <= REQUEST_IMAGE_MAX_BYTES) break
+            }
+            EncodedPayload(best ?: ByteArray(0), "image/jpeg")
+        }
+        scaled.recycle()
+        if (encoded.bytes.isEmpty()) {
+            FileLog.log("chat", "图片压缩失败，回退原图：" + rel)
+            return "data:" + mime + ";base64," + Base64.encodeToString(bytes, Base64.NO_WRAP)
+        }
+        return "data:" + encoded.mime + ";base64," + Base64.encodeToString(encoded.bytes, Base64.NO_WRAP)
+    }
+
+    /** 计算解码降采样倍数：让解码后像素数不超过预算的一半，给后续缩放留余量。 */
+    private fun sampleSizeFor(width: Int, height: Int, maxPixels: Long): Int {
+        var sample = 1
+        while ((width.toLong() / sample) * (height.toLong() / sample) > maxPixels * 2) sample *= 2
+        return sample
+    }
+
+    private class EncodedPayload(val bytes: ByteArray, val mime: String)
+
+    /** 字节摘要：只用于内容校验，不与签名或密钥产生关联。 */
+    private fun sha256(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+        val hex = StringBuilder(digest.size * 2)
+        for (b in digest) {
+            val value = b.toInt() and 0xFF
+            hex.append("0123456789ABCDEF"[value shr 4]).append("0123456789ABCDEF"[value and 0x0F])
+        }
+        return hex.toString()
+    }
+
+    /** 摘要校验的目标：本轮要读的图片路径与落盘摘要索引。 */
+    private class DigestPlan(val paths: List<String>, val recorded: Map<String, ImageMeta>)
+
+    /** 摘要校验结果：不可用的图片路径，以及已读盘并编码好的结果。 */
+    private class ImagePreflight(
+        val unusable: List<String>,
+        val encoded: Map<String, EncodedImage>
+    )
+
+    /** 一张图片的编码结果：data URL 与内容指纹。 */
+    private class EncodedImage(val dataUrl: String, val meta: ImageMeta)
 }
+
+/**
+ * 缺件拦截的界面入参：不可用的图片文件名。
+ *
+ * 处理动作（跳过并继续 / 取消）由 [SendController] 持有，界面只负责展示与回调。
+ */
+class MissingImagesRequest(
+    /** 不可用的图片文件名（只取路径最后一段，完整路径已写入日志）。 */
+    val names: List<String>
+)
 
 /**
  * 排队等发送的一条消息。

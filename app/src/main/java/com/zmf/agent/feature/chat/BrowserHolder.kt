@@ -1,16 +1,19 @@
 package com.zmf.agent.feature.chat
 
 import android.annotation.SuppressLint
+import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -27,6 +30,7 @@ import com.zmf.agent.uikit.theme.Palette
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONTokener
+import java.io.File
 import java.util.concurrent.Executors
 
 /**
@@ -312,6 +316,8 @@ internal object BrowserHolder {
             BrowserState.activeId = BrowserState.tabs.getOrNull(index)?.id
                 ?: BrowserState.tabs.lastOrNull()?.id
         }
+        // 登录态在内存里更新得比页面完成回调更晚：关标签时再刷一次盘，下一次启动仍登录
+        flushCookies()
         FileLog.log("browser", "关闭标签 " + id + "，剩 " + BrowserState.tabs.size + " 个")
     }
 
@@ -616,6 +622,10 @@ internal object BrowserHolder {
                 // 第三方 cookie 同样放行：OAuth 登录常涉及跨站跳转，拦截会停留在「授权成功但无法跳回」
                 runCatching { setAcceptThirdPartyCookies(web, true) }
             }
+            // 下载交给系统 DownloadManager：落到公共下载目录，完成后由系统通知提供「打开」入口
+            web.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+                startDownload(context, url, userAgent, contentDisposition, mimeType)
+            }
             val frame = FrameLayout(context)
             frame.addView(web, FrameLayout.LayoutParams(MATCH, MATCH))
             // 新建标签同样按当前主题上色：主题切换发生在页面打开之前时，不能等到下一次切换
@@ -675,6 +685,62 @@ internal object BrowserHolder {
             // 系统 WebView 被停用或降级时 new WebView 会直接抛出异常，不可使整个界面随之崩溃
             FileLog.log("browser", "WebView 创建失败: " + e.message)
             null
+        }
+    }
+
+    /**
+     * 网页下载：交给系统 DownloadManager 落到公共下载目录。
+     *
+     * 文件名取自 Content-Disposition，重名追加序号而不覆盖；完成通知由系统显示并可直接打开。
+     * 只接受 http/https：`blob:`、`data:` 等内联协议无法交给 DownloadManager，记日志后忽略。
+     */
+    private fun startDownload(
+        context: Context,
+        url: String,
+        userAgent: String?,
+        contentDisposition: String?,
+        mimeType: String?
+    ) {
+        if (!isHttpUrl(url)) {
+            FileLog.log("browser", "忽略无法下载的链接协议: " + (Uri.parse(url).scheme ?: "未知"))
+            return
+        }
+        val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val guessed = URLUtil.guessFileName(url, contentDisposition, mimeType)
+        val name = uniqueDownloadName(downloads, guessed)
+        val request = DownloadManager.Request(Uri.parse(url))
+            .setTitle(name)
+            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+            .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
+            .setAllowedOverMetered(true)
+            .setAllowedOverRoaming(true)
+        mimeType?.takeIf { it.isNotBlank() }?.let { request.setMimeType(it) }
+        userAgent?.takeIf { it.isNotBlank() }?.let { request.addRequestHeader("User-Agent", it) }
+        val ok = runCatching {
+            val manager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            manager.enqueue(request)
+            true
+        }.getOrElse {
+            // 权限或系统服务异常时不打断浏览页，只留一行日志
+            FileLog.log("browser", "下载失败：" + browserHostOf(url) + "：" + (it.message ?: it.javaClass.simpleName))
+            false
+        }
+        if (ok) FileLog.log("browser", "下载已加入队列：" + name + " 来源 " + browserHostOf(url))
+    }
+
+    /** 下载目录内的唯一文件名：重名时按「名称 (序号).扩展名」递增，不覆盖已有文件。 */
+    internal fun uniqueDownloadName(dir: File, rawName: String): String {
+        val cleaned = rawName.replace('/', '_').replace('\\', '_').trim()
+        val name = cleaned.ifBlank { "download" }
+        if (!File(dir, name).exists()) return name
+        val dot = name.lastIndexOf('.')
+        val base = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        var index = 1
+        while (true) {
+            val candidate = base + " (" + index + ")" + ext
+            if (!File(dir, candidate).exists()) return candidate
+            index++
         }
     }
 

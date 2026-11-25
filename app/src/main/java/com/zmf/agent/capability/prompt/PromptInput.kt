@@ -1,7 +1,7 @@
 package com.zmf.agent.capability.prompt
-import com.zmf.agent.core.llm.ApiDefaults
 
 import com.zmf.agent.core.model.PermissionLevel
+import com.zmf.agent.infra.llm.ProviderCatalog
 
 /**
  * 组装系统提示词的全部输入。各字段均提供默认值，
@@ -19,7 +19,7 @@ import com.zmf.agent.core.model.PermissionLevel
  * @param goalText 当前目标的一句话（含轮次），空串 = 没有目标；只进尾部快照，不进 system
  */
 data class PromptInput(
-    val model: String = ApiDefaults.MODEL,
+    val model: String = ProviderCatalog.DEFAULT_MODEL_ID,
     val workspacePath: String = "",
     val permission: PermissionLevel = PermissionLevel.WORKSPACE,
     val androidVersion: String = "",
@@ -30,3 +30,4 @@ data class PromptInput(
     val planMode: Boolean = false,
     val goalText: String = ""
 )
+

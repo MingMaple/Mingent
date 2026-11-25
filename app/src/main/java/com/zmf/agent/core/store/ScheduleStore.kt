@@ -1,4 +1,4 @@
-package com.zmf.agent.feature.schedule
+package com.zmf.agent.core.store
 
 import android.content.Context
 import com.zmf.agent.core.AppPaths
@@ -49,7 +49,7 @@ data class ScheduleTask(
     /**
      * 是否改用闹钟式排期。
      *
-     * 本机一旦发现本任务的触发时间被系统大幅推迟（见 [ScheduleRunner] 的迟到判定），
+     * 本机一旦发现本任务的触发时间被系统大幅推迟（判定逻辑在 feature/schedule 的 ScheduleRunner），
      * 就置为 true，此后改用 `setAlarmClock` 排期：系统不会把它推迟，代价是状态栏出现闹钟图标。
      * 正常机型永远不会被置位，也就不会出现该图标。
      */
@@ -69,7 +69,7 @@ data class ScheduleTask(
  * 与会话、工作区相同，仅使用一个 JSON 文件整体覆盖写入（任务由用户手工创建，数量在几条到几十条量级，
  * 无需引入数据库），写入失败只记录日志不抛出；先写 .tmp 再 rename，避免写入过程中被终止而留下不完整文件。
  *
- * 闹钟本身不在此处管理：本对象只负责数据与下次触发时刻，设置闹钟由 [ScheduleRunner] 完成。
+ * 闹钟本身不在此处管理：本对象只负责数据与下次触发时刻，设置闹钟由 feature/schedule 的 ScheduleRunner 完成。
  * 所有读写都在调用线程同步完成并整份重写文件，调用方须在 IO 线程执行。
  */
 object ScheduleStore {

@@ -35,7 +35,7 @@ fun toolCategoryOf(name: String): ToolCategory = when (name) {
     "subagent", "send_message", "subagent_fork", "list_agents" -> ToolCategory.AGENT
     "ask_user_question", "notify_user" -> ToolCategory.INTERACTION
     "read_image", "generate_image" -> ToolCategory.MEDIA
-    "context_status" -> ToolCategory.CONTEXT
+    "context_status", "context_recall" -> ToolCategory.CONTEXT
     "screenshot" -> ToolCategory.CAPTURE
     "todo_write", "write_plan", "goal", "mem", "skill", "skill_save", "shizuku" -> ToolCategory.OTHER
     else -> ToolCategory.OTHER

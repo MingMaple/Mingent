@@ -71,6 +71,8 @@ data class InsightDay(
      */
     val cacheHit: Int = 0,
     val cacheMiss: Int = 0,
+    /** 该档的缓存写入 tokens（对话侧）；只给触摸浮层用。 */
+    val cacheWrite: Int = 0,
     /** 输出 tokens（completion）。 */
     val output: Int = 0,
     val costCny: Double = 0.0

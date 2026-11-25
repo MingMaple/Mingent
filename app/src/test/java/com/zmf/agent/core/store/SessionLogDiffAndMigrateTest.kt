@@ -214,6 +214,36 @@ class SessionLogDiffAndMigrateTest {
         assertTrue(dir.listFiles()!!.isEmpty())
     }
 
+    // ---- 后台追加的判定（定时任务写盘与界面旧快照的分界）----
+
+    /** 磁盘比内存长且内存是磁盘前缀：判为后台追加，落盘应以磁盘为准。 */
+    @Test
+    fun diskExtensionDetectsBackgroundAppend() {
+        val memory = listOf(msg("a"), msg("b"))
+        val disk = listOf(msg("a"), msg("b"), msg("c"))
+        assertTrue(SessionLog.isDiskExtension(disk, memory))
+    }
+
+    /** 比较按落盘形态进行：内存里补上的 imageDataUrls 不得让前缀判定失效。 */
+    @Test
+    fun diskExtensionIgnoresRequestOnlyImageData() {
+        val memory = listOf(
+            msg("a").copy(imageDataUrls = listOf("data:image/png;base64,AAAA")),
+            msg("b")
+        )
+        val disk = listOf(msg("a"), msg("b"), msg("c"))
+        assertTrue(SessionLog.isDiskExtension(disk, memory))
+    }
+
+    /** 等长、更短或内容分叉都不算后台追加：这些情况由用户操作或损坏恢复负责。 */
+    @Test
+    fun diskExtensionRejectsNonPrefixCases() {
+        val memory = listOf(msg("a"), msg("b"))
+        assertFalse(SessionLog.isDiskExtension(memory, memory))
+        assertFalse(SessionLog.isDiskExtension(listOf(msg("a")), memory))
+        assertFalse(SessionLog.isDiskExtension(listOf(msg("a"), msg("x"), msg("c")), memory))
+    }
+
     // ---- meta 与帧一致性（X05）：索引 len 与磁盘不符时重建 ----
 
     @Test

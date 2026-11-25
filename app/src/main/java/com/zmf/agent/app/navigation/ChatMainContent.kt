@@ -1,8 +1,10 @@
 package com.zmf.agent.app.navigation
 
 import android.content.Context
+import android.os.Build
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideOutVertically
@@ -16,12 +18,15 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -37,7 +42,6 @@ import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.zmf.agent.capability.subagent.SubAgentRegistry
 import com.zmf.agent.core.model.TextMode
@@ -84,7 +88,6 @@ internal fun ChatMainContent(
     statusRounds: Int,
     statusSteps: Int,
     subAgentEntries: List<SubAgentRegistry.Entry>,
-    imePad: Dp,
     imeVisible: Boolean,
     baseFontSp: Int,
     onBaseFontSpChange: (Int) -> Unit,
@@ -123,7 +126,6 @@ internal fun ChatMainContent(
                             statusRounds = statusRounds,
                             statusSteps = statusSteps,
                             subAgentEntries = subAgentEntries,
-                            imePad = imePad,
                             imeVisible = imeVisible,
                             onPickFile = onPickFile,
                             onLogLaunch = onLogLaunch
@@ -154,7 +156,6 @@ internal fun ChatMainContent(
                                 statusRounds = statusRounds,
                                 statusSteps = statusSteps,
                                 subAgentEntries = subAgentEntries,
-                                imePad = imePad,
                                 imeVisible = imeVisible,
                                 onPickFile = onPickFile,
                                 onLogLaunch = onLogLaunch
@@ -233,7 +234,6 @@ private fun ChatColumn(
     statusRounds: Int,
     statusSteps: Int,
     subAgentEntries: List<SubAgentRegistry.Entry>,
-    imePad: Dp,
     imeVisible: Boolean,
     onPickFile: () -> Unit,
     onLogLaunch: (String) -> Unit
@@ -272,8 +272,6 @@ private fun ChatColumn(
                     .widthIn(max = window.chatMaxWidth)
                     .fillMaxWidth()
                     .fillMaxHeight()
-                    // 输入法占位仅此一处：上方已按动画值计算，重复调用 imePadding 会叠加两份
-                    .padding(bottom = imePad)
             ) {
                 Box(
                     modifier = Modifier
@@ -314,7 +312,6 @@ private fun ChatColumn(
                     imageRoot = imageRoot,
                     items = items,
                     listState = listState,
-                    imePad = imePad,
                     imeVisible = imeVisible
                 )
 
@@ -336,7 +333,12 @@ private fun ChatColumn(
                 }
                 // 未决提问由输入区自己挂在输入条上方（见 Composer 的 ask 参数），不占这个槽位：
                 // 提问期间输入条照常可用，只是输入区自己的伴随面板让位。
+                // 输入法占位挂在**底部槽位**上（全屏唯一一处）：槽位整体抬高 ime，
+                // 消息列表在上方以 weight(1f) 占剩余高度，于是自动少掉同样的高度——
+                // 布局结果与「整列加底部内距」完全相同（顶栏位置、列表顶/底边界、输入区位置逐一相同），
+                // 但重排范围缩到底部槽位与列表两处，顶栏的约束不变、不参与重测。
                 AnimatedContent(
+                    modifier = Modifier.then(imeBottomPlacement(drawerOpen)),
                     targetState = shareVisible,
                     transitionSpec = {
                         if (targetState) {
@@ -432,4 +434,31 @@ private fun ChatColumn(
             }
         }
     }
+}
+
+/**
+ * 输入法占位：底部槽位要抬高多少。
+ *
+ * 为什么不再把 inset 换算成 Dp 再以 `.padding` 施加：`WindowInsets.ime` 是快照状态，
+ * 键盘动画期间逐帧变化，在组合期读它（`getBottom`）会让调用方的组合每帧失效——
+ * 这是弹收键盘掉帧的主因。[windowInsetsPadding] 在**测量阶段**读同一份 inset：
+ * 值仍然逐帧更新，但只触发重排、不触发组合，且与键盘上滑属于同一段运动（不滞后也不提前）。
+ *
+ * Android 10 及更早只在结束时上报一次终值（相当于瞬移），沿用 tween 补出过渡；
+ * 那条路径上 inset 不逐帧变化，组合期读取不会造成逐帧重组。
+ *
+ * 抽屉展开时键盘由抽屉内的搜索框持有：这一层不让位，否则背后主页的输入区会随之上移。
+ */
+@Composable
+private fun imeBottomPlacement(drawerOpen: Boolean): Modifier {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        return if (drawerOpen) Modifier else Modifier.windowInsetsPadding(WindowInsets.ime)
+    }
+    val imeBottomDp = with(LocalDensity.current) { WindowInsets.ime.getBottom(this).toDp() }
+    val animated = animateDpAsState(
+        targetValue = imeBottomDp,
+        animationSpec = tween(durationMillis = 240),
+        label = "imeBottomPadding"
+    ).value
+    return Modifier.padding(bottom = if (drawerOpen) 0.dp else animated)
 }

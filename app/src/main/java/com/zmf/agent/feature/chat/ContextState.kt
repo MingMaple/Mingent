@@ -24,17 +24,22 @@ import com.zmf.agent.capability.loop.OutputTiming
 import com.zmf.agent.capability.prompt.AgentInstructions
 import com.zmf.agent.capability.prompt.PromptBuilder
 import com.zmf.agent.capability.prompt.PromptInput
+import com.zmf.agent.capability.prompt.TtsPromptInjection
 import com.zmf.agent.capability.tools.AuxUsage
 import com.zmf.agent.capability.tools.ToolRegistry
-import com.zmf.agent.core.llm.ApiDefaults
 import com.zmf.agent.core.llm.CostBook
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.model.ChatMessage
 import com.zmf.agent.core.model.ORIGIN_RECOVERY
+import com.zmf.agent.core.prefs.TtsPrefs
 import com.zmf.agent.core.store.ChatSession
+import com.zmf.agent.core.store.ContextArchiveStore
+import com.zmf.agent.core.store.ContextFlowDraft
 import com.zmf.agent.core.store.InheritedUsage
 import com.zmf.agent.core.store.InsightColors
+import com.zmf.agent.core.store.SessionStore
 import com.zmf.agent.infra.llm.LlmEvent
+import com.zmf.agent.infra.llm.ToolSpec
 import com.zmf.agent.core.store.InsightDay
 import com.zmf.agent.core.store.InsightGlobalView
 import com.zmf.agent.core.store.InsightPart
@@ -51,8 +56,9 @@ import com.zmf.agent.core.store.UsageCost
 import com.zmf.agent.core.store.UsageLedger
 import com.zmf.agent.core.store.hourlyBucketsOf
 import com.zmf.agent.core.store.legacyCoversRange
-import com.zmf.agent.infra.llm.DeepSeekProvider
 import com.zmf.agent.infra.llm.LlmProvider
+import com.zmf.agent.infra.llm.ProviderCatalog
+import com.zmf.agent.infra.llm.ProviderFactory
 import com.zmf.agent.infra.llm.ProviderStore
 import com.zmf.agent.infra.llm.UsageBuckets
 import kotlinx.coroutines.CancellationException
@@ -99,6 +105,13 @@ class ContextState(
     private val scope: CoroutineScope,
     /** 按会话取正文列表：每个会话各持一份，生成中可以切会话。 */
     private val messagesOf: (String) -> SnapshotStateList<ChatMessage>,
+    /**
+     * 已载入内存的会话正文（未载入的会话不出现）。
+     *
+     * 洞察页会话行要用它：冷启动时当前会话正文只在内存里，落盘记录仍是索引快照。
+     * 不能用 [messagesOf] 代替——它会为未载入的会话就地建一份空列表，把所有未载入会话都算成 0。
+     */
+    private val loadedMessages: () -> Map<String, List<ChatMessage>>,
     private val currentSessionId: () -> String,
     private val sessions: () -> List<ChatSession>,
     private val writeSessions: (List<ChatSession>) -> Unit,
@@ -186,6 +199,42 @@ class ContextState(
     /** 上下文分段估算（系统提示词 / 工具表 / user / assistant / 工具结果）；由 [refreshContext] 同时刷新。 */
     var contextBreakdown by mutableStateOf(Breakdown())
         private set
+
+    /**
+     * 三段常量估算（系统提示词 / 技能目录 / 工具表）的单槽缓存。
+     *
+     * 为什么这三段可以缓存：它们只由「提示词输入 + 工具表 + 压缩策略」决定，与消息无关，
+     * 同一会话内基本恒定（唯一按分钟变化的是运行时快照里的「当前时间」一行）；
+     * 而 user / assistant / toolResult 三段随消息变化，不进缓存。
+     * 此前一次 refreshContext 里要装配两遍提示词（build 一次、skillSectionTokens 再一次）、
+     * 再把全量工具表拼成一个大字符串算长度，且这三项在同一会话内恒定。
+     *
+     * 上界固定为一条：只保留最近一次成功签名的结果，签名一变即整条作废（不做多份缓存、不做淘汰队列）。
+     * 键覆盖：提示词输入（含附加指令、覆盖提示词、planMode、Skill 目录、工作区、时间、目标）、
+     * 工具表快照引用（含运行期动态增删）、压缩策略、摘要文本与 summaryUpTo。
+     */
+    private val breakdownConstants = BreakdownConstants()
+
+    /** [breakdownConstants] 的键与值：任一键字段不同即重算，见 [breakdownConstantsOf]。 */
+    private class BreakdownConstants {
+        var valid = false
+        var input: PromptInput? = null
+        var tools: List<ToolSpec>? = null
+        var policy: ContextPolicy? = null
+        var summary: String = ""
+        var summaryUpTo: Int = 0
+        var systemTokens = 0
+        var skillTokens = 0
+        var toolTokens = 0
+    }
+
+    /** 一次请求视图的完整结果：水位快照 + 真正会发出去的那份消息列表 + 摘要与分界。 */
+    private class RequestView(
+        val snapshot: ContextSnapshot,
+        val messages: List<ChatMessage>,
+        val summary: String,
+        val summaryUpTo: Int
+    )
 
     /** 当前会话的摘要/压缩事件（时间正序，只读展示）；换会话与每次压缩动作后刷新。 */
     var contextEventList by mutableStateOf<List<ContextEvent>>(emptyList())
@@ -293,7 +342,7 @@ class ContextState(
     /**
      * 重算快照：估算的是「真正会发出去的那份请求视图」。
      * 有摘要就是 system(摘要) + summaryUpTo 之后的原文，没有摘要就是全量（摘要失败时按兜底轮数裁）。
-     * 分母是 ApiDefaults.CONTEXT_WINDOW；不另写估算器，直接复用 ContextCompactor.estimate。
+     * 分母取当前 provider 与模型的上下文窗口（见 [currentWindowTokens]）；不另写估算器，直接复用 ContextCompactor.estimate。
      *
      * 只服务界面与统计（按**当前显示的会话**算）；压缩闸门按回合所属会话现算，见 [shouldSummarize]。
      */
@@ -329,32 +378,43 @@ class ContextState(
     /** 按给定会话算一次请求视图快照：[displaySessionId] 为 null 时写主快照。 */
     private fun applyContextSnapshot(displaySessionId: String?) {
         val target = displaySessionId ?: currentSessionId()
-        val snapshot = snapshotOf(target)
+        // 一次 refresh 只构造一次请求视图：分段估算直接复用这一份，不再自己重建一遍
+        val view = resolveRequestView(target)
         if (displaySessionId == null) {
-            contextSnapshot = snapshot
+            contextSnapshot = view.snapshot
             // 分段估算在末尾同时刷新一次：便于判断水位主要由系统提示词还是消息历史占用
-            refreshContextBreakdown()
+            refreshContextBreakdown(view.messages, view.summary, view.summaryUpTo)
         } else {
-            displaySnapshot = snapshot
+            displaySnapshot = view.snapshot
         }
     }
 
     /**
-     * 按给定会话算一份请求视图快照（纯函数，不写 [contextSnapshot] 与 [displaySnapshot]）。
+     * 当前 provider 与模型的上下文窗口；模型切换后下一次重算即生效。
      *
-     * 压缩闸门走这一条：并行时闸门必须按**发起回合的那条会话**判水位，
-     * 不能让显示会话的数字参与决定（否则 A 在跑、用户切到刚清空上下文的 B，A 就不压了）。
-     * 界面快照仍由 [refreshContext] / [refreshDisplayContext] 写，两者互不影响。
+     * 取值顺序（用户覆盖 → 目录 → 1M 兜底）由 [ProviderCatalog.contextWindowOf] 统一决定，
+     * 这里不再写第二套判断。
      */
-    private fun snapshotOf(sessionId: String): ContextSnapshot {
+    private fun currentWindowTokens(): Int =
+        ProviderCatalog.contextWindowOf(ProviderStore.current(appContext), ApiConfig.loadModel(appContext))
+
+    /**
+     * 请求视图的唯一构造点：快照与分段估算都从这里取，一次调用只拼一份列表。
+     *
+     * 为什么把「快照」和「消息列表」一起返回：水位估算要遍历请求视图，分段估算要按角色累加同一份列表。
+     * 此前两条路径各自 requestView 一次（同一份内容构造两遍），列表越长、消息越大，重复量越大。
+     */
+    private fun resolveRequestView(sessionId: String): RequestView {
         val list = messagesOf(sessionId)
-        val summary = sessions().firstOrNull { it.id == sessionId }?.contextSummary.orEmpty()
+        // 会话记录只查一次：contextSummary 与 lastSummaryAt 取自同一条记录，不会读到两次不同的快照
+        val session = sessions().firstOrNull { it.id == sessionId }
+        val summary = session?.contextSummary.orEmpty()
         val upTo = if (summary.isEmpty()) 0 else normalizedSummaryUpTo(sessionId, list)
         val start = requestStart(sessionId, summary, upTo, list)
-        val tokens = ContextCompactor.estimate(requestView(start, summary, upTo, list))
-        val window = ApiDefaults.CONTEXT_WINDOW
-        val session = sessions().firstOrNull { it.id == sessionId }
-        return ContextSnapshot(
+        val request = requestView(start, summary, upTo, list)
+        val tokens = ContextCompactor.estimate(request)
+        val window = currentWindowTokens()
+        val snapshot = ContextSnapshot(
             estimatedTokens = tokens,
             window = window,
             ratio = if (window > 0) tokens.toFloat() / window else 0f,
@@ -363,6 +423,7 @@ class ContextState(
             hasSummary = summary.isNotEmpty() && upTo > 0,
             lastSummaryAt = session?.lastSummaryAt ?: 0L
         )
+        return RequestView(snapshot, request, summary, upTo)
     }
 
     /**
@@ -400,34 +461,49 @@ class ContextState(
     }
 
     /**
-     * 重算上下文分段估算：system 用同一份 [promptInput] 重新拼接（PromptBuilder 为纯函数），
-     * tool 按工具名、描述与参数 JSON 估算，user / assistant / toolResult 按角色拆分统计。
+     * 重算上下文分段估算：system / skill / tool 三段走 [breakdownConstantsOf] 的签名缓存，
+     * user / assistant / toolResult 按角色拆分统计（它们随消息变化，不缓存）。
      * 各段相互独立，合计不保证等于水位（摘要抬头同时计入 system 与请求视图）。
+     *
+     * 这是对外的公开入口，调用方（设置页改完附加指令、洞察页）期望「按当前状态现算」，
+     * 因此这里照旧重建一次请求视图；[refreshContext] 那条路径则直接复用已算好的那一份。
      */
     fun refreshContextBreakdown() {
+        val id = currentSessionId()
         val summary = contextSummary
-        val upTo = if (summary.isEmpty()) 0 else normalizedSummaryUpTo(currentSessionId())
-        val request = requestView(requestStart(currentSessionId(), summary, upTo), summary, upTo)
+        val upTo = if (summary.isEmpty()) 0 else normalizedSummaryUpTo(id)
+        val request = requestView(requestStart(id, summary, upTo), summary, upTo, messagesOf(id))
+        contextBreakdown = breakdownOf(request, summary, upTo)
+    }
+
+    /**
+     * 用已构造好的那一份请求视图刷新分段估算（[refreshContext] 专用，省掉重复构造）。
+     *
+     * [summary] 与 [summaryUpTo] 必须与 [request] 同源（都来自同一次 [resolveRequestView]），
+     * 否则摘要段与实际请求视图会错位。
+     */
+    private fun refreshContextBreakdown(request: List<ChatMessage>, summary: String, summaryUpTo: Int) {
+        contextBreakdown = breakdownOf(request, summary, summaryUpTo)
+    }
+
+    /**
+     * 按给定请求视图算一次分段估算（不经缓存的消息段）。
+     *
+     * 两个来源共用这一份：公开入口自己构造请求视图，[refreshContext] 复用 [resolveRequestView] 的那一份。
+     * 口径必须只写一次——两处各写一遍时，system 是否减去 skill、摘要抬头算不算 system 都会慢慢走偏。
+     */
+    private fun breakdownOf(request: List<ChatMessage>, summary: String, upTo: Int): Breakdown {
         val summaryText = if (summary.isNotEmpty() && upTo > 0) summary else ""
         // planMode 由 promptInput() 自带（与 AgentLoop 同源）；摘要单独计量，避免将摘要计入提示词段
-        val promptOnly = PromptBuilder.build(promptInput())
-        val skillTokens = PromptBuilder.skillSectionTokens(promptInput())
-        val systemTokens = ((promptOnly?.let { ContextCompactor.estimateText(it) } ?: 0) - skillTokens)
-            .coerceAtLeast(0)
+        // 三段落成局部值再往下走：缓存对象是同一个实例，先取值可避免后续任何重入把它改写
+        val constants = breakdownConstantsOf(summary, upTo)
+        val systemTokens = constants.systemTokens
+        val skillTokens = constants.skillTokens
+        val toolTokens = constants.toolTokens
         val summaryTokens = if (summaryText.isBlank()) {
             0
         } else {
             ContextCompactor.estimateText(contextSummarySystemText(summaryText))
-        }
-        // 工具表按 name、描述与参数 JSON 估算；不构造 JSON 可避免参数非法导致异常。
-        // 工具表与真实请求同源（见 ToolRegistry.specs 的说明），估算才不会偏
-        val specs = registry().specs()
-        val toolTokens = if (specs.isEmpty()) {
-            0
-        } else {
-            ContextCompactor.estimateText(
-                specs.joinToString("\n") { it.name + "\n" + it.description + "\n" + it.parametersJson }
-            )
         }
         var userTokens = 0
         var assistantTokens = 0
@@ -441,7 +517,7 @@ class ContextState(
                 else -> Unit
             }
         }
-        contextBreakdown = Breakdown(
+        return Breakdown(
             systemTokens = systemTokens,
             skillTokens = skillTokens,
             summaryTokens = summaryTokens,
@@ -450,6 +526,61 @@ class ContextState(
             assistantTokens = assistantTokens,
             toolResultTokens = toolResultTokens
         )
+    }
+
+    /**
+     * 三段常量的取值入口：签名一致直接返回上次的结果，不一致才重新装配。
+     *
+     * 一次 refreshContext 里原来要做的事（同一会话内全是常量，却每次都重做）：
+     * ① `PromptBuilder.build(promptInput(), 当前窗口)` 装配整份提示词；② `skillSectionTokens(promptInput())`
+     * 用同一份输入再装配一遍；③ `registry().specs()` 把全表工具声明拼成一个大字符串再逐字符估算。
+     * 现在只在签名变化时做一次，其余情况直接取三个整数。
+     *
+     * 键的三段来源：
+     * - [PromptInput]（数据类，逐字段比较）：覆盖附加指令、覆盖提示词、planMode、Skill 目录、
+     *   工作区、权限档、设备版本、当前时间与目标——它们正是 build 与 skillSectionTokens 的全部入参；
+     * - 工具表按**快照引用**比较：`specs()` 返回的是注册表里那份不可变列表，注册 / 注销时整体换新引用
+     *   （见 ToolRegistry.register / unregister），因此 `===` 等价于「工具集没变」，且不用逐条比全表声明；
+     * - 压缩策略、摘要文本与 summaryUpTo：这三项目前不参与三段常量的计算（摘要单独计量、策略只影响起点），
+     *   仍纳入签名是为了让「键覆盖所有可能影响这三段的输入」成为一条可审计的规则：
+     *   将来若把摘要并进 system 段，缓存不会给出陈旧值，代价只是压缩后多算一次。
+     */
+    private fun breakdownConstantsOf(summary: String, summaryUpTo: Int): BreakdownConstants {
+        val input = promptInput()
+        val specs = registry().specs()
+        val cache = breakdownConstants
+        if (cache.valid &&
+            cache.input == input &&
+            cache.tools === specs &&
+            cache.policy == contextPolicy &&
+            cache.summary == summary &&
+            cache.summaryUpTo == summaryUpTo
+        ) {
+            return cache
+        }
+        val promptOnly = PromptBuilder.build(input, currentWindowTokens())
+        val skillTokens = PromptBuilder.skillSectionTokens(input)
+        val systemTokens = ((promptOnly?.let { ContextCompactor.estimateText(it) } ?: 0) - skillTokens)
+            .coerceAtLeast(0)
+        // 工具表按 name、描述与参数 JSON 估算；不构造 JSON 可避免参数非法导致异常。
+        // 工具表与真实请求同源（见 ToolRegistry.specs 的说明），估算才不会偏
+        val toolTokens = if (specs.isEmpty()) {
+            0
+        } else {
+            ContextCompactor.estimateText(
+                specs.joinToString("\n") { it.name + "\n" + it.description + "\n" + it.parametersJson }
+            )
+        }
+        cache.valid = true
+        cache.input = input
+        cache.tools = specs
+        cache.policy = contextPolicy
+        cache.summary = summary
+        cache.summaryUpTo = summaryUpTo
+        cache.systemTokens = systemTokens
+        cache.skillTokens = skillTokens
+        cache.toolTokens = toolTokens
+        return cache
     }
 
     /**
@@ -577,11 +708,12 @@ class ContextState(
         keptRounds: Int = 0,
         note: String = ""
     ) {
+        val at = System.currentTimeMillis()
         ContextEventStore.append(
             appContext,
             sessionId,
             ContextEvent(
-                at = System.currentTimeMillis(),
+                at = at,
                 kind = kind,
                 ok = ok,
                 fromMessages = fromMessages,
@@ -589,6 +721,45 @@ class ContextState(
                 boundary = boundary,
                 keptRounds = keptRounds,
                 note = note
+            )
+        )
+        // 流水与台账同一次调用产生，避免两套口径：台账给设置页看 50 条，流水供检索与取证。
+        // 区间取「本次动作涉及的原文」——压缩与兜底是被新遮蔽的一段，清空取它清掉的整段摘要覆盖范围；
+        // 预览与锚点取区间内最后一条有正文的消息，检索时据此定位「这次动作落在哪段话之后」。
+        val list = messagesOf(sessionId)
+        val from = (if (kind == ContextEventKind.CLEAR) 0 else boundary - foldedMessages)
+            .coerceAtLeast(0)
+            .coerceAtMost(list.size)
+        val to = boundary.coerceIn(from, list.size)
+        var chars = 0
+        var anchor: ChatMessage? = null
+        var anchorIndex = -1
+        for (i in from until to) {
+            val message = list[i]
+            chars += message.content.length
+            if (message.content.isNotBlank()) {
+                anchor = message
+                anchorIndex = i
+            }
+        }
+        val raw = anchor?.content?.takeIf { it.isNotBlank() } ?: note
+        val preview = raw.replace('\n', ' ').replace('\r', ' ').replace('\t', ' ')
+            .trim()
+            .take(ContextArchiveStore.PREVIEW_CHARS)
+        ContextArchiveStore.append(
+            appContext,
+            sessionId,
+            ContextFlowDraft(
+                at = at,
+                kind = kind.name.lowercase(),
+                role = anchor?.role.orEmpty(),
+                tool = anchor?.toolName.orEmpty(),
+                ok = ok,
+                from = from,
+                to = to,
+                chars = chars,
+                preview = preview,
+                ref = anchorIndex
             )
         )
         reloadContextEvents()
@@ -620,28 +791,60 @@ class ContextState(
      * 这次摘要要覆盖到哪：逐字保留区的起点（user 边界）。
      *
      * 保留区的口径按 DSH：优先级是「逐字保留预算（(W−O)×retainRatio 或绝对 token）」，
-     * 同时不能低于 fallbackKeepRounds 轮；窗口与输出预留都从 ApiConfig 取，和请求口径一致。
+     * 同时不能低于 fallbackKeepRounds 轮；W 取当前 provider 与模型的窗口（见 [currentWindowTokens]），
+     * O 为 0——对话请求不设 max_tokens，与请求口径一致。
      */
     private fun summaryBoundary(sessionId: String): Int =
-        ContextCompactor.retainStart(messagesOf(sessionId), contextPolicy)
+        ContextCompactor.retainStart(
+            messagesOf(sessionId),
+            contextPolicy,
+            windowTokens = currentWindowTokens()
+        )
+
+    /**
+     * 任一会话「整份请求」的分段估算：与洞察页同源（[requestFor] + [breakdownOf]）。
+     *
+     * 并行回合时 [sessionId] 可能不是界面显示的那条，因此正文优先取内存已载入的那份，
+     * 未载入才回落落盘记录，不能只读 [messages]。
+     */
+    private fun requestBreakdownOf(sessionId: String): Breakdown? {
+        val session = sessions().firstOrNull { it.id == sessionId } ?: return null
+        val all = loadedMessages()[sessionId] ?: session.messages
+        val summary = session.contextSummary
+        val upTo = if (summary.isEmpty()) 0 else validSummaryUpTo(all, session.summaryUpTo)
+        return breakdownOf(requestFor(all, summary, upTo), summary, upTo)
+    }
 
     /**
      * 双触发闸门（或关系）：
-     * ① 估算 tokens / 上下文窗口 ≥ triggerRatio；
+     * ① 整份请求估算 tokens / 上下文窗口 ≥ triggerRatio；
      * ② 自上次摘要后新增 user 消息数 ≥ triggerCount（可关）。
-     * 前提是「分界确实前移」：无可摘要内容时不触发，避免空转并重复调用模型。
+     * 前提是「分界确实前移」：无可摘要内容时不触发，避免空转并重复调用模型；
+     * 稳定层本身已超窗口时不触发（裁历史压不进窗口），只记一行日志交给超限兜底。
      *
-     * 水位按传入的 [sessionId] 现算（见 [snapshotOf]），不读 [contextSnapshot]：
-     * 主快照属于界面显示的那条会话，并行时若拿来判断，A 的回合会按 B 的水位决定压不压。
-     * 因此本函数也不刷新主快照——界面数字随切会话与回合收尾各自刷新。
+     * 水位与洞察页同口径（整份请求：提示词＋技能＋摘要＋工具表＋三类消息），
+     * 按传入的 [sessionId] 现算，不读 [contextSnapshot]：主快照属于界面显示的那条会话，
+     * 并行时若拿来判断，A 的回合会按 B 的水位决定压不压。
      */
     fun shouldSummarize(sessionId: String): Boolean {
         val policy = contextPolicy
         if (!policy.enabled) return false
+        val window = currentWindowTokens()
+        if (window <= 0) return false
+        val breakdown = requestBreakdownOf(sessionId) ?: return false
+        // 稳定层（提示词+技能+摘要抬头+工具表）本身已超出窗口时，裁历史不可能压进窗口，
+        // 本次跳过摘要，交给既有的超限兜底路径，避免每次都做一次注定失败的摘要请求。
+        val stableTokens = breakdown.systemTokens + breakdown.skillTokens +
+            breakdown.summaryTokens + breakdown.toolTokens
+        if (stableTokens >= window) {
+            FileLog.log("context", "稳定层超出窗口：" + stableTokens + "/" + window)
+            return false
+        }
         val boundary = summaryBoundary(sessionId)
         val covered = normalizedSummaryUpTo(sessionId)
         if (boundary <= covered) return false
-        if (snapshotOf(sessionId).ratio >= policy.triggerRatio) return true
+        // 水位与洞察页同口径：整份请求估算（提示词+技能+摘要+工具表+三类消息）/ 当前窗口
+        if (breakdown.totalTokens.toFloat() / window >= policy.triggerRatio) return true
         if (policy.triggerByCount) {
             // 这条即将发出的 user 消息已在起跑前进入正文（见 SendController.startTurn），
             // 直接按现有列表数，不再额外 +1
@@ -673,11 +876,7 @@ class ContextState(
             FileLog.log("context", "摘要模型不可用（" + raw + "），回落到当前模型")
             return provider() to modelName()
         }
-        val baseUrl = cfg.baseUrl.trim().trimEnd('/').ifBlank {
-            // 仅内置 DeepSeek 允许回退至官方端点；其他厂商的空地址由 provider 明确报错
-            if (cfg.id == ProviderStore.DEEPSEEK_ID) ApiDefaults.BASE_URL else ""
-        }
-        return DeepSeekProvider(apiKey = cfg.apiKey, baseUrl = baseUrl) to model
+        return ProviderFactory.create(cfg, appContext) to model
     }
 
     /**
@@ -726,7 +925,7 @@ class ContextState(
         // 首次压缩前，主请求视图还没有折叠过长工具输出（折叠只在「已有摘要」或兜底时生效）；
         // 此时摘要前缀若折叠，字节就与主请求对不上，缓存从第一条差异处失效。
         val replayPrune = previous.isNotBlank()
-        // 摘要请求要「蹭」主请求的热前缀：把主请求从 system 到分界处的字节**原样重放**，
+        // 摘要请求复用主请求的缓存前缀：把主请求从 system 到分界处的字节**原样重放**，
         // 只把「请压缩」作为最后一条 user 消息追加。system / 工作区指令 / 已有检查点 / 工具表少给或换了
         // 顺序，缓存就断在那一处，摘要调用就从「几乎全命中」退化成「付一整份输入」。
         val prefix = ArrayList<ChatMessage>(rangeView.size + 4)
@@ -774,7 +973,9 @@ class ContextState(
             model = target.second,
             previous = previous,
             prefix = prefix,
-            tools = registry().specs()
+            tools = registry().specs(),
+            // 摘要输出上限随当前模型的窗口缩放：小窗口模型不能按 1M 的 2% 给输出留位
+            maxTokens = ContextSummarizer.maxOutputTokens(currentWindowTokens())
         )
 
         if (text.isNullOrBlank()) {
@@ -802,6 +1003,32 @@ class ContextState(
         // 写盘前最后一次复核：回合已中止时，这份摘要不得覆盖会话字段
         if (!currentCoroutineContext().isActive || !stillWanted()) {
             FileLog.log("context", "摘要结果已过期（已中止或已被取代），跳过写回：" + sessionId)
+            return false
+        }
+
+        // 摘要必须真的比被遮蔽的原文小：否则这次压缩是负收益——多花一次请求，水位反而升高，
+        // 下一轮还要再压一次。DSH 同样把「摘要 token 数不小于被遮蔽区间」判为失败。
+        // 口径与分段估算一致：摘要正文 vs 本次进摘要的原文区间。
+        val summaryTokens = ContextCompactor.estimateText(text)
+        val shadowedTokens = ContextCompactor.estimate(rangeView)
+        if (summaryTokens >= shadowedTokens) {
+            // 与「摘要为空」同一条兜底路径：不写 contextSummary / summaryUpTo / lastSummaryAt
+            if (!currentCoroutineContext().isActive || !stillWanted()) {
+                FileLog.log("context", "摘要未缩小但结果已过期（已中止或已被取代），跳过兜底标记：" + sessionId)
+                return false
+            }
+            fallbackSessions.add(sessionId)
+            refreshContext()
+            recordCompressFallback(
+                sessionId,
+                "摘要未缩小：" + summaryTokens + " tokens ≥ 原文 " + shadowedTokens + " tokens"
+            )
+            FileLog.log(
+                "context",
+                "摘要未缩小：摘要 " + summaryTokens + " tokens ≥ 原文 " + shadowedTokens +
+                    " tokens，按失败处理（" + (System.currentTimeMillis() - startedAt) + "ms），兜底只发最近 " +
+                    policy.fallbackKeepRounds + " 轮"
+            )
             return false
         }
         fallbackSessions.remove(sessionId)
@@ -858,7 +1085,7 @@ class ContextState(
      *
      * 上下文水位的口径：真正发给模型的那份请求视图（摘要 + 最近若干轮原文），
      * 就是 refreshContext() 算出的 contextSnapshot.estimatedTokens：界面上的全量历史不算在内；
-     * 分母是 ApiDefaults.CONTEXT_WINDOW。不另写估算器。
+     * 分母取当前 provider 与模型的上下文窗口（见 [currentWindowTokens]）。不另写估算器。
      */
     fun refreshStats(sessionId: String = currentSessionId()) {
         refreshContext()
@@ -882,7 +1109,7 @@ class ContextState(
                 .coerceAtLeast(0),
             totalRequests = ((session?.requests ?: 0) - inherited.requests).coerceAtLeast(0),
             contextTokens = contextSnapshot.estimatedTokens,
-            contextWindow = ApiDefaults.CONTEXT_WINDOW,
+            contextWindow = currentWindowTokens(),
             // 全局历史总账：只增不减，删会话 / 归档 / 清工作区都不动它
             globalPromptTokens = ledger.totalPromptTokens,
             globalCompletionTokens = ledger.totalCompletionTokens,
@@ -1035,6 +1262,7 @@ class ContextState(
             lastTurnOutputTokens = session?.lastTurnCompletionTokens ?: 0,
             cacheHitTokens = session?.cacheHitTokens ?: 0,
             cacheMissTokens = session?.cacheMissTokens ?: 0,
+            cacheWriteTokens = session?.cacheWriteTokens ?: 0,
             ttftMillis = session?.ttftMillis ?: 0L,
             ttftCount = session?.ttftCount ?: 0,
             genMillis = session?.genMillis ?: 0L,
@@ -1063,8 +1291,8 @@ class ContextState(
 
     /** 刷新洞察页：上下文水位 + 分段估算 + 全局总账，外加提示词长度趋势。 */
     fun refreshInsight() {
+        // refreshContext 内部已经刷新分段估算（同一次请求视图既算水位也算六段），此处不再重复调用
         refreshContext()
-        refreshContextBreakdown()
         // 总账在内存里读一次就够（load 重复调用是空操作）
         UsageLedger.load(appContext)
         // 分叉会话：克隆过来的历史请求属于父会话的统计，洞察页只画自分支起的请求
@@ -1113,6 +1341,49 @@ class ContextState(
         if (sessionId == currentSessionId()) stats = stats.copy(steps = 0)
         // 发送这一刻先对一次水位：状态行与圆环读的是 contextSnapshot，本轮跑完还会再刷一次
         refreshStats()
+    }
+
+    /**
+     * 语音朗读提示的回合开局判定：返回本轮 opener 应写入的提示文本（null = 不写入）。
+     *
+     * 开关源是设置页的「按朗读改写回复」（`TtsPrefs.loadWriteForSpeech`，默认关闭），不是朗读总开关：
+     * 朗读本身与提示注入是两件事，用户可能只想听正常写法的回复。
+     *
+     * 判定走 [TtsPromptInjection.decide]；[hasFreshOpener] 为 false（插话续跑等没有新 opener
+     * 的回合）时跳过判定也不做状态迁移——开启语 / 恢复语必须挂在最新 opener 上，
+     * 挂到已发出的旧消息等于改写历史字节。状态真值取磁盘（`SessionStore.loadOne` 走折叠缓存，
+     * 代价为一次缓存命中），因为定时任务的回合会直接在盘上补丁这个字段，内存记录可能滞后。
+     * 判定产生状态迁移时同步两处：内存会话记录（落盘路径以内存为准，不同步会被下一轮检查点冲掉）
+     * 与磁盘 meta 补丁（立即生效，不等下一次落盘）。重挂检测见 [TtsPromptInjection.decide] 的
+     * rearmNeeded：状态 `on` 且最后一次开启语已被摘要覆盖时，在本轮 opener 重新写入一次。
+     */
+    fun ttsPromptInjection(sessionId: String, hasFreshOpener: Boolean): String? {
+        if (!hasFreshOpener) return null
+        val session = SessionStore.loadOne(appContext, sessionId)
+            ?: return null
+        val list = messagesOf(sessionId)
+        val covered = normalizedSummaryUpTo(sessionId, list)
+        val lastNoticeIdx = list.indexOfLast { it.ttsNotice.isNotEmpty() }
+        val rearmNeeded = lastNoticeIdx in 0 until covered
+        val decision = TtsPromptInjection.decide(
+            switchOn = TtsPrefs.loadWriteForSpeech(appContext),
+            state = session.ttsPromptState,
+            rearmNeeded = rearmNeeded
+        )
+        if (decision.newState != session.ttsPromptState) {
+            val inMemory = sessions().any { it.id == sessionId }
+            if (inMemory) {
+                writeSessions(sessions().map {
+                    if (it.id == sessionId) it.copy(ttsPromptState = decision.newState) else it
+                })
+            }
+            SessionStore.setTtsPromptState(appContext, sessionId, decision.newState)
+            FileLog.log(
+                "tts",
+                "朗读提示状态 " + session.ttsPromptState + " → " + decision.newState + "（" + sessionId + "）"
+            )
+        }
+        return decision.text
     }
 
     /** 新一轮开始：记录本次回复已跑到的最大轮次（会话累计由 [commitSteps] 加一次）。 */
@@ -1238,6 +1509,7 @@ class ContextState(
         // 计费构成：这次请求视图的估算占比 × 真实 prompt tokens；输出直接取 completion
         val scaled = scaledComposition(promptTokens, completionTokens)
         // 本会话计数写回当前会话记录（切换会话不丢失、返回后可接续），随后落盘
+        // 缓存写入单独累计：会话命中率的分母是「未缓存 + 读取 + 写入」，不记这一项就少算分母
         writeSessions(sessions().map {
             if (it.id == sessionId) {
                 it.copy(
@@ -1246,6 +1518,7 @@ class ContextState(
                     requests = it.requests + 1,
                     cacheHitTokens = it.cacheHitTokens + hitTokens,
                     cacheMissTokens = it.cacheMissTokens + missTokens,
+                    cacheWriteTokens = it.cacheWriteTokens + (usage.cacheWriteTokens ?: 0),
                     composition = it.composition + scaled
                 )
             } else {
@@ -1270,6 +1543,7 @@ class ContextState(
             completionTokens = completionTokens,
             cacheHitTokens = hitTokens,
             cacheMissTokens = missTokens,
+            cacheWriteTokens = usage.cacheWriteTokens ?: 0,
             costCny = cost ?: 0.0,
             composition = LedgerComposition(
                 system = scaled.system,
@@ -1314,25 +1588,28 @@ class ContextState(
     fun recordAuxUsage(sessionId: String, aux: AuxUsage) {
         if (aux.promptTokens <= 0 && aux.completionTokens <= 0 && aux.searchRequests <= 0) return
         val hit = if (aux.cacheReadReported) aux.cachedTokens.coerceAtLeast(0) else 0
-        val miss = if (aux.cacheReadReported) aux.uncachedInputTokens.coerceAtLeast(0) else aux.promptTokens
+        // 旁路未上报缓存时未命中记 0，与主对话一致；费用不能跟着归零，仍按整份输入计价
+        val miss = if (aux.cacheReadReported) aux.uncachedInputTokens.coerceAtLeast(0) else 0
+        val uncachedForCost = if (aux.cacheReadReported) miss else aux.promptTokens
         val cost = (CostBook.costOf(
             usageModel = aux.model,
             promptTokens = aux.promptTokens,
             completionTokens = aux.completionTokens,
             cachedTokens = hit,
-            uncachedTokens = miss,
+            uncachedTokens = uncachedForCost,
             cacheWriteTokens = aux.cacheWriteTokens,
             atMillis = System.currentTimeMillis()
         ) ?: 0.0) + CostBook.searchCostCny(aux.searchRequests)
-        // 会话累计：检索与对话共用同一张会话卡片，请求数与 token 都要算进去
+        // 会话累计：检索与对话共用同一张会话卡片，请求数与 token 都要算进去；
+        // 但缓存命中 / 未命中另记 aux 字段——旁路是一次性短前缀，混进主计数器会把命中率拉低
         writeSessions(sessions().map {
             if (it.id == sessionId) {
                 it.copy(
                     promptTokens = it.promptTokens + aux.promptTokens,
                     completionTokens = it.completionTokens + aux.completionTokens,
                     requests = it.requests + aux.modelRequests,
-                    cacheHitTokens = it.cacheHitTokens + hit,
-                    cacheMissTokens = it.cacheMissTokens + miss,
+                    auxCacheHitTokens = it.auxCacheHitTokens + hit,
+                    auxCacheMissTokens = it.auxCacheMissTokens + miss,
                     composition = it.composition + SessionComposition(toolResults = aux.promptTokens)
                 )
             } else {
@@ -1349,7 +1626,10 @@ class ContextState(
             composition = LedgerComposition(toolResults = aux.promptTokens),
             costCny = cost,
             requests = aux.modelRequests,
-            searches = aux.searchRequests
+            searches = aux.searchRequests,
+            // 旁路命中 / 未命中另记 aux 字段，全局命中率只取对话侧
+            aux = true,
+            cacheWriteTokens = aux.cacheWriteTokens
         )
         val ledger = UsageLedger.snapshot()
         stats = stats.copy(
@@ -1416,6 +1696,7 @@ class ContextState(
             completionTokens = completion,
             cacheHitTokens = hit,
             cacheMissTokens = miss,
+            cacheWriteTokens = finished.cacheWriteTokens ?: 0,
             composition = LedgerComposition(user = prompt, output = completion),
             costCny = cost
         )
@@ -1566,7 +1847,7 @@ class ContextState(
             breakdown = contextBreakdown
         } else {
             val request = requestFor(all, summary, upTo)
-            breakdown = breakdownFor(request, if (upTo > 0) summary else "")
+            breakdown = breakdownOf(request, summary, upTo)
         }
         // 水位按整份请求算（提示词 + 技能 + 摘要 + 工具表 + 三类消息），
         // 与成分条同一口径，避免「成分加起来比水位大几倍」
@@ -1582,6 +1863,7 @@ class ContextState(
         )
         var cacheHit = 0
         var cacheMiss = 0
+        var cacheWrite = 0
         var toolCalls = 0
         var hasOwnUsage = false
         for (message in own) {
@@ -1597,11 +1879,12 @@ class ContextState(
                         cacheHit += message.cachedTokens
                         cacheMiss += message.uncachedInputTokens
                     }
+                    cacheWrite += message.cacheWriteTokens ?: 0
                 }
             }
         }
-        val cacheRate = if (cacheHit + cacheMiss > 0) {
-            cacheHit.toFloat() / (cacheHit + cacheMiss)
+        val cacheRate = if (cacheHit + cacheMiss + cacheWrite > 0) {
+            cacheHit.toFloat() / (cacheHit + cacheMiss + cacheWrite)
         } else {
             null
         }
@@ -1629,7 +1912,7 @@ class ContextState(
         } else {
             null
         }
-        val window = ApiDefaults.CONTEXT_WINDOW
+        val window = currentWindowTokens()
         return InsightSessionView(
             sessionId = sessionId,
             title = if (isCurrent) "当前上下文" else session.title.ifBlank { "新会话" },
@@ -1690,13 +1973,15 @@ class ContextState(
         val toolCalls = usage.toolCalls
         val hit = usage.cacheHit
         val miss = usage.cacheMiss
+        // 写入只取对话侧（usage.cacheWrite）；旁路 auxCacheWrite 不进分母，与气泡/会话行同公式
+        val write = usage.cacheWrite
         val tokens = usage.prompt.toLong() + usage.completion
         val requests = usage.requests
         val rounds = usage.rounds
         val genMs = usage.genMs
         val genTokens = usage.genTokens
         val costCny = usage.costCny
-        val cacheRate = if (hit + miss > 0) hit.toFloat() / (hit + miss) else null
+        val cacheRate = if (hit + miss + write > 0) hit.toFloat() / (hit + miss + write) else null
         // 与 dsh 同口径：timing.wallMs 是各会话「模型流 + 工具执行」之和，全局即各会话相加。
         // 不使用逐轮的墙钟差值：该口径含重试等待与工具间的空闲，会把「其他开销」撑成主体
         val activeWork = usage.modelMs + usage.toolMs
@@ -1796,6 +2081,7 @@ class ContextState(
         // 点选后要显示缓存与费用，按档累加；历史遗留摊入的档没有明细，保持 0
         val cacheHit = LongArray(buckets)
         val cacheMiss = LongArray(buckets)
+        val cacheWrite = LongArray(buckets)
         val output = LongArray(buckets)
         val cost = DoubleArray(buckets)
         val labels = arrayOfNulls<String>(buckets)
@@ -1811,6 +2097,7 @@ class ContextState(
                 rounds[index] += day.rounds.toLong()
                 cacheHit[index] += day.cacheHit
                 cacheMiss[index] += day.cacheMiss
+                cacheWrite[index] += day.cacheWrite
                 output[index] += day.completion
                 cost[index] += day.costCny
             }
@@ -1878,6 +2165,7 @@ class ContextState(
                 label = shortDate(labels[index] ?: ""),
                 cacheHit = cacheHit[index].toInt(),
                 cacheMiss = cacheMiss[index].toInt(),
+                cacheWrite = cacheWrite[index].toInt(),
                 output = output[index].toInt(),
                 costCny = cost[index]
             )
@@ -1908,6 +2196,7 @@ class ContextState(
                 label = hour.toString() + "时",
                 cacheHit = usage.cacheHit,
                 cacheMiss = usage.cacheMiss,
+                cacheWrite = usage.cacheWrite,
                 output = usage.completion,
                 costCny = usage.costCny
             )
@@ -1936,11 +2225,14 @@ class ContextState(
     private fun shortDate(date: String): String = if (date.length >= 10) date.takeLast(5) else date
 
     private fun globalRow(session: ChatSession, fromMs: Long, toMs: Long): InsightSessionRow {
-        val own = session.messages.drop(session.inheritedUsage.messages)
+        // 已载入的内存正文优先：冷启动时当前会话的记录仍是索引快照（无正文），读记录会把轮次算成 0
+        val body = loadedMessages()[session.id] ?: session.messages
+        val own = body.drop(session.inheritedUsage.messages)
         var tokens = 0L
         var rounds = 0
         var hit = 0
         var miss = 0
+        var write = 0
         for (message in own) {
             if (message.createdAt < fromMs || message.createdAt > toMs) continue
             when (message.role) {
@@ -1952,11 +2244,19 @@ class ContextState(
                         hit += message.cachedTokens
                         miss += message.uncachedInputTokens
                     }
+                    write += message.cacheWriteTokens ?: 0
                 }
             }
         }
-        val cacheRate = if (hit + miss > 0) hit.toFloat() / (hit + miss) else null
-        val cost = UsageCost.session(session, fromMs, toMs).takeIf { it.hasValue }?.cny
+        // 与气泡、会话累计同分母：缓存写入也算一份输入
+        val cacheRate = if (hit + miss + write > 0) {
+            hit.toFloat() / (hit + miss + write)
+        } else {
+            null
+        }
+        // 费用与上方三个数字读同一份正文：UsageCost 内部只看 session.messages，换入 body 才能同源
+        val cost = UsageCost.session(session.copy(messages = body), fromMs, toMs)
+            .takeIf { it.hasValue }?.cny
         return InsightSessionRow(
             id = session.id,
             title = session.title.ifBlank { "新会话" },
@@ -1997,47 +2297,6 @@ class ContextState(
         }
         for (i in upTo until all.size) request.add(all[i])
         return request
-    }
-
-    /** 任意请求视图的六段估算（与 [refreshContextBreakdown] 同一套口径）。 */
-    private fun breakdownFor(request: List<ChatMessage>, summaryText: String): Breakdown {
-        val promptOnly = PromptBuilder.build(promptInput())
-        val skillTokens = PromptBuilder.skillSectionTokens(promptInput())
-        val systemTokens = ((promptOnly?.let { ContextCompactor.estimateText(it) } ?: 0) - skillTokens)
-            .coerceAtLeast(0)
-        val summaryTokens = if (summaryText.isBlank()) {
-            0
-        } else {
-            ContextCompactor.estimateText(contextSummarySystemText(summaryText))
-        }
-        val specs = registry().specs()
-        val toolTokens = if (specs.isEmpty()) {
-            0
-        } else {
-            ContextCompactor.estimateText(
-                specs.joinToString("\n") { it.name + "\n" + it.description + "\n" + it.parametersJson }
-            )
-        }
-        var userTokens = 0
-        var assistantTokens = 0
-        var toolResultTokens = 0
-        for (message in request) {
-            when (message.role) {
-                "user" -> userTokens += ContextCompactor.estimate(message)
-                "assistant" -> assistantTokens += ContextCompactor.estimate(message)
-                "tool" -> toolResultTokens += ContextCompactor.estimate(message)
-                else -> Unit
-            }
-        }
-        return Breakdown(
-            systemTokens = systemTokens,
-            skillTokens = skillTokens,
-            summaryTokens = summaryTokens,
-            toolTokens = toolTokens,
-            userTokens = userTokens,
-            assistantTokens = assistantTokens,
-            toolResultTokens = toolResultTokens
-        )
     }
 }
 
@@ -2084,9 +2343,10 @@ data class TimingSnapshot(
     /** 上一轮回复的模型耗时与输出 tokens：输出速度只用这一对算（累计值在旧会话里是残缺的）。 */
     val lastTurnModelMillis: Long = 0,
     val lastTurnOutputTokens: Int = 0,
-    /** 提示词缓存的累计命中 / 未命中输入 tokens。 */
+    /** 提示词缓存的累计命中 / 未命中 / 写入输入 tokens。 */
     val cacheHitTokens: Int = 0,
     val cacheMissTokens: Int = 0,
+    val cacheWriteTokens: Int = 0,
     /** 首 token 等待累计与次数、纯生成时长与输出 tokens（速度与 TTFT 的分母）。 */
     val ttftMillis: Long = 0,
     val ttftCount: Int = 0,
@@ -2104,10 +2364,15 @@ data class TimingSnapshot(
     val tokensPerSec: Int?
         get() = if (genMillis > 0L && genTokens > 0) ((genTokens * 1000L) / genMillis).toInt() else null
 
-    /** 缓存命中率（0–100）；服务端从没报过缓存字段就是 null，界面显示「—」。 */
+    /**
+     * 缓存命中率（0–100）；服务端从没报过缓存字段就是 null，界面显示「—」。
+     *
+     * 分母与气泡「本轮用量」同口径，含缓存写入：读写各占一份输入，只算读和未命中会把
+     * 写入那一份从分母里漏掉，Anthropic 兼容端点上算出的命中率偏高。
+     */
     val cacheHitPercent: Float?
         get() {
-            val total = cacheHitTokens + cacheMissTokens
+            val total = cacheHitTokens + cacheMissTokens + cacheWriteTokens
             return if (total > 0) cacheHitTokens * 100f / total else null
         }
 }

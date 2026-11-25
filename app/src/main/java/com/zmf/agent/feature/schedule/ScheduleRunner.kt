@@ -13,9 +13,11 @@ import com.zmf.agent.capability.port.DeliveryResult
 import com.zmf.agent.capability.port.DeliveryTarget
 import com.zmf.agent.capability.port.SessionDelivery
 import com.zmf.agent.capability.prompt.PromptInput
-import com.zmf.agent.infra.llm.DeepSeekProvider
+import com.zmf.agent.capability.prompt.TtsPromptInjection
 import com.zmf.agent.infra.llm.UsageBuckets
 import com.zmf.agent.capability.loop.OutputTiming
+import com.zmf.agent.core.store.ScheduleStore
+import com.zmf.agent.core.store.ScheduleTask
 import com.zmf.agent.core.store.SessionComposition
 import com.zmf.agent.core.store.SessionUsageDelta
 import com.zmf.agent.core.store.foldUsage
@@ -27,10 +29,11 @@ import com.zmf.agent.core.store.WorkSpaceStore
 import com.zmf.agent.core.fs.PathGate
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.model.ChatMessage
+import com.zmf.agent.core.model.SessionPreference
+import com.zmf.agent.core.prefs.TtsPrefs
 import com.zmf.agent.core.model.ORIGIN_PEER
 import com.zmf.agent.core.model.ORIGIN_SCHEDULE
 import com.zmf.agent.core.model.ProducedArtifact
-import com.zmf.agent.core.model.SessionPreference
 import com.zmf.agent.core.model.ToolCall
 import com.zmf.agent.core.model.permissionLevelOfWire
 import com.zmf.agent.core.model.wireName
@@ -41,6 +44,7 @@ import com.zmf.agent.capability.prompt.PromptBuilder
 import com.zmf.agent.core.llm.CostBook
 import com.zmf.agent.core.store.LedgerComposition
 import com.zmf.agent.core.store.UsageLedger
+import com.zmf.agent.infra.llm.ProviderCatalog
 import com.zmf.agent.infra.llm.ProviderStore
 import kotlin.math.roundToInt
 import com.zmf.agent.core.notify.Notifier
@@ -67,6 +71,7 @@ import com.zmf.agent.capability.runtime.SchedulePatch
 import com.zmf.agent.capability.runtime.ScheduleSpec
 import com.zmf.agent.capability.runtime.ScheduleUpdate
 import com.zmf.agent.capability.runtime.SessionDispatchBridge
+import com.zmf.agent.infra.llm.ProviderFactory
 
 /**
  * 定时任务的执行端：设置闹钟、到点执行一轮 Agent、将结果写回会话并发送通知。
@@ -228,7 +233,10 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
                 cancel(app, task.id)
                 continue
             }
-            if (task.nextAt in 1..now && now - task.nextAt <= CATCH_UP_MS) {
+            // 已执行过的计划时刻不再补跑：lastRunAt 不早于 nextAt 说明这一刻已经投递过，
+            // 残留的旧闹钟或并发写入把 nextAt 写回过期值时不能因此重复执行一次。
+            val alreadyRan = task.lastRunAt > 0L && task.lastRunAt >= task.nextAt
+            if (task.nextAt in 1..now && now - task.nextAt <= CATCH_UP_MS && !alreadyRan) {
                 // 交给 runOnce 推进排期：它先写入「已触发」再计算下一次，不会重复补跑
                 overdue += task.id
                 continue
@@ -333,11 +341,17 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
             )
         }
         val computed = ScheduleStore.nextAfter(task, now)
+        // 目标会话先解析：首次触发会新建会话，新的 targetSessionId 必须与「已触发」一起写入。
+        // 若先写触发、再用旧快照补写 targetSessionId，后一次写盘会把 nextAt / lastRunAt 一并退回旧值，
+        // 任务在下次打开应用时被误判为「错过未跑」而重复投递一轮。
+        val resolved = resolveSession(app, task)
+        val session = resolved.session
         // 先记录「已触发」再实际执行：进程中途被终止时，下次开机重排不会将本次视为未执行而重复运行。
         // 一次性任务执行后即停用（nextAt 归零）；周期任务无法计算下一次（时刻格式错误）时同样停用，
         // 保留一条永远无法排期的任务比停用更易造成困惑。
         val keepRunning = task.kind != ScheduleStore.KIND_ONCE && computed > now
         val fired = task.copy(
+            targetSessionId = resolved.createdTargetId ?: task.targetSessionId,
             lastRunAt = now,
             enabled = keepRunning,
             nextAt = if (keepRunning) computed else 0L,
@@ -357,7 +371,6 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
                 "，下一次 " + (if (keepRunning) timeText(computed) else "不再执行")
         )
 
-        val session = resolveSession(app, task)
         // 会话级串行：与聊天页共用同一把锁。同一会话两侧同时跑，落盘时后写者会覆盖对方的整份消息
         if (!SessionBusy.tryAcquire(session.id)) {
             FileLog.log(TAG, "目标会话正在执行其他回合，本轮跳过：" + session.id)
@@ -373,6 +386,7 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
         var reason = ""
         var usage = TurnUsage()
         var produced: List<ProducedArtifact> = emptyList()
+        var added: List<ChatMessage> = emptyList()
         try {
             // 与聊天页同序：提问先落进历史，成功后再追加本轮答复。
             // 中途进程被杀时至少留下「问过什么」，不会连提问一起丢。
@@ -391,6 +405,7 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
                 // 只保留成功那次尝试的用量：上一次失败的重试不该写进消息
                 usage = outcome.usage
                 produced = outcome.produced
+                added = outcome.added
                 if (content.isNotEmpty()) break
                 // 失败的这次也花了 token 与时间：并入会话，但不写消息、不动排序
                 // （与聊天页一致——那边每次请求拿到 usage 就直接记进会话，与整轮成败无关）
@@ -402,8 +417,17 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
                 }
             }
             if (content.isNotEmpty()) {
-                // 产物只认本回合内执行成功的 present 调用，随答复写回同一条消息
-                appendReply(app, session, task.title.take(TITLE_CHARS), content, usage, produced)
+                // 过程消息与最终答复按普通对话同一格式落盘；产物只随最终答复写回同一条消息
+                appendReply(
+                    app,
+                    session,
+                    task.title.take(TITLE_CHARS),
+                    content,
+                    usage,
+                    produced,
+                    added,
+                    userText = task.prompt
+                )
                 // 轮次已在提问落盘时记过；这里只补本轮的步数（与聊天页 commitSteps 同口径）
                 UsageLedger.addSteps(app, usage.steps)
                 ChatBridge.notifySessionsChanged()
@@ -470,16 +494,16 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
                 (if (summary.text.isEmpty()) "无" else "分界 " + summary.upTo)
         )
         val model = ApiConfig.loadModel(app)
+        // 窗口口径与聊天页一致：当前 provider × 当前模型，用户覆盖优先
+        val windowTokens = ProviderCatalog.contextWindowOf(ProviderStore.current(app), model)
         val loop = AgentLoop(
-            provider = DeepSeekProvider(
-                apiKey = ApiConfig.loadApiKey(app),
-                baseUrl = ApiConfig.loadBaseUrl(app)
-            ),
+            provider = ProviderFactory.current(app),
             registry = registry,
             model = model,
             maxRounds = MAX_ROUNDS,
             // 系统提示词其余项均使用 PromptInput 的默认值，仅补充实际权限级别与工作区路径
             promptProvider = { promptInput },
+            windowTokens = { windowTokens },
             // 摘要状态交给 AgentLoop 裁剪请求视图；压缩策略不传：后台没有「摘要失败」这一运行时标记，
             // 策略在请求侧的唯一用途是兜底裁轮，传进去也不会生效。
             contextState = { summary }
@@ -501,7 +525,8 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
                     messages = messages,
                     summary = summary,
                     promptTokens = buckets.promptTokens,
-                    completionTokens = buckets.completionTokens
+                    completionTokens = buckets.completionTokens,
+                    windowTokens = windowTokens
                 )
                 recordUsage(app, buckets, modelName, composition)
                 turn.add(buckets, modelName, composition)
@@ -510,15 +535,34 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
             outputSink = { timing -> turn.addOutput(timing) },
             roundSink = { round -> turn.noteRound(round) }
         )
-        // 后台无界面展示思考过程：关闭思考以节省 token，同时避免「历史中必须回传 reasoning_content」的约束
+        // 思考档与会话同口径：折叠后的过程组要和正常会话一致，不能只剩工具调用。
+        // 会话没存档位时取全局默认；显式关闭（off）才真正不请思考。
+        val effort = session.reasoningEffort.takeIf { it.isNotBlank() }
+            ?: ApiConfig.loadThinkingEffort(app)
+        val thinking = effort != SessionPreference.EFFORT_OFF
+        // 朗读提示与聊天页同一状态机：后台投递也是会话的一轮，答复同样可能被朗读。
+        // opener 由循环代为追加，判定产生的文本经 ttsNoticeOnUserText 写进该条消息并随消息持久化；
+        // 判定此刻才落盘，本轮没跑起来（获取占用失败等）就不消耗恢复语。
+        // 退场重挂与聊天页同口径：最后一次开启语已被摘要覆盖时重新写入一次。
+        val summaryCovered = session.summaryUpTo in 1..messages.size
+        val lastNoticeIdx = messages.indexOfLast { it.ttsNotice.isNotEmpty() }
+        val ttsDecision = TtsPromptInjection.decide(
+            switchOn = TtsPrefs.loadEnabled(app),
+            state = session.ttsPromptState,
+            rearmNeeded = summaryCovered && lastNoticeIdx in 0 until session.summaryUpTo
+        )
+        if (ttsDecision.newState != session.ttsPromptState) {
+            SessionStore.setTtsPromptState(app, session.id, ttsDecision.newState)
+            FileLog.log(TAG, "朗读提示状态 " + session.ttsPromptState + " → " + ttsDecision.newState)
+        }
         val rounds = loop.run(
             messages = messages,
             // messages 是本轮开始前的快照，不含刚落盘的提问：这里由循环追加，避免同句出现两次。
             // programmatic = true：无人值守的执行不把任务文本当作高危授权。
             userText = userText,
             userTextProgrammatic = true,
-            thinking = false,
-            thinkingEffort = null,
+            thinking = thinking,
+            thinkingEffort = if (thinking) effort else null,
             toolContext = ToolContext(
                 context = app,
                 permission = permission,
@@ -529,7 +573,9 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
             ),
             ui = ui,
             // 后台无人值守：达到工具轮数上限时以空工具表收尾，保证本轮仍有正文
-            unattended = true
+            unattended = true,
+            // 语音朗读提示：与聊天页同一份文案与状态机，随 opener 持久化
+            ttsNoticeOnUserText = ttsDecision.text
         )
         // 时间账按「这次执行」记一次：与聊天页一样，失败的那一轮也要留下已消耗的等待与生成时间
         UsageLedger.recordTiming(
@@ -609,15 +655,15 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
     /**
      * 目标会话：存在 id 则续用该会话（已被删除或已归档由调用方提前关闭开关，不会走到这里）。
      *
-     * 选择「新会话」时仅在首次触发时创建一条，并将 id 写回任务：
+     * 选择「新会话」时仅在首次触发时创建一条，并把新 id 交给调用方与触发记录一起写回任务：
      * 若每次都新建，同一任务每轮的上下文都会从零开始，用户测试「第二次回复二」时始终只回复一，
      * 侧边栏也会不断累积一次性会话。新建的会话归任务自身的工作区（未指定即默认工作区）。
      */
-    private fun resolveSession(app: Context, task: ScheduleTask): ChatSession {
+    private fun resolveSession(app: Context, task: ScheduleTask): ResolvedSession {
         val targetId = task.targetSessionId?.takeIf { it.isNotEmpty() }
         if (targetId != null) {
             val existing = SessionStore.load(app).firstOrNull { it.id == targetId }
-            if (existing != null) return promoteIfHidden(app, existing)
+            if (existing != null) return ResolvedSession(promoteIfHidden(app, existing), null)
             FileLog.log(TAG, "目标会话已不存在，改为新建：" + targetId)
         }
         val workspaceId = task.workspaceId?.takeIf { it.isNotEmpty() } ?: WorkSpaceStore.DEFAULT_ID
@@ -633,13 +679,15 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
             title = task.title.take(TITLE_CHARS),
             workspaceId = space.id
         )
-        // 立即持久化并写回任务：下一轮才能承接本轮上下文
+        // 立即持久化；任务表的 targetSessionId 由调用方与「已触发」一并写入，避免二次写盘覆盖排期
         SessionStore.save(app, listOf(created) + SessionStore.load(app))
-        ScheduleStore.upsert(app, task.copy(targetSessionId = created.id))
         ChatBridge.notifySessionsChanged()
         FileLog.log(TAG, "为任务「" + task.title + "」建立结果会话：" + created.id)
-        return created
+        return ResolvedSession(created, created.id)
     }
+
+    /** [resolveSession] 的结果：会话本体，以及本次新建时的目标会话 id（未新建时为 null）。 */
+    private data class ResolvedSession(val session: ChatSession, val createdTargetId: String?)
 
     /**
      * 目标会话若是空白会话（进入工作区时预建、默认不进侧边栏），写入前先按聊天页
@@ -1021,13 +1069,16 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
                     appendTrace(app, session.id, outcome.added)
                     if (outcome.content.isNotEmpty()) {
                         // 产物只认本回合内执行成功的 present 调用，随答复写回同一条消息
+                        // 轨迹已由 appendTrace 写入，这里只补最终答复
                         appendReply(
                             app,
                             session,
                             fallbackTitle,
                             outcome.content,
                             outcome.usage,
-                            outcome.produced
+                            outcome.produced,
+                            added = emptyList(),
+                            userText = ""
                         )
                         UsageLedger.addSteps(app, outcome.usage.steps)
                         ChatBridge.notifySessionsChanged()
@@ -1105,11 +1156,15 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
     }
 
     /**
-     * 把本轮最终答复追加进会话。
+     * 把本轮过程消息与最终答复一并追加进会话。
      *
-     * 只写最终答复：工具中间态（包括可能被轮数上限截断的不完整轮次）不写入历史，
-     * 下次打开该会话时呈现一问一答，而非一批缺少上下文的工具卡片。
-     * 用量写在 assistant 上：会话级「Token 统计」与用量面板都按消息读取。
+     * 过程消息（思考、工具调用与结果）按普通对话同一格式落盘，界面复用现有分组逻辑折叠展示；
+     * 只剔除未填字的 assistant 占位。定时的运行逻辑与普通对话一致，差别仅在唤醒方式，
+     * 因此过程内容不应在后台丢失。
+     *
+     * 用量与产物写在最终答复上：会话级「Token 统计」与两处用量面板都按消息读取。
+     *
+     * [userText] 是已在 [appendPrompt] 落盘的提问：本轮新增消息的首条就是它，这里跳过以免重复写入。
      */
     private fun appendReply(
         app: Context,
@@ -1117,24 +1172,56 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
         fallbackTitle: String,
         content: String,
         usage: TurnUsage,
-        produced: List<ProducedArtifact>
+        produced: List<ProducedArtifact>,
+        added: List<ChatMessage>,
+        userText: String
     ) {
         val now = System.currentTimeMillis()
-        val reply = ChatMessage(
-            role = "assistant",
-            content = content,
-            produced = produced,
-            promptTokens = usage.promptTokens,
-            completionTokens = usage.completionTokens,
-            cachedTokens = usage.cachedTokens,
-            uncachedInputTokens = usage.uncachedTokens,
-            usageCacheReported = usage.cacheReported,
-            usageModel = usage.model
-        )
+        // 最终答复取本轮最后一条有正文的 assistant（与 TurnOutcome.reply 同判据）；
+        // 用副本原位替换，保留它的思考与工具调用，避免打乱 assistant(tool_calls) 与 tool 的配对
+        val answerIndex = added.indexOfLast { it.role == "assistant" && it.content.isNotBlank() }
+        val reply = if (answerIndex >= 0) {
+            added[answerIndex].copy(
+                produced = produced,
+                promptTokens = usage.promptTokens,
+                completionTokens = usage.completionTokens,
+                cachedTokens = usage.cachedTokens,
+                uncachedInputTokens = usage.uncachedTokens,
+                usageCacheReported = usage.cacheReported,
+                cacheWriteTokens = usage.cacheWriteTokens,
+                usageModel = usage.model
+            )
+        } else {
+            ChatMessage(
+                role = "assistant",
+                content = content,
+                produced = produced,
+                promptTokens = usage.promptTokens,
+                completionTokens = usage.completionTokens,
+                cachedTokens = usage.cachedTokens,
+                uncachedInputTokens = usage.uncachedTokens,
+                usageCacheReported = usage.cacheReported,
+                cacheWriteTokens = usage.cacheWriteTokens,
+                usageModel = usage.model
+            )
+        }
+        val batch = ArrayList<ChatMessage>(added.size + 1)
+        var promptSkipped = false
+        for ((index, message) in added.withIndex()) {
+            if (index == answerIndex) {
+                batch.add(reply)
+            } else if (!promptSkipped && message.role == "user" && message.content == userText) {
+                // 提问已在 appendPrompt 落盘：本轮新增里的同一条只是 AgentLoop 追加进请求视图的副本
+                promptSkipped = true
+            } else if (!isBlankPlaceholder(message)) {
+                batch.add(message)
+            }
+        }
+        if (answerIndex < 0) batch.add(reply)
         // 会话累计：用量、步数、时间账一并写入，洞察页的会话卡片才有数
         val delta = usageDelta(usage, includeSteps = true)
         // 仅修改目标会话：整表读改写会与界面争夺快照，覆盖刚追加的问答
-        if (SessionStore.appendMessages(app, session.id, listOf(reply), delta)) {
+        if (SessionStore.appendMessages(app, session.id, batch, delta)) {
             // 补充后台生成的标题（用户手动设置的标题 appendMessages 不会修改）
             val stored = SessionStore.load(app).firstOrNull { it.id == session.id }
             if (stored != null && stored.title.isBlank()) {
@@ -1152,12 +1239,19 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
             listOf(
                 session.copy(
                     title = session.title.ifEmpty { fallbackTitle },
-                    messages = session.messages + reply,
+                    messages = session.messages + batch,
                     updatedAt = now
                 ).foldUsage(delta)
             ) + all
         )
     }
+
+    /** 流式先建后填的 assistant 占位：无正文、无思考、无工具调用，落盘时剔除（与聊天页检查点同口径）。 */
+    private fun isBlankPlaceholder(message: ChatMessage): Boolean =
+        message.role == "assistant" &&
+            message.content.isBlank() &&
+            message.reasoningContent.isNullOrBlank() &&
+            message.toolCalls.isEmpty()
 
     // ---- 小工具 ----
 
@@ -1260,6 +1354,8 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
         var cachedTokens = 0
         var uncachedTokens = 0
         var cacheReported = false
+        /** 写入缓存的 tokens；null = 服务商未上报。 */
+        var cacheWriteTokens: Int? = null
         var model = ""
         /** 成功的模型请求次数（主会话与子会话各自累加）。 */
         var requests = 0
@@ -1286,6 +1382,7 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
                 uncachedTokens += buckets.uncachedInputTokens
                 cacheReported = true
             }
+            buckets.cacheWriteTokens?.let { cacheWriteTokens = (cacheWriteTokens ?: 0) + it }
             composition += parts
             if (modelName.isNotEmpty()) model = modelName
         }
@@ -1352,6 +1449,7 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
             toolCalls = if (includeSteps) usage.toolCalls else 0,
             cacheHitTokens = if (usage.cacheReported) usage.cachedTokens else 0,
             cacheMissTokens = if (usage.cacheReported) usage.uncachedTokens else 0,
+            cacheWriteTokens = usage.cacheWriteTokens ?: 0,
             composition = usage.composition,
             modelMillis = usage.modelMillis,
             toolMillis = usage.toolMillis,
@@ -1401,6 +1499,7 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
             completionTokens = usage.completionTokens,
             cacheHitTokens = hit,
             cacheMissTokens = miss,
+            cacheWriteTokens = usage.cacheWriteTokens ?: 0,
             composition = LedgerComposition(
                 system = composition.system,
                 skills = composition.skills,
@@ -1424,13 +1523,15 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
     private fun recordAuxUsage(app: Context, sessionId: String, aux: AuxUsage) {
         if (aux.promptTokens <= 0 && aux.completionTokens <= 0 && aux.searchRequests <= 0) return
         val hit = if (aux.cacheReadReported) aux.cachedTokens.coerceAtLeast(0) else 0
-        val miss = if (aux.cacheReadReported) aux.uncachedInputTokens.coerceAtLeast(0) else aux.promptTokens
+        // 与主对话一致：服务商没上报缓存字段时不计未命中；费用仍按整份输入计价
+        val miss = if (aux.cacheReadReported) aux.uncachedInputTokens.coerceAtLeast(0) else 0
+        val uncachedForCost = if (aux.cacheReadReported) miss else aux.promptTokens
         val cost = (CostBook.costOf(
             usageModel = aux.model,
             promptTokens = aux.promptTokens,
             completionTokens = aux.completionTokens,
             cachedTokens = hit,
-            uncachedTokens = miss,
+            uncachedTokens = uncachedForCost,
             cacheWriteTokens = aux.cacheWriteTokens,
             atMillis = System.currentTimeMillis()
         ) ?: 0.0) + CostBook.searchCostCny(aux.searchRequests)
@@ -1441,8 +1542,8 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
                 promptTokens = aux.promptTokens,
                 completionTokens = aux.completionTokens,
                 requests = aux.modelRequests,
-                cacheHitTokens = hit,
-                cacheMissTokens = miss,
+                auxCacheHitTokens = hit,
+                auxCacheMissTokens = miss,
                 composition = SessionComposition(toolResults = aux.promptTokens)
             )
         )
@@ -1455,7 +1556,10 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
             composition = LedgerComposition(toolResults = aux.promptTokens),
             costCny = cost,
             requests = aux.modelRequests,
-            searches = aux.searchRequests
+            searches = aux.searchRequests,
+            // 旁路命中 / 未命中另记 aux 字段，全局命中率只取对话侧
+            aux = true,
+            cacheWriteTokens = aux.cacheWriteTokens
         )
     }
 
@@ -1471,11 +1575,12 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
         messages: List<ChatMessage>,
         summary: ContextSummaryState,
         promptTokens: Int,
-        completionTokens: Int
+        completionTokens: Int,
+        windowTokens: Int = ProviderCatalog.DEFAULT_CONTEXT_WINDOW
     ): SessionComposition {
         // AgentLoop 只在分界合法时使用摘要，这里与之同源：分界为 0 即发送全部原文
         val start = if (summary.text.isEmpty()) 0 else summary.upTo.coerceIn(0, messages.size)
-        val promptText = PromptBuilder.build(input)
+        val promptText = PromptBuilder.build(input, windowTokens)
         val skills = PromptBuilder.skillSectionTokens(input)
         val system = ((promptText?.let { ContextCompactor.estimateText(it) } ?: 0) - skills)
             .coerceAtLeast(0)
@@ -1519,3 +1624,4 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
         )
     }
 }
+

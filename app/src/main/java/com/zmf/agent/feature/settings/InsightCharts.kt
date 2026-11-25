@@ -395,7 +395,7 @@ internal fun UsageLineChart(
             }
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
-                // 告诉页面「这一下按在图表里了」：页面据此不在按下时收起浮层。
+                // 通知页面本次按压落在图表内：页面据此不在按下时收起浮层。
                 // 用计数而不是坐标判断，避免滚动容器里 boundsInRoot 与触点坐标不在同一套空间。
                 pressCurrent?.invoke()
                 var dx = 0f

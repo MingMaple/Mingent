@@ -69,10 +69,17 @@ object StorageReclaimer {
             }
 
             is Reclaim.DeleteEmpty -> {
-                val removed = plan.dir.deleteRecursively()
-                dropRecord(context, storage)
-                FileLog.log(TAG, "内置目录为空，已直接删除：" + plan.dir.absolutePath + "（" + removed + "）")
-                Outcome(Result.DELETED_EMPTY, "内置目录为空，已直接移除")
+                plan.dir.deleteRecursively()
+                // 目录还在就不记账：删不掉（权限、占用）时把记录留着，下次归零还能再试一次；
+                // 反过来先删记录再删目录，失败就会留下一个谁也找不到的孤儿目录
+                if (plan.dir.exists()) {
+                    FileLog.log(TAG, "内置目录为空但删除失败，保留记录：" + plan.dir.absolutePath)
+                    Outcome(Result.NONE)
+                } else {
+                    dropRecord(context, storage)
+                    FileLog.log(TAG, "内置目录为空，已直接删除：" + plan.dir.absolutePath)
+                    Outcome(Result.DELETED_EMPTY, "内置目录为空，已直接移除")
+                }
             }
 
             is Reclaim.ToTrash -> {

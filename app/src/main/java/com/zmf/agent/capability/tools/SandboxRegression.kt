@@ -56,6 +56,7 @@ object SandboxRegression {
             collectTrashCases(env, workspace, cases)
             collectCommandCases(env, workspace, cases)
             collectTokenCases(context, env, workspace, cases)
+            collectSharedFileCases(context, env, workspace, cases)
             collectTerminalGateCases(context, env, workspace, cases)
             collectScaleCases(context, cases)
             val fsCases = collectFsCases(base) + collectTrashFsCases(context)
@@ -593,6 +594,86 @@ object SandboxRegression {
             out += Case("第二次拦截应签发授权码", HighRiskGate.Risk.FORBIDDEN, HighRiskGate.Risk.SAFE)
         }
         HighRiskGate.clearForTest(session)
+    }
+
+    /**
+     * 共享存储中的文件（`/sdcard/Download` 一类）：首轮按单个文件判为安全档，回收站进不去时才升确认档。
+     *
+     * 这条链路正是第十五批缺陷的现场（2026-11-24 07:35）：首轮不问码，回收站失败后问码，
+     * 用户发回码后原样重试。用例逐段钉住四个事实——首轮不签发、失败后签发、发码后放行、
+     * 同一码不能再用；放行那一条同时检查结论带文案（确认档不允许出现「没有话可说」的判定，
+     * 历史缺陷正是从这种空文案的兜底里长出来的）。
+     */
+    private fun collectSharedFileCases(
+        context: Context,
+        env: HighRiskGate.SandboxEnv,
+        workspace: File,
+        out: MutableList<Case>
+    ) {
+        val session = "sandbox-regression-shared"
+        val dir = File(env.externalRoot, "Download").apply { mkdirs() }
+        val target = File(dir, "DeepSeek.zip").apply { writeText("x") }
+
+        // 构造上下文时 ToolContext.init 会把环境刷回真实设备，所以每次都要再绑一次假环境
+        fun ctx(message: ChatMessage?): ToolContext {
+            val result = ToolContext(
+                context = context,
+                permission = PermissionLevel.FULL,
+                workspaceRoot = workspace,
+                sessionId = session,
+                lastUserMessage = { message }
+            )
+            HighRiskGate.bind(env)
+            return result
+        }
+
+        HighRiskGate.clearForTest(session)
+
+        // ① 首轮：单个文件判为安全档，不签发令牌（这正是「文件级删除第一次总是 SAFE」的来源）
+        val first = HighRiskGate.checkDelete(ctx(null), target, false)
+        out += Case("共享存储文件首轮不索码", riskOf(first), HighRiskGate.Risk.SAFE)
+        out += Case(
+            "共享存储文件首轮不签发令牌",
+            if (first.token == null) HighRiskGate.Risk.SAFE else HighRiskGate.Risk.FORBIDDEN,
+            HighRiskGate.Risk.SAFE
+        )
+
+        // ② 回收站不可用：升为确认档并签发
+        val blocked = HighRiskGate.checkDelete(ctx(null), target, false, forceConfirm = true)
+        out += Case("回收站不可用时索码", riskOf(blocked), HighRiskGate.Risk.CONFIRM)
+        val token = blocked.token
+        if (token == null) {
+            out += Case("回收站不可用时应签发授权码", HighRiskGate.Risk.FORBIDDEN, HighRiskGate.Risk.SAFE)
+            HighRiskGate.clearForTest(session)
+            dir.deleteRecursively()
+            return
+        }
+
+        // ③ 用户发码后原样重试：必须放行，且结论带文案
+        val approved = HighRiskGate.checkDelete(
+            ctx(ChatMessage(role = "user", content = token)),
+            target,
+            false,
+            forceConfirm = true
+        )
+        out += Case("发码后原样重试放行", riskOf(approved), HighRiskGate.Risk.SAFE)
+        out += Case(
+            "批准结论带文案",
+            if (approved.message.isNullOrEmpty()) HighRiskGate.Risk.FORBIDDEN else HighRiskGate.Risk.SAFE,
+            HighRiskGate.Risk.SAFE
+        )
+
+        // ④ 同一个码再用：已用过，且文案要说明是「用过」而不是「没给」
+        val reuse = HighRiskGate.checkDelete(
+            ctx(ChatMessage(role = "user", content = token)),
+            target,
+            false,
+            forceConfirm = true
+        )
+        out += Case("同一授权码不能再用", riskOf(reuse), HighRiskGate.Risk.CONFIRM)
+
+        HighRiskGate.clearForTest(session)
+        dir.deleteRecursively()
     }
 
     /**

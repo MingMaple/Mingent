@@ -1,10 +1,10 @@
 package com.zmf.agent.capability.prompt
-import com.zmf.agent.core.llm.ApiDefaults
 
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.model.PermissionLevel
 import com.zmf.agent.capability.tools.displayName
 import com.zmf.agent.capability.tools.plugin.ToolPlugins
+import com.zmf.agent.infra.llm.ProviderCatalog
 
 /**
  * 提示词组装器，分成两层，越稳的越靠前：
@@ -52,7 +52,7 @@ object PromptBuilder {
     private const val MIN_PROMPT_TOKENS = 4000
 
     /** 提示词总长告警线（粗估 tokens）：窗口的 0.5%，且不低于 [MIN_PROMPT_TOKENS]。 */
-    private fun maxPromptTokens(windowTokens: Int = ApiDefaults.CONTEXT_WINDOW): Int {
+    private fun maxPromptTokens(windowTokens: Int = ProviderCatalog.DEFAULT_CONTEXT_WINDOW): Int {
         val byWindow = (windowTokens.coerceAtLeast(1) * PROMPT_WINDOW_RATIO).toInt()
         return maxOf(MIN_PROMPT_TOKENS, byWindow)
     }
@@ -62,8 +62,15 @@ object PromptBuilder {
      *
      * 排序见 [PromptOrders]：越靠前越稳定。这一份必须做到「同一会话内一字不变」，
      * 任何随请求变化的内容都放 [buildRuntimeSnapshot]。
+     *
+     * 注意「不变」是由调用方保证的：用户改附加指令 / 导入删除 Skill 会让本函数返回新文本，
+     * 但位置 0 那条 system 一经发出即固定，文本变化由 AgentLoop 追加在历史之后（通道支持时），
+     * 而不是替换位置 0——替换会让整段历史从第一个字节起失去前缀缓存。
      */
-    fun buildStable(input: PromptInput): String? {
+    fun buildStable(
+        input: PromptInput,
+        windowTokens: Int = ProviderCatalog.DEFAULT_CONTEXT_WINDOW
+    ): String? {
         // 用户覆盖优先：整份替换，连身份都不带
         val override = input.systemOverride?.trim()
         if (!override.isNullOrEmpty()) return override
@@ -96,7 +103,7 @@ object PromptBuilder {
             sections += PromptSection(PromptOrders.USER_EXTRA, "附加指令", input.extraInstructions.trim())
         }
 
-        val text = joinSections(sections, input) ?: return null
+        val text = joinSections(sections, input, windowTokens) ?: return null
         return text
     }
 
@@ -106,7 +113,11 @@ object PromptBuilder {
      * 内容按「变化频率」从低到高排列：权限档 / 工作区 / 计划模式 / 时间 / 摘要。
      * 用户整份覆盖提示词时不注入：覆盖模式不再追加任何内容。
      */
-    fun buildRuntimeSnapshot(input: PromptInput, changeLines: List<String> = emptyList()): String? {
+    fun buildRuntimeSnapshot(
+        input: PromptInput,
+        changeLines: List<String> = emptyList(),
+        windowTokens: Int = ProviderCatalog.DEFAULT_CONTEXT_WINDOW
+    ): String? {
         if (!input.systemOverride.isNullOrBlank()) return null
         val lines = ArrayList<String>(10)
          // 状态行的口径：
@@ -136,7 +147,7 @@ object PromptBuilder {
             lines += DefaultPrompts.PLAN_MODE_PROMPT
         }
         val text = lines.joinToString("\n")
-        logLength(text, input, "运行时快照")
+        logLength(text, input, "运行时快照", windowTokens = windowTokens)
         return text
     }
 
@@ -197,10 +208,15 @@ object PromptBuilder {
      *
      * **只用于估算长度与统计**（洞察页、上下文分段），不要拿它去发请求：
      * 发请求必须分开：system 用 [buildStable]，快照走尾部。
+     *
+     * @param windowTokens 当前模型窗口：告警线按它算，未传时按兜底窗口（只有日志差异，不影响文本）。
      */
-    fun build(input: PromptInput): String? {
-        val stable = buildStable(input)
-        val snapshot = buildRuntimeSnapshot(input)
+    fun build(
+        input: PromptInput,
+        windowTokens: Int = ProviderCatalog.DEFAULT_CONTEXT_WINDOW
+    ): String? {
+        val stable = buildStable(input, windowTokens)
+        val snapshot = buildRuntimeSnapshot(input, windowTokens = windowTokens)
         return when {
             stable == null -> snapshot
             snapshot == null -> stable
@@ -209,11 +225,15 @@ object PromptBuilder {
     }
 
     /** 排序、过滤空段、拼接，并在超长时记一条告警。 */
-    private fun joinSections(sections: List<PromptSection>, input: PromptInput): String? {
+    private fun joinSections(
+        sections: List<PromptSection>,
+        input: PromptInput,
+        windowTokens: Int
+    ): String? {
         val ordered = sections.sortedBy { it.order }.filter { it.text.isNotBlank() }
         if (ordered.isEmpty()) return null
         val text = ordered.joinToString("\n\n") { it.text.trim() }
-        logLength(text, input, "稳定层", ordered)
+        logLength(text, input, "稳定层", ordered, windowTokens)
         return text
     }
 
@@ -222,10 +242,11 @@ object PromptBuilder {
         text: String,
         input: PromptInput,
         label: String,
-        sections: List<PromptSection> = emptyList()
+        sections: List<PromptSection> = emptyList(),
+        windowTokens: Int = ProviderCatalog.DEFAULT_CONTEXT_WINDOW
     ) {
         val tokens = estimateTokens(text)
-        val limit = maxPromptTokens()
+        val limit = maxPromptTokens(windowTokens)
         if (tokens <= limit) return
         val detail = if (sections.isEmpty()) {
             ""
@@ -235,7 +256,7 @@ object PromptBuilder {
         FileLog.log(
             TAG,
             label + "偏长：约 " + tokens + " tokens（告警线 " + limit + " = 窗口 " +
-                ApiDefaults.CONTEXT_WINDOW + " 的 0.5%，不低于 " + MIN_PROMPT_TOKENS + "），" +
+                windowTokens + " 的 0.5%，不低于 " + MIN_PROMPT_TOKENS + "），" +
                 "模型=" + input.model + detail
         )
     }
@@ -291,4 +312,4 @@ object PromptBuilder {
         if (lines.isEmpty()) return null
         return DefaultPrompts.SKILLS_HEADER + "\n" + lines
     }
-}
+}

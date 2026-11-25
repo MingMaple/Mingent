@@ -115,6 +115,11 @@
             android:name=".capability.runtime.AgentForegroundService"
             android:exported="false" />
 
+        <!-- 朗读前台服务：锁屏续听与通知栏控制；与上一条渠道和通知 id 各自独立 -->
+        <service
+            android:name=".capability.runtime.TtsPlaybackService"
+            android:exported="false" />
+
         <!-- 悬浮球：TYPE_APPLICATION_OVERLAY 悬浮窗 -->
         <service
             android:name=".feature.float.FloatingBallService"
@@ -161,7 +166,7 @@
             android:name="moe.shizuku.client.V3_SUPPORT"
             android:value="true" />
 
-        <!-- 预览页的「用其他应用打开」：缓存副本经 FileProvider 授权读取，file:// 会被系统直接拒掉 -->
+        <!-- 预览页的「分享」：缓存副本经 FileProvider 授权读取，file:// 会被系统直接拒掉 -->
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.files"

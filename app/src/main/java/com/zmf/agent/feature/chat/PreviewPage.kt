@@ -1,5 +1,7 @@
 package com.zmf.agent.feature.chat
 
+import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import androidx.compose.animation.AnimatedContent
@@ -43,6 +45,7 @@ import com.zmf.agent.core.store.WorkspaceIo
 import com.zmf.agent.uikit.common.NoticeCenter
 import com.zmf.agent.uikit.common.TopIconButton
 import com.zmf.agent.uikit.common.blockTapsOnly
+import com.zmf.agent.uikit.icons.DshIcons
 import com.zmf.agent.uikit.theme.UiColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -117,17 +120,21 @@ internal fun PreviewPage(
                     onClose = { path -> PreviewTabs.close(path) },
                     onBack = onBack
                 ) {
-                    // 导出固定在最右上角：md、pdf、docx、图片、打不开的格式一律同一位置，
+                    // 分享固定在最右上角：md、pdf、docx、图片、打不开的格式一律同一位置，
                     // 各页正文布局可以不同，这个入口不许动；文件已不存在时不给这个入口
                     if (source != null && source.exists) {
                         TopIconButton(
-                            glyph = "↗",
-                            fontSize = 17.sp,
+                            icon = DshIcons.Share,
+                            contentDescription = "分享",
                             onClick = {
                                 // 缓存副本可能是几十兆，放到后台线程，避免点击时卡住界面
                                 scope.launch {
-                                    if (!openExternally(context, source)) {
-                                        NoticeCenter.info("没有找到能打开这个文件的应用")
+                                    when (shareExternally(context, source)) {
+                                        ShareResult.SHARED -> Unit
+                                        ShareResult.NO_RECEIVER ->
+                                            NoticeCenter.info("系统内没有可接收该文件的应用")
+                                        ShareResult.FAILED ->
+                                            NoticeCenter.info("无法准备分享所需的文件副本，请稍后重试")
                                     }
                                 }
                             }
@@ -246,8 +253,8 @@ private fun PreviewBody(
         source.kind == FileKind.PDF -> PdfBody(source, modifier, onPdfPage)
         source.kind == FileKind.IMAGE -> ImageBody(source, modifier)
         source.kind == FileKind.VIDEO -> PreviewNotice(
-            title = "视频请用其他应用打开",
-            detail = "本应用没有内置播放器。点右上角的 ↗，即可交给系统播放器打开。",
+            title = "本应用没有内置播放器",
+            detail = "点右上角的分享按钮，选择一个能播放它的应用。",
             modifier = modifier
         )
         source.kind == FileKind.DOCX -> DocxBody(source, modifier, onWebHide)
@@ -256,7 +263,7 @@ private fun PreviewBody(
         source.kind == FileKind.TEXT -> TextBody(source, markdown = false, modifier = modifier)
         else -> PreviewNotice(
             title = "该格式暂不支持预览",
-            detail = "如需查看，请用其他应用打开。",
+            detail = "点右上角的分享按钮，交给能打开它的应用查看。",
             modifier = modifier
         )
     }
@@ -357,7 +364,11 @@ internal fun previewSourceOf(io: WorkspaceIo, path: String): PreviewSource {
 }
 
 /**
- * 用其他应用打开。
+ * 分享给其他应用：唤起系统分享面板，由用户自己选接收方。
+ *
+ * 为什么不再用 `ACTION_VIEW`：它把文件交给「该类型的默认打开方式」，用户想换一个应用只能去系统设置里
+ * 改默认应用——而那会连带改掉所有同类型文件的打开方式。`.ps1`、`.json` 这类也没有现成的默认应用，
+ * 点按后直接落到「无法打开」。分享面板只解决「这一次给谁」，不改系统的默认设置。
  *
  * 外发的永远是缓存副本，从不直接给外部应用原始文件：
  * - targetSdk 28 下 `file://` 会被系统直接拒掉，只能走 FileProvider；
@@ -365,20 +376,49 @@ internal fun previewSourceOf(io: WorkspaceIo, path: String): PreviewSource {
  * - FileProvider 只授权 `cache/preview-out`（见 `res/xml/file_paths.xml`），
  *   工作区与 `filesDir` 不对任何应用开口子。
  */
-internal suspend fun openExternally(context: Context, source: PreviewSource): Boolean {
-    val file = withContext(Dispatchers.IO) { stageForExternalOpen(context, source) } ?: return false
-    return runCatching {
-        val uri = FileProvider.getUriForFile(context, context.packageName + ".files", file)
-        val intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, mimeOf(source.kind, source.name))
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        context.startActivity(intent)
-        true
+internal suspend fun shareExternally(context: Context, source: PreviewSource): ShareResult {
+    val file = withContext(Dispatchers.IO) { stageForExternalOpen(context, source) }
+        ?: return ShareResult.FAILED
+    val uri = runCatching {
+        FileProvider.getUriForFile(context, context.packageName + ".files", file)
     }.getOrElse { e ->
-        FileLog.log("preview", "外发失败：" + source.name + "（" + (e.message ?: e.javaClass.simpleName) + "）")
-        false
+        FileLog.log("preview", "分享失败：无法为副本取到授权地址（" + (e.message ?: e.javaClass.simpleName) + "）")
+        return ShareResult.FAILED
     }
+    val mime = mimeOf(source.kind, source.name)
+    val send = Intent(Intent.ACTION_SEND).apply {
+        type = mime
+        putExtra(Intent.EXTRA_STREAM, uri)
+        // 部分 ROM 靠 ClipData 传播读授权：只写 EXTRA_STREAM 时接收方拿到地址却读不到内容
+        clipData = ClipData.newUri(context.contentResolver, source.name, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    // 面板本身也带读授权：部分系统在 createChooser 外壳上重新组装 Intent，只在内层加旗标会丢
+    val chooser = Intent.createChooser(send, "分享文件").apply {
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    return try {
+        context.startActivity(chooser)
+        ShareResult.SHARED
+    } catch (e: ActivityNotFoundException) {
+        FileLog.log("preview", "分享失败：系统内没有可接收 " + mime + " 的应用（" + source.name + "）")
+        ShareResult.NO_RECEIVER
+    } catch (e: Exception) {
+        FileLog.log("preview", "分享失败：" + source.name + "（" + (e.message ?: e.javaClass.simpleName) + "）")
+        ShareResult.FAILED
+    }
+}
+
+/** 一次外发的结果：只有失败的两类才需要告诉用户，且失败原因不同、下一步也不同。 */
+internal enum class ShareResult {
+    /** 已交给系统面板。 */
+    SHARED,
+
+    /** 系统里没有声明可接收该类型的应用。 */
+    NO_RECEIVER,
+
+    /** 副本没做出来，或取授权地址失败。 */
+    FAILED
 }
 
 /**
@@ -414,26 +454,42 @@ private fun uniqueOutFile(dir: File, name: String): File {
 /** 缓存副本保留一小时：够外部应用读完，又不至于把缓存堆成仓库。 */
 private const val PREVIEW_OUT_KEEP_MS = 60L * 60L * 1000L
 
-private fun mimeOf(kind: FileKind, name: String): String = when (kind) {
-    FileKind.PDF -> "application/pdf"
-    FileKind.IMAGE -> when (FileKinds.suffixOf(name)) {
-        "png" -> "image/png"
-        "gif" -> "image/gif"
-        "webp" -> "image/webp"
-        "bmp" -> "image/bmp"
-        else -> "image/jpeg"
+/**
+ * 分享时声明的类型。
+ *
+ * 取「尽量宽」而不是「尽量准」：分享面板按类型筛选候选应用，声明一个过窄的类型会把本来能接的应用
+ * 挡在面板外（只接收应用类通配的文件管理器不会出现在纯文本的候选里）。
+ * 因此只在能确定、且该类型确实通行时给精确类型；脚本与源码、旧版 Office、压缩包与未知后缀
+ * 一律回落 `application/octet-stream`：它按「二进制文件」匹配，文件管理器与通讯类应用都能收到。
+ * 判据是 `.ps1`、`.json`、`.log` 这类在面板里至少能选到文件管理器与通讯类应用。
+ */
+private fun mimeOf(kind: FileKind, name: String): String {
+    val suffix = FileKinds.suffixOf(name)
+    return when (kind) {
+        FileKind.PDF -> "application/pdf"
+        FileKind.IMAGE -> when (suffix) {
+            "png" -> "image/png"
+            "gif" -> "image/gif"
+            "webp" -> "image/webp"
+            "bmp" -> "image/bmp"
+            else -> "image/jpeg"
+        }
+        FileKind.MARKDOWN, FileKind.TEXT -> "text/plain"
+        FileKind.VIDEO -> when (suffix) {
+            "webm" -> "video/webm"
+            "mkv" -> "video/x-matroska"
+            "mov" -> "video/quicktime"
+            "3gp" -> "video/3gpp"
+            "m4v" -> "video/x-m4v"
+            "avi" -> "video/x-msvideo"
+            else -> "video/mp4"
+        }
+        FileKind.DOCX -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        // 只对 zip 声明压缩包类型：rar、7z、apk 等没有通行到可以当公共类型的取值
+        FileKind.ARCHIVE -> if (suffix == "zip") "application/zip" else MIME_OCTET_STREAM
+        FileKind.CODE, FileKind.OFFICE_OTHER, FileKind.OTHER -> MIME_OCTET_STREAM
     }
-    FileKind.MARKDOWN, FileKind.TEXT, FileKind.CODE -> "text/plain"
-    FileKind.VIDEO -> when (FileKinds.suffixOf(name)) {
-        "webm" -> "video/webm"
-        "mkv" -> "video/x-matroska"
-        "mov" -> "video/quicktime"
-        "3gp" -> "video/3gpp"
-        "m4v" -> "video/x-m4v"
-        "avi" -> "video/x-msvideo"
-        else -> "video/mp4"
-    }
-    FileKind.DOCX -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-    FileKind.ARCHIVE -> "application/zip"
-    else -> "application/octet-stream"
 }
+
+/** 类型不确定时的统一声明：按二进制文件匹配，接收方范围最宽。 */
+private const val MIME_OCTET_STREAM = "application/octet-stream"

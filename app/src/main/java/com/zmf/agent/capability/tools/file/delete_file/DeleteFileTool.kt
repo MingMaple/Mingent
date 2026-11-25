@@ -33,7 +33,8 @@ import java.io.File
  * 可恢复性（见 [TrashStore]）：能进回收站的删除先做 rename（SAF 为复制），删除后仍可在
  * 「设置 → 数据 → 回收站」撤销。进不了回收站时按「该删除是否显然安全」分流：
  * 工作区内显然安全 → 直接删除、回执注明不可恢复，**不以授权码打扰用户**；
- * 工作区外 → 升为确认档（该处本就不可恢复，且范围常常不小）。
+ * 工作区外 → 升为确认档（该处本就不可恢复，且范围常常不小）：用户发回授权码即继续执行，
+ * 不再二次拦截；这是本次逻辑删除唯一的授权关口，令牌也只在这里被消费。
  */
 class DeleteFileTool : Tool {
 
@@ -139,17 +140,20 @@ class DeleteFileTool : Tool {
             .getOrNull()
         if (entry != null) return ToolResult.Ok(trashedText(display, entry))
 
-        // 回收站进不去（没有同卷池 / rename 失败，目标未被改动）
-        if (!approved && !obviouslySafe) {
-            val ask = HighRiskGate.checkDelete(ctx, file, isDir, forceConfirm = true)
-            return ToolResult.Error(ask.message ?: "该位置无法进入回收站，删除后不可恢复，需要授权码")
-        }
+        // 回收站进不去（没有同卷池 / rename 失败，目标未被改动）。这是本次逻辑删除**最后一个**
+        // 需要授权的关口：它一旦批准，就必须继续执行删除，不能把「已批准」当成拒绝返回。
+        val fallback = trashFallbackAfter(
+            alreadyApproved = approved,
+            obviouslySafe = obviouslySafe,
+            confirm = { HighRiskGate.checkDelete(ctx, file, isDir, forceConfirm = true) }
+        )
+        if (fallback is TrashFallback.Refuse) return ToolResult.Error(fallback.text)
 
         val result = SafeDelete.delete(file)
         if (!result.existed) return ToolResult.Ok("目标不存在，无需删除：" + display)
         val stats = result.stats
         val text = describe(display, SafCount(stats.files, stats.dirs, stats.bytes), isDir, result.complete)
-        val note = if (obviouslySafe) "\n（这个位置没有可用的回收站，本次是直接删除、不可恢复）" else ""
+        val note = "\n（这个位置没有可用的回收站，本次是直接删除、不可恢复）"
         return if (result.complete) {
             ToolResult.Ok(text + note)
         } else {
@@ -274,4 +278,40 @@ class DeleteFileTool : Tool {
         const val TRASH_COPY_MAX_COUNT = 3_000
         const val TRASH_COPY_MAX_BYTES = 128L * 1024 * 1024
     }
+}
+
+/** 回收站失败之后的走向：只有「继续执行」与「拒绝」两种，没有第三种。 */
+internal sealed class TrashFallback {
+
+    /** 直接删除。该位置没有可用的回收站，回执须注明「未进回收站、不可恢复」。 */
+    internal object Delete : TrashFallback()
+
+    /** 拒绝。[text] 原样交给模型，必须带可执行的下一步（需要授权时带当次新码）。 */
+    internal data class Refuse(val text: String) : TrashFallback()
+}
+
+/** 闸门拒绝却没给出文案时的兜底：不写「需要授权码」这种没有下一步的话。 */
+private const val REFUSE_FALLBACK =
+    "[E_PROTECTED] 删除被安全闸门拒绝，但没有给出原因；请缩小删除范围后重试，或让用户检查权限档。"
+
+/**
+ * 回收站失败后的处置。
+ *
+ * 抽成纯函数的原因：这一段决定「用户发码之后能不能删成」，而它此前藏在执行分支里，
+ * 只能靠真机复现。判定只需三个事实——首轮是否已批准、是否工作区内显然安全、闸门这一次的结论。
+ *
+ * [confirm] 是闸门的调用点：只有前两种情形都不成立时才真正去问，避免多发一个无用的授权码。
+ *
+ * 关键一条：闸门说「已批准」时必须继续执行。此前把这一支当成拒绝返回，用户发码后原样重试
+ * 永远删不掉，而单次令牌已被消费，同一个码再发只会显示「已用过」——这正是第十五批的缺陷。
+ */
+internal fun trashFallbackAfter(
+    alreadyApproved: Boolean,
+    obviouslySafe: Boolean,
+    confirm: () -> HighRiskGate.Decision
+): TrashFallback {
+    if (alreadyApproved || obviouslySafe) return TrashFallback.Delete
+    val ask = confirm()
+    if (!ask.allowed) return TrashFallback.Refuse(ask.message ?: REFUSE_FALLBACK)
+    return TrashFallback.Delete
 }

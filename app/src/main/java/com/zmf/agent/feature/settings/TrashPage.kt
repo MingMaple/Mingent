@@ -250,12 +250,15 @@ fun TrashPage(onBack: () -> Unit) {
         }
     }
 
-    // 条目菜单：三类动作统一两字，行内不再并列多个文字按钮
+    // 条目菜单：三类动作统一两字，行内不再并列多个文字按钮。
+    // 无本地路径的条目（例如整批附件）只提供导出与永久删除，不显示必然失败的「恢复」。
     menuEntry?.let { entry ->
         SaltMenuPopover(anchor = menuAnchor, onDismiss = { menuEntry = null }) {
-            SaltMenuRow(text = "恢复") {
-                menuEntry = null
-                restore(entry)
+            if (entry.isWorkspace || !entry.localPath.isNullOrBlank()) {
+                SaltMenuRow(text = "恢复") {
+                    menuEntry = null
+                    restore(entry)
+                }
             }
             SaltMenuRow(text = "导出") {
                 menuEntry = null
@@ -520,10 +523,12 @@ private fun TrashRow(
     onMenu: (Rect) -> Unit
 ) {
     val onSurface = MaterialTheme.colorScheme.onSurface
+    // 无本地路径的条目不可恢复：整行不绑定恢复点击，菜单也只留导出与删除
+    val restorable = entry.isWorkspace || !entry.localPath.isNullOrBlank()
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .saltCardRow { onRestore() }
+            .then(if (restorable) Modifier.saltCardRow { onRestore() } else Modifier)
             .padding(start = 14.dp, end = 8.dp, top = 11.dp, bottom = 11.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {

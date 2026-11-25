@@ -6,6 +6,7 @@ import android.provider.OpenableColumns
 import android.util.Xml
 import com.zmf.agent.core.AppPaths
 import com.zmf.agent.core.log.FileLog
+import com.zmf.agent.core.store.ContextArchiveStore
 import com.zmf.agent.core.store.SessionStore
 import com.zmf.agent.core.store.ZstdFrames
 import com.zmf.agent.infra.terminal.TerminalEnv
@@ -118,6 +119,10 @@ object BackupArchive {
             "schedules.json",
             "mcp.json",
             "goals.json",
+            // 计划正文：与 goals 同属用户数据，缺它则换机后已确认的计划全丢
+            "plans.json",
+            // 待办清单：按会话分键，缺它则换机后清单消失
+            "todos.json",
             // 摘要/压缩事件：只读记录，用于换机后排查上下文被压缩的原因
             "context_events.json"
         )
@@ -128,10 +133,29 @@ object BackupArchive {
      */
     private val DATA_DIRS = listOf("sessions")
 
+    /**
+     * `data/<name>.json` 是否属于备份清单。
+     *
+     * 导出侧只枚举 [DATA_FILES]，导入侧必须用同一份清单校验：此前只检查「`.json` 后缀且不含 `/`」，
+     * 于是备份包里的任意 `data/xxx.json` 都能落进 appdata，等于留了一个「用备份包写应用数据」的入口。
+     * 判定为纯函数，便于单测覆盖。
+     */
+    internal fun dataEntryAllowed(fileName: String): Boolean =
+        fileName.isNotEmpty() && !fileName.contains('/') &&
+            fileName.endsWith(".json") && fileName in DATA_FILES
+
     /** 会话文件名白名单：纯数字 id + `.jsonl`。`.part`/`.migrated`/`.corrupt` 一律不进包。 */
     private val SESSION_FILE_REGEX = Regex("^[0-9]+\\.jsonl$")
 
     private const val SESSIONS_DIR_NAME = "sessions"
+
+    /**
+     * 上下文产物目录段（`data/context/`）：胶囊、交接件与事件流水。
+     *
+     * 与 `data/sessions/` 同构但多一层子目录校验（见 [ContextArchiveStore.importTarget]）：
+     * `event/` 只收 `.jsonl`，`capsule/` 与 `handover/` 只收 `.md`；`archive/` 只导出、不导入。
+     */
+    private const val CONTEXT_DIR_NAME = "context"
 
     /** 终端模块除 usr/ 之外还要带上的脚本。 */
     private val TERMINAL_ROOT_FILES = listOf("common.sh", "setup_fake_sysdata.sh")
@@ -240,7 +264,7 @@ object BackupArchive {
             sections.add(section)
         }
 
-        // ---- data/：三个 JSON，缺哪个跳过哪个 ----
+        // ---- data/：appdata 白名单内的 JSON，缺哪个跳过哪个 ----
         val dataItems = ArrayList<PlanItem>()
         for (name in DATA_FILES) {
             val file = AppPaths.dataFile(app, name)
@@ -264,6 +288,13 @@ object BackupArchive {
             }
         }
         addSection("sessions", sessionItems)
+
+        // ---- data/context/：上下文产物（流水／胶囊／交接件，归档副本只导出不导入）----
+        val contextItems = ArrayList<PlanItem>()
+        for ((relative, source) in ContextArchiveStore.backupEntries(ContextArchiveStore.rootDir(app))) {
+            contextItems.add(PlanItem(PREFIX_DATA + CONTEXT_DIR_NAME + "/" + relative, source))
+        }
+        addSection("context", contextItems)
 
         // ---- skills/：appdata/skills 下的技能包（SKILL.md 与它带的脚本）----
         val skillItems = ArrayList<PlanItem>()
@@ -507,6 +538,47 @@ object BackupArchive {
     }
 
     /**
+     * 统计导入后磁盘上实际有多少会话、定时任务与计划，供数据页的摘要行使用。
+     *
+     * 只读已落盘的文件：导入成功那一刻，磁盘就是备份里的样子，统计它比解析 zip 更直接。
+     * 任一文件缺失或解析失败按 0 计，统计失败不应影响导入结果的展示。
+     */
+    fun summaryOfInstalled(context: Context): String {
+        // 导入的落点由 writeDataFile 决定，即 appdata 根；会话文件在其下的 sessions/
+        val dir = AppPaths.dataDir(context)
+        val sessions = runCatching {
+            File(dir, SESSIONS_DIR_NAME)
+                .listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }
+                ?.size
+                ?: 0
+        }.getOrDefault(0)
+        val schedules = runCatching {
+            val file = File(dir, "schedules.json")
+            if (!file.isFile) {
+                0
+            } else {
+                JSONObject(file.readText(Charsets.UTF_8)).optJSONArray("tasks")?.length() ?: 0
+            }
+        }.getOrDefault(0)
+        val plans = runCatching {
+            val file = File(dir, "plans.json")
+            if (!file.isFile) {
+                0
+            } else {
+                // plans.json 以 sessionId 为键，每个键对应一份计划数组
+                val root = JSONObject(file.readText(Charsets.UTF_8))
+                var total = 0
+                val keys = root.keys()
+                while (keys.hasNext()) {
+                    total += root.optJSONArray(keys.next())?.length() ?: 0
+                }
+                total
+            }
+        }.getOrDefault(0)
+        return sessions.toString() + " 个会话、" + schedules + " 条定时任务、" + plans + " 条计划"
+    }
+
+    /**
      * 解包主体。
      *
      * 每一段（data / prefs / workspace / workspaces / logs / terminal）各自处理、各自记结果：
@@ -551,6 +623,9 @@ object BackupArchive {
         // D1.3-G：目录段导入的会话文件数；旧版 sessions.json 是否被导入
         var sessionFiles = 0
         var legacySessionsImported = false
+        // 上下文产物：导入的文件数与只导出不导入的归档副本数
+        var contextFiles = 0
+        var contextArchiveFiles = 0
 
         // 进度：优先按「已读字节 / 包总大小」（zip 的压缩字节几乎线性推进）；
         // 无法获取总大小时退回按条目数估算（渐近至 95%，结束时补至 100），保证单调递增。
@@ -607,10 +682,40 @@ object BackupArchive {
                                             restored.add("会话数据 sessions/" + fileName)
                                         }
 
+                                        // data/context/<子目录>/<文件>：与 sessions 段同为「带 / 即非法」的例外，
+                                        // 但多一层子目录白名单（见 ContextArchiveStore.importTarget）
+                                        name.startsWith(PREFIX_DATA + CONTEXT_DIR_NAME + "/") -> {
+                                            val rel = name.removePrefix(PREFIX_DATA + CONTEXT_DIR_NAME + "/")
+                                            if (rel.startsWith(ContextArchiveStore.ARCHIVE_DIR + "/")) {
+                                                // 归档副本只作导出留档：导入会覆盖当前正文的取证依据，一律不收
+                                                contextArchiveFiles++
+                                            } else {
+                                                val target = ContextArchiveStore.importTarget(
+                                                    ContextArchiveStore.rootDir(app),
+                                                    rel
+                                                ) ?: throw IllegalStateException("上下文条目名不合法，已跳过")
+                                                val bytes = readEntryCapped(zis, MAX_DATA_ENTRY_BYTES)
+                                                // 流水逐行校验，坏行丢弃、好行保留；一行不剩按损坏跳过，不落空文件
+                                                val payload = if (rel.endsWith(".jsonl")) {
+                                                    ContextArchiveStore.sanitizeEvents(bytes)
+                                                        ?: throw IllegalStateException("流水逐行解析后没有可用记录")
+                                                } else {
+                                                    if (bytes.isEmpty()) {
+                                                        throw IllegalStateException("上下文文件内容为空")
+                                                    }
+                                                    bytes
+                                                }
+                                                writeFileAtomically(target, payload)
+                                                contextFiles++
+                                            }
+                                        }
+
                                         name.startsWith(PREFIX_DATA) -> {
                                             val fileName = name.removePrefix(PREFIX_DATA)
-                                            if (fileName.isEmpty() || fileName.contains('/') || !fileName.endsWith(".json")) {
-                                                throw IllegalStateException("数据条目名不合法")
+                                            if (!dataEntryAllowed(fileName)) {
+                                                throw IllegalStateException(
+                                                    "备份里有不属于本应用数据清单的条目：" + fileName + "，已停止导入"
+                                                )
                                             }
                                             if (fileName == "sessions.json") legacySessionsImported = true
                                             // 先改写包名：正式版与共存版互为来源时，
@@ -828,6 +933,14 @@ object BackupArchive {
         }
         if (logFiles > 0) restored.add("日志 logs/：" + logFiles + " 个文件")
         if (skillFiles > 0) restored.add("技能 skills/：" + skillFiles + " 个文件")
+        if (contextFiles > 0) {
+            // 导入的文件绕过了落盘层，必须推进改写代号：否则本进程内的旧索引继续命中
+            ContextArchiveStore.bumpGeneration()
+            restored.add("上下文产物 context/：" + contextFiles + " 个文件")
+        }
+        if (contextArchiveFiles > 0) {
+            skipped.add("上下文归档副本 archive/：" + contextArchiveFiles + " 个文件不导入（只作导出留档）")
+        }
 
         onProgress(100, "导入完成")
         FileLog.log(
@@ -929,13 +1042,22 @@ object BackupArchive {
     // ================= 数据文件 =================
 
     /** 先写 .tmp 再 rename：损坏的备份不会将正在使用的文件写成不完整状态。 */
-    private fun writeDataFile(app: Context, fileName: String, bytes: ByteArray) {        val target = AppPaths.dataFile(app, fileName)
+    private fun writeDataFile(app: Context, fileName: String, bytes: ByteArray) {
+        writeFileAtomically(AppPaths.dataFile(app, fileName), bytes)
+    }
+
+    /**
+     * 目标文件级的原子写：先写带 [IMPORT_TMP_SUFFIX] 的临时文件再改名。
+     *
+     * 上下文产物需要落进 `appdata/context/<子目录>/`，路径不由 [AppPaths.dataFile] 给出，
+     * 因此抽出这一层；rename 失败时退化为「先删后改名」，最后退化为直接覆盖。
+     */
+    private fun writeFileAtomically(target: File, bytes: ByteArray) {
         val parent = target.parentFile
         if (parent != null && !parent.exists()) parent.mkdirs()
-        val temp = File(parent, fileName + IMPORT_TMP_SUFFIX)
+        val temp = File(parent, target.name + IMPORT_TMP_SUFFIX)
         temp.writeBytes(bytes)
         if (!temp.renameTo(target)) {
-            // 个别文件系统 rename 不覆盖已有文件：先删除后重试，最后退化为直接覆盖
             target.delete()
             if (!temp.renameTo(target)) {
                 target.writeBytes(bytes)
@@ -987,8 +1109,11 @@ object BackupArchive {
         "drafts.json" -> "未发送的草稿 drafts.json"
         "stats.json" -> "用量统计 stats.json"
         "schedules.json" -> "定时任务 schedules.json"
+        // 有意不打包：内含密钥，与 mergePrefs 跳过 api_key 同口径；标签保留供将来若改为可打包时复用
         "providers.json" -> "模型提供商与密钥 providers.json"
         "goals.json" -> "长期目标 goals.json"
+        "plans.json" -> "计划 plans.json"
+        "todos.json" -> "待办清单 todos.json"
         "context_events.json" -> "摘要与压缩事件 context_events.json"
         else -> "数据文件 " + fileName
     }

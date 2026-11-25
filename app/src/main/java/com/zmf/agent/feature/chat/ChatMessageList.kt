@@ -9,9 +9,10 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.MaterialTheme
@@ -19,8 +20,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -32,13 +33,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.zmf.agent.capability.runtime.AskBridge
+import com.zmf.agent.capability.tts.TtsRuntime
+import com.zmf.agent.core.prefs.TtsPrefs
+import com.zmf.agent.capability.tts.TtsSource
 import com.zmf.agent.uikit.layout.LocalUiWindow
 import com.zmf.agent.uikit.markdown.FileLinkRouter
 import kotlinx.coroutines.delay
@@ -59,8 +62,6 @@ internal fun ColumnScope.ChatMessageList(
     imageRoot: File,
     items: List<ChatItem>,
     listState: LazyListState,
-    /** 输入法占用的高度（由外层计算后传入，全屏仅此一份来源）。 */
-    imePad: Dp,
     imeVisible: Boolean
 ) {
     val scope = rememberCoroutineScope()
@@ -105,15 +106,29 @@ internal fun ColumnScope.ChatMessageList(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    // 消息条数：本文件从 messages 里唯一需要订阅的结构信息。
+    // SnapshotStateList 的 size 与 get() 记在同一份状态记录上，直接读会让整列在每次流式
+    // 写入时失效（正文本身由各行按索引自读，不需要这一层跟着重组）。
+    // 收口成 derivedStateOf 后，依赖照旧随写入失效，但重算只是 O(1) 的 size，值不变就不通知。
+    val messageCount by remember(viewModel) {
+        derivedStateOf { viewModel.messages.size }
+    }
+
     // 本会话产出的文件：卡片、正文里的产物链接、预览页列表三处共用同一份推导结果。
     // 推导只读每条消息的 produced：attachProduced 只会追加并按路径去重，从不改写既有条目，
     // 因此「消息条数 + 产物总数」足以判定有无新产物；配合会话 id 与本会话工作区根缓存结果，
     // 流式逐 token 重组时不再重扫整轮并重算绝对路径。messages 是就地变异的快照列表，
     // 不能直接拿列表或消息当键，否则永远不会失效。
-    val producedCount = viewModel.messages.sumOf { it.produced.size }
+    // 产物总数本身也要收口：它是每次组合都遍历全表的 O(n)，此前每重组一次就扫一遍。
+    // derivedStateOf 只在其依赖（会话 id、messages 列表本身）变化后重读一次，其余重组直接取值。
+    // 不能改用「消息条数」当 remember 键：attachProduced 以整体替换消息元素的方式追加产物，
+    // 条数不变而产物变多，按条数缓存会漏掉这一类更新（产物卡片与正文链接将不再刷新）。
+    val producedCount by remember {
+        derivedStateOf { viewModel.messages.sumOf { it.produced.size } }
+    }
     val producedFiles = remember(
         viewModel.currentSessionId,
-        viewModel.messages.size,
+        messageCount,
         producedCount,
         imageRoot
     ) {
@@ -155,22 +170,25 @@ internal fun ColumnScope.ChatMessageList(
     val retryInfo = viewModel.modelRetry
     val retryItemIndex = if (retryInfo != null && items.isNotEmpty()) items.size else -1
     val followIndex = if (retryItemIndex >= 0) retryItemIndex else items.lastIndex
-    // 新消息 / 工具返回 / 流式正文各变化一项：合成跟随的触发键，仅在键变化时滚动
-    val followKey = listOf(
-        items.size,
-        viewModel.messages.size,
-        viewModel.messages.lastOrNull()?.content?.length ?: 0,
-        viewModel.messages.lastOrNull()?.reasoningContent?.length ?: 0,
-        // 重试节点的出现/翻次也要触发跟随，否则它可能停在视口外
-        retryInfo?.retry ?: 0
-    )
+    // 跟随触发键：新消息 / 工具返回 / 流式正文任一变化即滚动到底。
+    //
+    // 其中「末条正文长度」「末条思考长度」是逐帧变化的读数。写在这里（组合期）会让整个
+    // 消息列随每次流式写入失效重组，而它们只服务于「要不要跟到底部」这一件事。
+    // 因此改由下方 snapshotFlow 在协程里订阅：值仍逐帧到达、比较规则仍是 equals、
+    // 触发点与改前逐项一致，但不再产生任何组合失效。
+    // items / followIndex 通过 rememberUpdatedState 取最新值，协程无需随它们重启。
+    // 底部内距随之一起取最新值：Activity 声明了 orientation 不重建，横竖屏切换会改 compactChrome，
+    // 而这条协程不再随组合重启，直接捕获会一直用到旧值。
+    val itemsState = rememberUpdatedState(items)
+    val followIndexState = rememberUpdatedState(followIndex)
+    val followInsetState = rememberUpdatedState(listBottomInsetPx)
 
     // 流式期间的「最后一条助手消息」下标。
     // 工具结果以 role="tool" 追加至 messages，工具执行的数秒内 messages 末尾不是 assistant：
     // 若以 messages.lastIndex 作为判据，本回合会被判断为「已经结束」，过程区折叠，
     // 待下一轮 assistant 消息到达后又自动展开（2026-10-30 用户反馈的偶发折叠）。
     // 角色序列仅在追加或回滚时变化，均与条数绑定，因此按条数记忆，token 级重组无需重扫。
-    val lastAssistantIndex = remember(viewModel.currentSessionId, viewModel.messages.size) {
+    val lastAssistantIndex = remember(viewModel.currentSessionId, messageCount) {
         viewModel.messages.indexOfLast { it.role == "assistant" }
     }
 
@@ -180,8 +198,45 @@ internal fun ColumnScope.ChatMessageList(
     // （没有最终输出，只有过程），过程区应当立刻折叠成计数行，而不是把一整排工具卡摊在表面。
     // 只认非代发消息：后台任务结算注入的是 programmatic = true，那不算用户开口，
     // 它注入时本轮仍在继续，不触发折叠。
-    val lastUserIndex = remember(viewModel.currentSessionId, viewModel.messages.size) {
+    val lastUserIndex = remember(viewModel.currentSessionId, messageCount) {
         viewModel.messages.indexOfLast { it.role == "user" && !it.programmatic }
+    }
+
+    // 朗读总开关：按「当前页 + 会话」读一次偏好。
+    // 设置页改完开关返回聊天页时页面值会变，此处随键重读，气泡上的喇叭立刻按新状态出现或消失，
+    // 不必重启；换会话同样重读，避免把上一个会话的页面状态留到下一个会话。
+    val speakEnabled = remember(ui.page.value, viewModel.currentSessionId) {
+        TtsPrefs.loadEnabled(context)
+    }
+
+    // 自动朗读：本会话由「运行中」转为「已结束」的那一刻，把最新助手回合交给朗读运行时。
+    // 触发点放在界面层而不是 SendController 的收尾段：收尾段处于 NonCancellable，
+    // 任何阻塞都会拖住会话释放。同一回合用「会话 + 首条消息索引 + 文本长度」去重，
+    // 切走再切回、或同一条回复被重新渲染，都不会重复开口。
+    // 总开关关闭时不开口：条件在每次收尾时刻现读偏好，开关改动无需重启本协程。
+    var spokenTurnKey by remember { mutableStateOf("") }
+    LaunchedEffect(viewModel.currentSessionId) {
+        var wasStreaming = viewModel.isStreaming
+        snapshotFlow { viewModel.isStreaming }.collect { streaming ->
+            if (wasStreaming && !streaming && TtsPrefs.loadEnabled(context) &&
+                TtsPrefs.loadAutoSpeak(context)
+            ) {
+                val messages = viewModel.messages
+                val turn = buildChatItems(messages).lastOrNull() as? ChatItem.AssistantItem
+                val sources = turn?.indices?.mapNotNull { index ->
+                    messages.getOrNull(index)?.content?.takeIf { content -> content.isNotBlank() }
+                        ?.let { TtsSource(index, it) }
+                }.orEmpty()
+                val script = buildTtsScript(sources)
+                val key = viewModel.currentSessionId + "|" +
+                    (turn?.indices?.firstOrNull() ?: -1) + "|" + script.fullText.length
+                if (script.units.isNotEmpty() && key != spokenTurnKey) {
+                    spokenTurnKey = key
+                    TtsRuntime.speak(context, script, viewModel.currentSessionId)
+                }
+            }
+            wasStreaming = streaming
+        }
     }
 
     // 键盘弹起时视口会先变矮：此时再判断「是否停在底部」，原本贴底的位置已被顶开，
@@ -193,11 +248,24 @@ internal fun ColumnScope.ChatMessageList(
         snapshotFlow { listState.isNearBottom(bottomTolerancePx) }.collect { wasAtBottom = it }
     }
 
-    // 新消息 / 工具返回 / 流式正文均会使 followKey 变化。仅在用户原本贴底时跟随，
+    // 新消息 / 工具返回 / 流式正文任一变化都会让上面的键变化。仅在用户原本贴底时跟随，
     // 向上翻阅历史时不被拉回底部（此前每次工具调用都会弹回底部）。
-    LaunchedEffect(followKey) {
-        if (!wasAtBottom) return@LaunchedEffect
-        followBottom(listState, followIndex, listBottomInsetPx)
+    // 读数搬进 snapshotFlow 后，逐帧变化只驱动这一条协程，不再让消息列重组；
+    // collectLatest 保留「新触发取消上一次未走完的滚动」这一原有语义。
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            listOf(
+                itemsState.value.size,
+                viewModel.messages.size,
+                viewModel.messages.lastOrNull()?.content?.length ?: 0,
+                viewModel.messages.lastOrNull()?.reasoningContent?.length ?: 0,
+                // 重试节点的出现 / 翻次也要触发跟随，否则它可能停在视口外
+                viewModel.modelRetry?.retry ?: 0
+            )
+        }.collectLatest {
+            if (!wasAtBottom) return@collectLatest
+            followBottom(listState, followIndexState.value, followInsetState.value)
+        }
     }
 
     // 冷启动 / 切换会话的首次落位：必须直接落在最后一条，而非列表顶部。
@@ -223,15 +291,28 @@ internal fun ColumnScope.ChatMessageList(
     //
     // 仅跟随「视口变矮」方向。键盘收起时视口变高，此时按 Δ 滚动（Δ 为负）等于将内容
     // 向下推移，最后一条连同气泡底部的用量胶囊会被推至输入框与待办条下方：遮挡由此产生。
+    //
+    // inset 在本 effect 内部按快照订阅，不再由外层作为参数传入：外层在组合期读它会让整页组合
+    // 随键盘动画逐帧失效；而把逐帧变化的值当 key 又会每帧取消并重启本协程，上一帧未走完的滚动
+    // 被中断后差额永久丢失，最后由下方 settle 补滚一次；用户看到的是键盘停住后列表再跳动一次。
+    // 读取改在协程内进行：值仍逐帧到达，每帧的差额一次走完。
+    // 取值口径与原先的 imePad 一致：抽屉展开时记为 0（此时键盘由抽屉内的搜索框持有）。
+    // inset 只在本协程内读取，不向上共享：上方贴底采样已回退为「键盘收起期间采样」，
+    // 不再需要它转成容差。
+    val imeInsets = WindowInsets.ime
     var appliedImePadPx by remember { mutableStateOf(0f) }
-    LaunchedEffect(listState, imePad) {
-        val targetPx = with(density) { imePad.toPx() }
-        val delta = targetPx - appliedImePadPx
-        // 先记录「已跟至何处」再决定是否移动：中途让位（不在底部）时，下一次差值才不会计算错误
-        appliedImePadPx = targetPx
-        if (delta <= 0f) return@LaunchedEffect
-        if (!wasAtBottom) return@LaunchedEffect
-        listState.scroll { scrollBy(delta) }
+    LaunchedEffect(listState, imeInsets, density) {
+        snapshotFlow {
+            if (ui.drawerOpen.value) 0 else imeInsets.getBottom(density)
+        }.collect { rawPx ->
+            val targetPx = rawPx.toFloat()
+            val delta = targetPx - appliedImePadPx
+            // 先记录「已跟至何处」再决定是否移动：中途让位（不在底部）时，下一次差值才不会计算错误
+            appliedImePadPx = targetPx
+            if (delta <= 0f) return@collect
+            if (!wasAtBottom) return@collect
+            listState.scroll { scrollBy(delta) }
+        }
     }
 
     // 消息区的可见高度：键盘开合、待办条、待发附件行、排队行的出现或收起均会改变该值。这些兄弟节点从下方占用列表空间，视口变化后原本贴底的条目可能落到视口外，因此「贴底」需随视口变化重新计算。
@@ -240,16 +321,16 @@ internal fun ColumnScope.ChatMessageList(
     //
     // 同时监听「最后一条的高度」：消息正文、工具卡与图片的最终高度常在首次测量之后才落定，
     // 只监听视口会漏掉这一类变化，那时底部就会留下固定的可上滑余量。
-    val lastItemIndex = rememberUpdatedState(followIndex)
+    // 跟随下标与上面那条协程共用同一份 rememberUpdatedState（followIndexState）
     LaunchedEffect(listState) {
         snapshotFlow {
             val info = listState.layoutInfo
             val last = info.visibleItemsInfo.lastOrNull()
-            info.viewportEndOffset to (if (last?.index == lastItemIndex.value) last.size else 0)
+            info.viewportEndOffset to (if (last?.index == followIndexState.value) last.size else 0)
         }.collectLatest {
             delay(120)
             if (!wasAtBottom) return@collectLatest
-            settleToBottom(listState, lastItemIndex.value, listBottomInsetPx)
+            settleToBottom(listState, followIndexState.value, listBottomInsetPx)
         }
     }
 
@@ -360,6 +441,11 @@ internal fun ColumnScope.ChatMessageList(
                                     onCopy = { text ->
                                         copyMarkdownToClipboard(context, text)
                                     },
+                                    speakEnabled = speakEnabled,
+                                    sessionId = viewModel.currentSessionId,
+                                    onSpeak = { script ->
+                                        TtsRuntime.speak(context, script, viewModel.currentSessionId)
+                                    },
                                     onSelectText = { text, reasoning ->
                                         selectionTarget = SelectionTarget(
                                             text = text,
@@ -399,3 +485,4 @@ internal fun ColumnScope.ChatMessageList(
                     )
                     }
 }
+

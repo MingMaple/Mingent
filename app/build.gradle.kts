@@ -39,9 +39,9 @@ android {
         minSdk = 26
         targetSdk = 28
         // 版本规则（2026-10-26 定）：首位/中位由用户定（助手可推荐），末位由助手按改动程度自行 +1；
-        // 每次打包 versionCode 必须 +1（跨 versionName 也不重置），否则覆盖安装会因「版本未升高」被系统直接拒掉
-        versionCode = 342
-        versionName = "1.3.9"
+        // 每次打包 versionCode 必须 +1（跨 versionName 也不重置），否则系统会拒绝以低版本覆盖安装
+        versionCode = 436
+        versionName = "1.3.10"
     }
 
     signingConfigs {
@@ -76,7 +76,7 @@ android {
         }
 
         // 共存版（正式用途）：与 release 同配置（非 debuggable、不混淆），但包名与名称带 dev，
-        // 可与正式版同装。debug 构建为 debuggable，动效明显更卡顿，不能用于性能评估。
+        // 可与正式版同装。debug 构建为 debuggable，动效明显迟滞，不能用于性能评估。
         create("coexist") {
             initWith(getByName("release"))
             applicationIdSuffix = ".dev"
@@ -215,7 +215,9 @@ val checkArchitecture by tasks.registering {
         val files = srcRoot.walkTopDown().filter { it.isFile && it.extension == "kt" }.toList()
         var checkedFiles = 0
         for (f in files) {
-            val text = f.readText()
+            // 先剥 BOM：带 BOM 的文件会让 `^\s*package` 匹配失败，整个文件被静默跳过
+            // （连下面的 vendored 终端检查也一并绕过），扫描数会比文件总数少。
+            val text = f.readText().removePrefix("\uFEFF")
             val pkg = packageRe.find(text)?.groupValues?.get(1) ?: continue
             val rel = f.relativeTo(srcRoot).toString().replace('\\', '/')
 

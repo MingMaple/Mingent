@@ -130,7 +130,7 @@ internal fun TextBody(
     when {
         binary -> PreviewNotice(
             title = "这个文件无法按文本显示",
-            detail = "它的内容不是纯文本。如需查看，请用其他应用打开。",
+            detail = "它的内容不是纯文本。点右上角的分享按钮，用能打开它的应用查看。",
             modifier = modifier
         )
         else -> Column(modifier = modifier) {
@@ -267,7 +267,7 @@ internal fun DocxBody(
         }
         if (loaded == null) {
             failure = if (source.size > MAX_DOCX_BYTES) {
-                "文件超过 8 MB，应用内无法解析。如需查看，请用其他应用打开。"
+                "文件超过 8 MB，应用内无法解析。点右上角的分享按钮，用能打开它的应用查看。"
             } else {
                 "读不到这个文件，它可能已被删除或移动。"
             }
@@ -317,7 +317,7 @@ internal fun PdfBody(
     if (source.size > MAX_PDF_BYTES) {
         PreviewNotice(
             title = "这份 PDF 无法在应用内打开",
-            detail = "文件超过 40 MB。如需查看，请用其他应用打开。",
+            detail = "文件超过 40 MB。点右上角的分享按钮，用能打开它的应用查看。",
             modifier = modifier
         )
         return
@@ -376,7 +376,7 @@ internal fun PdfViewer(
     when {
         failure -> PreviewNotice(
             title = "这份 PDF 打不开",
-            detail = "它可能已加密、需要密码，或文件已损坏。如需查看，请用其他应用打开。",
+            detail = "它可能已加密、需要密码，或文件已损坏。点右上角的分享按钮，用能打开它的应用查看。",
             modifier = modifier
         )
         doc == null -> Box(modifier = modifier, contentAlignment = Alignment.Center) {
@@ -465,9 +465,9 @@ internal fun ImageBody(source: PreviewSource, modifier: Modifier = Modifier) {
             failure -> PreviewNotice(
                 title = "这张图片打不开",
                 detail = if (source.size > MAX_IMAGE_BYTES) {
-                    "图片超过 24 MB。如需查看，请用其他应用打开。"
+                    "图片超过 24 MB。点右上角的分享按钮，用能打开它的应用查看。"
                 } else {
-                    "无法识别它的格式，文件可能已损坏。如需查看，请用其他应用打开。"
+                    "无法识别它的格式，文件可能已损坏。点右上角的分享按钮，用能打开它的应用查看。"
                 },
                 modifier = Modifier.fillMaxSize()
             )

@@ -10,7 +10,7 @@ import json
 import time
 from contextlib import redirect_stderr, redirect_stdout
 
-from .settings import JSON_SUPPORTED, NL, VERSION
+from .settings import NL, VERSION
 from .spec import (ERROR_KINDS, OPS, PROTOCOL, SCHEMA_VERSION, capabilities,
                    describe)
 
@@ -182,9 +182,7 @@ def call_result(command, params=None, data_root=None, ns=None, json_out=None):
                 "meta": {"duration_ms": 0, "wrote": False}}
     wrote = bool(describe(command)[command]["writes"])
     code, out, err = run_inproc(argv)
-    if data_root is not None and "--data-root" not in argv:
-        # 命令不支持 --data-root（如 init 自己就带一个），交给调用方自己传
-        pass
+    # 命令不支持 --data-root（如 init 自己就带一个），交给调用方自己传
     return _envelope(None, code, out, err, wrote, started,
                      extra={"command": command, "argv": argv})
 

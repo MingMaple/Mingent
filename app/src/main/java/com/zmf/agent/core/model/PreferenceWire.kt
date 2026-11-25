@@ -22,6 +22,26 @@ object SessionPreference {
         val value = raw?.trim()?.lowercase() ?: return null
         return if (value in EFFORTS) value else null
     }
+
+    /**
+     * 语音朗读提示的注入状态（会话字段 `ttsPromptState`）。
+     *
+     * 状态机在回合开局判定一次：开关开 → 注入开启语并记 `on`；开关关且状态为 `on`
+     * → 注入一次恢复语并记 `off-pending`；再下一轮由 `off-pending` 归位 `none`。
+     * 旧数据缺键按 `none` 读，从未注入过的会话在关闭后不得出现恢复语。
+     */
+    const val TTS_PROMPT_NONE = "none"
+    const val TTS_PROMPT_ON = "on"
+    const val TTS_PROMPT_OFF_PENDING = "off-pending"
+
+    /** 规整注入状态取值；不认识时按 `none` 处理，与旧数据缺键同口径。 */
+    fun ttsPromptStateOrNull(raw: String?): String? =
+        when (raw) {
+            TTS_PROMPT_NONE -> TTS_PROMPT_NONE
+            TTS_PROMPT_ON -> TTS_PROMPT_ON
+            TTS_PROMPT_OFF_PENDING -> TTS_PROMPT_OFF_PENDING
+            else -> null
+        }
 }
 
 /** 权限档的落盘名：与工具策略前缀、提示词里的叫法保持同一套。 */

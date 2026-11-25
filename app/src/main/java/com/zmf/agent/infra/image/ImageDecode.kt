@@ -1,4 +1,4 @@
-package com.zmf.agent.uikit.common
+package com.zmf.agent.infra.image
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory

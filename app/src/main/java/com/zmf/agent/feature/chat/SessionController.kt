@@ -6,11 +6,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import com.zmf.agent.capability.context.ContextEventStore
+import com.zmf.agent.capability.context.recall.ContextRecallIndex
 import com.zmf.agent.capability.jobs.JobRegistry
 import com.zmf.agent.capability.runtime.ScheduleBridge
 import com.zmf.agent.capability.storage.StorageReclaimer
 import com.zmf.agent.capability.subagent.SubAgentRegistry
 import com.zmf.agent.capability.tools.shell.support.SessionCwd
+import com.zmf.agent.capability.tools.session.support.SessionRecords
 import com.zmf.agent.core.fs.PathGate
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.prefs.UiStateStore
@@ -19,14 +21,16 @@ import com.zmf.agent.core.model.ORIGIN_RECOVERY
 import com.zmf.agent.core.model.PermissionLevel
 import com.zmf.agent.core.model.wireName
 import com.zmf.agent.core.store.ChatSession
+import com.zmf.agent.core.store.ContextArchiveStore
 import com.zmf.agent.core.store.GoalStore
 import com.zmf.agent.core.store.PlanStore
+import com.zmf.agent.core.store.TodoStore
+import com.zmf.agent.core.store.SessionBusy
 import com.zmf.agent.core.store.SessionLog
 import com.zmf.agent.core.store.SessionStore
 import com.zmf.agent.core.store.Storage
 import com.zmf.agent.core.store.StorageKind
 import com.zmf.agent.core.store.StorageStore
-import com.zmf.agent.core.store.UploadStore
 import com.zmf.agent.core.store.WorkSpace
 import com.zmf.agent.core.store.WorkSpaceStore
 import com.zmf.agent.core.store.WorkspaceIo
@@ -343,7 +347,13 @@ class SessionController(
         if (blank != null) {
             // 复用前刷新时间：列表按 updatedAt 排序，「新会话」必须出现在最前；
             // 否则复用到的是很早以前那条空白会话，它会落在十几行之后，用户看不到自己刚点出来的会话
-            val touched = blank.copy(updatedAt = System.currentTimeMillis())
+            // 同时回到未转正态：这条空白可能已被「唯一会话提升」等路径写成 listed=true，
+            // 不降回则用户不发送就切走时它仍留在列表里；未转正空白只在是当前会话时可见
+            val unstarted = blank.msgCount <= 0 && blank.messages.isEmpty()
+            val touched = blank.copy(
+                updatedAt = System.currentTimeMillis(),
+                listed = if (unstarted) false else blank.listed
+            )
             sessions = sessions.map { if (it.id == touched.id) touched else it }
             persistAll()
             open(touched)
@@ -482,6 +492,10 @@ class SessionController(
         // 内存里那份正文一并丢弃：id 复用或会话表回退时不能再读到它
         forgetMessages(id)
         // 磁盘上同样需实际删除：仅删除内存时，合并写盘会将该会话视为「磁盘新增」并重新写入
+        // 上下文产物与检索索引同批作废：本路径不调 SessionRecords.purge（界面另有内存态要收），
+        // 因此必须在这里补与 purge 同口径的两步，缺一处即「删了会话仍能检索到流水」。
+        ContextArchiveStore.clear(appContext, id)
+        ContextRecallIndex.forget(id)
         SessionStore.removeSession(appContext, id)
         // 会话真删了：它名下的计划/目标/上下文事件也一起收掉，否则那几个 JSON 里永远留着孤儿
         clearSessionDocs(id)
@@ -505,8 +519,7 @@ class SessionController(
             }
         }
         persistAll()
-        // 会话删除后，其引入的图片可能已无引用：在 IO 中一并清理
-        cleanupImagesOf(removed)
+        // 图片与普通文件附件同等待遇：删会话不自动删文件，统一交给「清理未引用附件」
         reclaimStorage(removed.storageId, null)
         FileLog.log("session", "删除会话 " + id + "，剩 " + sessions.size + " 个，当前=" + currentSessionId)
     }
@@ -524,25 +537,6 @@ class SessionController(
         val refs = StorageStore.refs(workspaces, sessions, storage.id)
         if (refs.total != 1) return null
         return "其关联的内置目录将一并移入回收站并保留 30 天，可恢复或导出。"
-    }
-
-    /**
-     * 删除会话后清理其引用的图片：同一存储单元中已无其他会话引用时才实际删除。
-     *
-     * 仅按该会话自身的存储单元查找目录：images 为存储单元相对路径，使用其他目录删除
-     * 既找不到目标，也可能误删。判定不准确时最多「少删」一个文件，绝不会误删其他会话的图片。
-     */
-    private fun cleanupImagesOf(removed: ChatSession) {
-        if (removed.messages.none { it.images.isNotEmpty() }) return
-        // 先取快照：IO 期间用户还可能切会话、继续删，用副本判断「还有没有人引用」
-        val remaining = sessions.filter { it.storageId == removed.storageId }
-        scope.launch {
-            withContext(Dispatchers.IO) {
-                runCatching {
-                    UploadStore.cleanSessionImages(removed, remaining, rootOfStorage(removed.storageId))
-                }.onFailure { FileLog.log("upload", "删除会话后清理图片失败：" + it) }
-            }
-        }
     }
 
     /** 重命名会话；标题 trim 后为空就退回「新会话」的空标题。 */
@@ -885,8 +879,14 @@ class SessionController(
             }
         }
         if (blankIds.isNotEmpty()) {
-            blankIds.forEach { clearSessionDocs(it) }
+            // 空白会话是真删：它们已从会话表里移除，但 save 是逐会话 upsert，不显式删文件就会
+            // 在磁盘上留下没有归属的正文与索引项；旁路 JSON 同理，一处不漏才不留孤儿
+            blankIds.forEach {
+                forgetMessages(it)
+                SessionRecords.purge(appContext, it)
+            }
             draftPort?.forget(blankIds)
+            blankIds.forEach { forgetQueues(it) }
         }
         workspaces = workspaces.filter { it.id != id }
         WorkSpaceStore.save(appContext, workspaces)
@@ -1002,20 +1002,100 @@ class SessionController(
     /** 把某条会话的内存正文写回它的记录；列表里没有这条时补一条占位，避免正文只留在内存里。 */
     internal fun persistSessionNow(id: String) = persistSession(id, null)
 
+    /**
+     * 用户明确截断历史之后落盘（回滚、删消息、编辑重发、重新生成）。
+     *
+     * 只有这条路径允许把磁盘长出的尾部用 `trunc` 裁掉；普通检查点与收尾落盘一律不截断，
+     * 否则前台停在旧快照上时会把后台回合刚追加的消息抹掉。
+     */
+    internal fun persistAfterCut() {
+        if (persistenceBlocked()) return
+        val id = currentSessionId
+        if (id.isEmpty()) return
+        // 后台回合正在写同一会话时不动磁盘：此时内存切掉的可能只是界面还没看到的尾部
+        if (SessionBusy.isBusy(id) && !isTurnRunning(id)) {
+            FileLog.log("session", "后台回合占用中，跳过截断落盘：" + id)
+            return
+        }
+        val snapshot = messagesOf(id).toList()
+        val record = recordWithSnapshot(id, snapshot) ?: return
+        persistScope.launch {
+            runCatching { SessionStore.saveAuthoritative(appContext, record) }
+                .onFailure { FileLog.log("session", "会话落盘失败：" + (it.message ?: it.javaClass.simpleName)) }
+        }
+    }
+
     /** 把某条会话的内存正文写回它的记录；列表里没有这条时补一条占位，避免正文只留在内存里。 */
     private fun persistSession(id: String, override: List<ChatMessage>?) {
         if (persistenceBlocked()) return
         if (id.isEmpty()) return
-        val now = System.currentTimeMillis()
+        // 后台回合（定时任务、peer 投递）占用该会话而界面没有在跑它时，界面这份正文停在回合开始前：
+        // 用它落盘会截掉后台已追加的过程与答复，并把会话累计用量退回旧值，两处用量面板随之分叉。
+        if (SessionBusy.isBusy(id) && !isTurnRunning(id)) {
+            FileLog.log("session", "后台回合占用中，跳过界面落盘：" + id)
+            return
+        }
         val snapshot = override ?: messagesOf(id).toList()
+        val record = recordWithSnapshot(id, snapshot) ?: return
+        // D1：正文回写以本会话为单位直接落盘。普通路径一律**不截断**（save）：磁盘更长时
+        // 保留后台写入的尾部，与「界面与后台不互相覆盖」的口径一致；截断只由 persistAfterCut 发起。
+        // 实际写盘在 IO；事件为空时 upsert 不产生任何写入
+        persistScope.launch {
+            runCatching { SessionStore.save(appContext, listOf(durableRecord(record))) }
+                .onFailure { FileLog.log("session", "会话落盘失败：" + (it.message ?: it.javaClass.simpleName)) }
+        }
+    }
+
+    /**
+     * 回合收尾同步落盘（第八批）：在释放 [SessionBusy] 之前把本回合正文写进盘一次。
+     *
+     * [snapshot] 必须由调用方在**主线程**取好（Compose 的 `SnapshotStateList` 不得在 IO 线程读）；
+     * 写盘整段在 IO 执行并等待完成。失败只记一条日志，不打断收尾、不影响占用释放。
+     * 返回写下的消息条数（跳过时为 0），供收尾日志与压测取样。
+     */
+    internal suspend fun persistTurnFinalSync(id: String, snapshot: List<ChatMessage>): Int {
+        if (persistenceBlocked() || id.isEmpty()) return 0
+        val record = recordWithSnapshot(id, snapshot) ?: return 0
+        val started = System.nanoTime()
+        var written = false
+        withContext(Dispatchers.IO) {
+            runCatching { SessionStore.save(appContext, listOf(durableRecord(record))) }
+                .onSuccess { written = true }
+                .onFailure {
+                    FileLog.log(
+                        "session",
+                        "收尾同步落盘失败：" + (it.message ?: it.javaClass.simpleName),
+                        sessionId = id
+                    )
+                }
+        }
+        if (!written) return 0
+        val elapsed = (System.nanoTime() - started) / 1_000_000
+        FileLog.log("session", "收尾同步落盘：" + id + " " + snapshot.size + " 条 " + elapsed + " ms", sessionId = id)
+        return snapshot.size
+    }
+
+    /**
+     * 用内存快照替换会话记录里的正文（列表里没有该会话时补占位），并把列表按 updatedAt 重排。
+     * 返回该会话的记录，供异步与收尾同步两条写盘路径共用。
+     */
+    private fun recordWithSnapshot(id: String, snapshot: List<ChatMessage>): ChatSession? {
+        val now = System.currentTimeMillis()
         var found = false
         val updated = ArrayList<ChatSession>(sessions.size)
         for (session in sessions) {
             if (session.id == id) {
                 found = true
                 // copy 只改 messages/updatedAt：archived、title、storageId 原样保留，归档状态不会被消息落盘冲掉
-                val changed = snapshot != session.messages
-                updated.add(session.copy(messages = snapshot, updatedAt = if (changed) now else session.updatedAt))
+                // 只有内容真的推进才前进：快照比记录长，或末条消息时间更晚。
+                // 取值取「原值」与「最新消息时间」的较大者而不是 now——切走时记录常只是空正文的索引快照，
+                // 用 now 会把根本没变过的会话刷成「刚刚」
+                val latest = snapshot.lastOrNull()?.createdAt
+                val recordLatest = session.messages.lastOrNull()?.createdAt
+                val advanced = snapshot.size > session.messages.size ||
+                    (latest != null && recordLatest != null && latest > recordLatest)
+                val updatedAt = if (advanced && latest != null) maxOf(session.updatedAt, latest) else session.updatedAt
+                updated.add(session.copy(messages = snapshot, updatedAt = updatedAt))
             } else {
                 updated.add(session)
             }
@@ -1035,13 +1115,23 @@ class SessionController(
             )
         }
         sessions = updated.sortedByDescending { it.updatedAt }
-        // D1：正文回写以本会话为单位直接落盘（允许截断——回滚路径会把磁盘长出的尾部裁掉）。
-        // 每会话独立追加不存在「旧快照覆盖新快照」，旧整写时代的代际闸随之删除（X05 保留
-        // 进程内单写者 + 索引 len 一致性检查）。实际写盘在 IO；事件为空时 upsert 不产生任何写入
-        val record = updated.firstOrNull { it.id == id } ?: return
-        persistScope.launch {
-            runCatching { SessionStore.saveAuthoritative(appContext, record) }
-                .onFailure { FileLog.log("session", "会话落盘失败：" + (it.message ?: it.javaClass.simpleName)) }
+        return updated.firstOrNull { it.id == id }
+    }
+
+    /**
+     * 盘上已被后台回合追加过（内存正文是磁盘的前缀）时以磁盘为准：
+     * 后台刚刚结束、界面尚未重载的窗口里，直接写会把刚写入的过程与答复截掉。
+     * 含 `SessionStore.loadOne`，须在 IO 线程调用。
+     *
+     * 只按「磁盘是内存的严格延长」判定，不比较 `updatedAt`：后台追加与界面落盘可能同毫秒，
+     * 时间戳相等时若以内存为准仍会截断。比较本身剔除不落盘的 `imageDataUrls`。
+     */
+    private fun durableRecord(record: ChatSession): ChatSession {
+        val disk = SessionStore.loadOne(appContext, record.id)
+        return if (disk != null && SessionLog.isDiskExtension(disk.messages, record.messages)) {
+            disk
+        } else {
+            record
         }
     }
 
@@ -1229,11 +1319,10 @@ class SessionController(
         for (session in disk) {
             val memory = sessions.firstOrNull { it.id == session.id }
             // 盘上内容更长且内存内容为其前缀 ⇒ 其他来源（定时任务）追加过，以磁盘为准；
-            // 否则仍以内存为准（用户正在编辑的那份不能被旧快照顶掉）
-            val memoryWins = memory != null && !(
-                session.messages.size > memory.messages.size &&
-                    session.messages.take(memory.messages.size) == memory.messages
-                )
+            // 否则仍以内存为准（用户正在编辑的那份不能被旧快照顶掉）。
+            // 前缀比较按落盘形态进行，内存里的 imageDataUrls 不参与。
+            val memoryWins = memory != null &&
+                !SessionLog.isDiskExtension(session.messages, memory.messages)
             merged.add(
                 if (memoryWins) {
                     session.copy(messages = memory.messages, updatedAt = memory.updatedAt)
@@ -1244,6 +1333,16 @@ class SessionController(
         }
         if (mine != null && disk.none { it.id == id }) merged.add(mine)
         sessions = merged.sortedByDescending { it.updatedAt }
+        // 已载入的其他会话同样跟随磁盘：open() 只在列表为空时用记录填充，
+        // 若只换记录不换列表，切过去仍看到后台追加之前的旧快照。
+        val loaded = loadedMessages()
+        for (session in merged) {
+            if (session.id == id || isTurnRunning(session.id)) continue
+            val list = loaded[session.id] ?: continue
+            if (list.isEmpty() || !SessionLog.isDiskExtension(session.messages, list)) continue
+            list.clear()
+            list.addAll(session.messages)
+        }
         // 当前会话在盘上更长（后台追加过）时，界面这份 messages 也要一起换掉：
         // 若仅替换 sessions，正在查看的会话仍停留在旧快照上，从通知返回时即为空白。
         val refreshed = merged.firstOrNull { it.id == id }
@@ -1256,6 +1355,9 @@ class SessionController(
             FileLog.log("session", "当前会话已同步盘上新增的 " + (refreshed.messages.size - memoryCount) + " 条")
         }
         FileLog.log("session", "从磁盘重载 " + sessions.size + " 条会话")
+        // 清单与正文同源落盘：后台回合（定时任务）改了 todos.json，
+        // 只重载正文而不重载清单，界面就会停在回合中途那份「5/6 完成」上，直到重启才更新。
+        reloadTodos()
     }
 
     /**
@@ -1410,15 +1512,16 @@ class SessionController(
     }
 
     /**
-     * 会话不属于当前对话时，将其名下的计划与目标一并清除。
+     * 会话不属于当前对话时，将其名下的计划、目标与待办一并清除。
      *
-     * 不清会留下孤儿记录：plans.json / goals.json 按 sessionId 存，会话都删了，
-     * 该两行将始终无人读取，并随备份反复迁移。
+     * 不清会留下孤儿记录：plans.json / goals.json / todos.json 都按 sessionId 存，会话都删了，
+     * 这些行将始终无人读取，并随备份反复迁移。
      */
     private fun clearSessionDocs(sessionId: String) {
         if (sessionId.isBlank()) return
         PlanStore.clearPlans(appContext, sessionId)
         GoalStore.clear(appContext, sessionId)
+        TodoStore.clear(appContext, sessionId)
     }
 
     /** 当前会话的运行根：以会话自己的存储单元为准，未分类或找不到时回落到默认目录。 */
@@ -1451,6 +1554,17 @@ class SessionController(
     fun currentStorageRoot(): File =
         rootOfStorage(sessions.firstOrNull { it.id == currentSessionId }?.storageId?.takeIf { it.isNotEmpty() }
             ?: storageIdFor(currentWorkspaceId))
+
+    /**
+     * 当前会话所在存储单元的类型；记录缺失时按私有目录处理。
+     *
+     * 「清理未引用附件」只在默认与内置目录（应用私有）显示：用户自选的实际目录由用户自行管理。
+     */
+    fun currentStorageKind(): StorageKind {
+        val id = sessions.firstOrNull { it.id == currentSessionId }?.storageId?.takeIf { it.isNotEmpty() }
+            ?: storageIdFor(currentWorkspaceId)
+        return StorageStore.find(appContext, id)?.kind ?: StorageKind.DEFAULT
+    }
 
     /** 当前会话的读取入口：走 [WorkspaceIo] 才能兼容系统授权目录（SAF）。 */
     fun currentStorageIo(): WorkspaceIo = workspaceIoForRoot(appContext, currentStorageRoot())

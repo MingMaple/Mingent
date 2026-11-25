@@ -24,13 +24,29 @@ data class ChatRequest(
      * 目前仅摘要请求设置该值：用于保证摘要不超过原文；
      * 对话请求不设置，其输出长度应由用户提问决定。
      */
-    val maxTokens: Int? = null
+    val maxTokens: Int? = null,
+    /**
+     * 图片根目录（绝对路径）；非空表示本请求的图片按路径直传，provider 自行读文件。
+     *
+     * 非空时 [messages] 里的 [ChatMessage.imageDataUrls] 不再使用：provider 按
+     * [ChatMessage.images] 的相对路径逐张读文件后上传，只保留 file_id。这样请求期
+     * 不生成也不驻留任何 base64，内存峰值只有单张图片；null = 沿用内联 dataUrl。
+     */
+    val imageRoot: String? = null
 )
 
 /** 提供方逐条推送的流式事件，按到达顺序消费。 */
 sealed interface LlmEvent {
     /** 推理（思考）内容增量。 */
     data class ReasoningDelta(val text: String) : LlmEvent
+
+    /**
+     * 推理块的签名增量（Anthropic Messages 协议）。
+     *
+     * 只在原生协议下出现：下一轮把思考块回放给服务端时必须原样带回签名，
+     * 因此由循环累计后随 assistant 消息落盘；OpenAI 兼容端点不会产生该事件。
+     */
+    data class ReasoningSignature(val signature: String) : LlmEvent
 
     /** 正文内容增量。 */
     data class ContentDelta(val text: String) : LlmEvent

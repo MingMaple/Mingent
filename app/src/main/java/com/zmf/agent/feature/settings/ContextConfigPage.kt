@@ -51,7 +51,6 @@ import com.zmf.agent.capability.context.ContextEventKind
 import com.zmf.agent.capability.context.ContextPolicy
 import com.zmf.agent.capability.context.ContextSnapshot
 import com.zmf.agent.capability.context.ContextStore
-import com.zmf.agent.core.llm.ApiDefaults
 import com.zmf.agent.infra.llm.ProviderStore
 import com.zmf.agent.uikit.common.saltRowClickable
 import com.zmf.agent.uikit.common.stableStatusBarPadding
@@ -65,6 +64,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
+import com.zmf.agent.infra.llm.ProviderCatalog
 
 // 摘要模型的「跟随当前模型」档；非空值统一编码成 `providerId|model`，
 // 这样摘要请求能按所选提供商解析 Key 与端点，而不是把模型名硬发到当前端点
@@ -310,7 +310,7 @@ fun ContextConfigPage(
                             val models = provider.models.ifEmpty {
                                 listOf(
                                     ProviderStore.modelOf(context, provider.id)
-                                        .ifBlank { ApiDefaults.MODEL }
+                                        .ifBlank { ProviderCatalog.DEFAULT_MODEL_ID }
                                 )
                             }
                             models.map { model ->
@@ -466,7 +466,7 @@ private fun ContextToggleRow(
     }
 }
 
-/** 一行「左 label / 右数值」加下面一整条滑杆；行距、字号沿用 StatsRow。 */
+/** 一行「左 label / 右数值」加下面一整条滑杆；行距、字号沿用设置页列表行。 */
 @Composable
 private fun ContextSliderRow(
     label: String,
@@ -889,3 +889,4 @@ private fun ContextTokenField(
         }
     )
 }
+

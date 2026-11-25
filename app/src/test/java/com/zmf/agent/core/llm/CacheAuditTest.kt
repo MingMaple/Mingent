@@ -65,6 +65,21 @@ class CacheAuditTest {
     }
 
     @Test
+    fun `model change wins over prefix shrink`() {
+        // 换模型与前缀缩短同时发生：换模型是确定性失效，不得被 PREFIX_CHANGED 掩蔽
+        val result = CacheAudit.audit(
+            input(
+                prevPromptTokens = 10_000,
+                promptTokens = 8_000,
+                cacheReadTokens = 1_000,
+                model = "deepseek/deepseek-v4-pro"
+            )
+        )
+        assertEquals(CacheAudit.Reason.MODEL_CHANGED, result.reason)
+        assertEquals(7_000, result.missTokens)
+    }
+
+    @Test
     fun `same model short idle is unknown`() {
         val result = CacheAudit.audit(input(cacheReadTokens = 1_000, idleMillis = 1_000L))
         assertEquals(CacheAudit.Reason.UNKNOWN, result.reason)

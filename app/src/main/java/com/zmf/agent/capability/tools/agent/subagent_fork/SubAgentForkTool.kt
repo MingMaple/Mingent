@@ -6,7 +6,6 @@ import com.zmf.agent.capability.subagent.SubAgentRunner
 import com.zmf.agent.capability.tools.Tool
 import com.zmf.agent.capability.tools.ToolContext
 import com.zmf.agent.capability.tools.ToolResult
-import com.zmf.agent.core.llm.ApiDefaults
 import com.zmf.agent.core.model.ChatMessage
 import com.zmf.agent.core.model.PermissionLevel
 import com.zmf.agent.core.store.SessionStore
@@ -14,6 +13,7 @@ import com.zmf.agent.infra.llm.ProviderStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import com.zmf.agent.infra.llm.ProviderCatalog
 
 /**
  * subagent_fork：以父会话的一部分上下文启动子智能体。
@@ -115,9 +115,9 @@ class SubAgentForkTool : Tool {
 
             val thinking = optBooleanOrNull(args, "thinking")
             val effort = optTextOrNull(args, "thinking_effort")
-            if (effort != null && !ApiDefaults.EFFORTS.contains(effort)) {
+            if (effort != null && !ProviderCatalog.VALID_EFFORTS.contains(effort)) {
                 return@withContext ToolResult.Error(
-                    "[E_INVALID] thinking_effort 只能取 " + ApiDefaults.EFFORTS.joinToString("、") + "；改正后重试"
+                    "[E_INVALID] thinking_effort 只能取 " + ProviderCatalog.VALID_EFFORTS.joinToString("、") + "；改正后重试"
                 )
             }
             val model = optTextOrNull(args, "model")
@@ -277,3 +277,4 @@ class SubAgentForkTool : Tool {
         const val TASK_HEADER = "【任务】"
     }
 }
+

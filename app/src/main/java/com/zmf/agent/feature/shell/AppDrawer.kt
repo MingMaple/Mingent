@@ -7,12 +7,11 @@ import com.zmf.agent.uikit.common.SaltMenuPopover
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
-import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.activity.compose.BackHandler
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -130,8 +129,14 @@ private const val SEARCH_SNIPPET_CHARS = 60
  */
 private const val SESSION_MENU_LINGER_MS = 400L
 
-/** 停留结束后「⋯」淡出的时长：只做视觉收尾，不再额外延长可点击时间。 */
-private const val SESSION_MENU_FADE_MS = 200
+/**
+ * 停留结束后「⋯」淡出的时长：只做视觉收尾，不再额外延长可点击时间。
+ *
+ * 取值沿用既有口径：抬手后先停留 [SESSION_MENU_LINGER_MS]，再用本时长淡出。
+ * 淡出必须由本行自持（见下方 `Animatable`）：跟随式写法会被同帧的状态跳变截断，
+ * 无论时长取多少都会退化成瞬间消失。
+ */
+private const val SESSION_MENU_FADE_MS = 100
 
 /**
  * 抽屉树的行高规范：控制单个模块的上下留白，使整列间距均匀。
@@ -1262,24 +1267,33 @@ private fun SessionTreeRow(
         }
         // 「⋯」出现在当前会话行，或手指正接触的那一行。
         // 若每行常驻显示，右侧会形成一条竖排点线；只在接触时出现，既保留可操作性也不干扰扫读。
-        // 出现不设动画（接触即显示）；隐藏由上层先停留 SESSION_MENU_LINGER_MS，再在 200ms 内渐隐。
+        // 出现不设动画（接触即显示）；隐藏由上层先停留 SESSION_MENU_LINGER_MS，再按 SESSION_MENU_FADE_MS 渐隐。
         // 渐隐只动透明度、不动宽度：按钮绘制在行尾内距里，本来就不占正文宽度，
         // 一旦同时收窄宽度，裁剪会把图形切成两半，观感上等同于瞬间消失。
         // 未唤醒的空壳会话不提供菜单：此时可执行的只有「重命名」，而它还没有任何内容需要组织。
         // 用 awakened 而不是 blank：旧数据没有 blank 键，历史里的 0 消息空壳也要一并挡掉。
         // 已归档会话同样不给「⋯」：其中的「归档会话」对它没有意义，取消归档在设置页完成。
         val menuVisible = !archived && session.awakened && (isCurrent || revealed || menuOpen)
-        val menuAlpha by animateFloatAsState(
-            targetValue = if (menuVisible) 1f else 0f,
-            // 出现立即到位（接触即显示），消失按 SESSION_MENU_FADE_MS 渐隐
-            animationSpec = if (menuVisible) snap() else tween(SESSION_MENU_FADE_MS),
-            label = "sessionMenuAlpha"
-        )
-        if (menuAlpha > 0.01f) {
+        // 渐隐由本行自己驱动：menuVisible 转假后，在 SESSION_MENU_FADE_MS 内把透明度收到 0，
+        // 收完才把节点移出组合。目标透明度不直接跟上层状态走，是为了让动画不被同帧的状态跳变截断：
+        // 抬手时上层会把 revealed 与停留计时一起置假，跟随式写法会在同一帧内把目标改到 0，
+        // 观感上等同于瞬间消失。
+        val menuAlpha = remember { Animatable(if (menuVisible) 1f else 0f) }
+        var menuDrawn by remember { mutableStateOf(menuVisible) }
+        LaunchedEffect(menuVisible) {
+            if (menuVisible) {
+                menuDrawn = true
+                menuAlpha.snapTo(1f)
+            } else if (menuDrawn) {
+                menuAlpha.animateTo(0f, tween(SESSION_MENU_FADE_MS))
+                menuDrawn = false
+            }
+        }
+        if (menuDrawn) {
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
-                    .alpha(menuAlpha)
+                    .alpha(menuAlpha.value)
             ) {
                 Box(modifier = Modifier.padding(end = 2.dp)) {
                     IconHit(30.dp, onClick = { onMenu(anchor) }, onBounds = { anchor = it }) {

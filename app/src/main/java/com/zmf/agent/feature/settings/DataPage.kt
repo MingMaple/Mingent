@@ -66,6 +66,13 @@ fun DataSettingsPage(
     /** 最近一次导出/导入的结果，仅在本页显示。 */
     backupNotice: String? = null,
     orphanStatus: String?,
+    /**
+     * 是否显示「清理未引用附件」与占用里的「未引用 N」。
+     *
+     * 默认工作区与内置目录为 true；工作区类型是用户自选的实际目录时为 false：
+     * 文件在用户自己的目录里，由用户自行管理。
+     */
+    showOrphanCleanup: Boolean,
     onRefreshAttachment: () -> Unit,
     onCleanOrphans: () -> Unit
 ) {
@@ -133,12 +140,14 @@ fun DataSettingsPage(
                     DataRow(title = "导入用户数据", enabled = backupStatus == null, onClick = onImport)
                     DataDivider()
                     DataRow(title = "附件占用", value = attachmentUsage ?: "统计中…")
-                    DataDivider()
-                    DataRow(
-                        title = "清理未引用附件",
-                        enabled = backupStatus == null,
-                        onClick = onCleanOrphans
-                    )
+                    if (showOrphanCleanup) {
+                        DataDivider()
+                        DataRow(
+                            title = "清理未引用附件",
+                            enabled = backupStatus == null,
+                            onClick = onCleanOrphans
+                        )
+                    }
                 }
                 DataCard {
                     DataRow(

@@ -21,6 +21,8 @@ import androidx.compose.ui.platform.LocalContext
 import com.zmf.agent.capability.config.ApiConfig
 import com.zmf.agent.capability.subagent.SubAgentRegistry
 import com.zmf.agent.infra.api.BalanceClient
+import com.zmf.agent.infra.llm.ProviderCatalog
+import com.zmf.agent.infra.llm.ProviderStore
 import com.zmf.agent.feature.settings.AboutPage
 import com.zmf.agent.feature.settings.LogsPage
 import com.zmf.agent.feature.settings.ArchivePage
@@ -35,6 +37,7 @@ import com.zmf.agent.feature.settings.DataSettingsPage
 import com.zmf.agent.feature.settings.GeneralSettingsPage
 import com.zmf.agent.feature.settings.ModelSettingsPage
 import com.zmf.agent.feature.settings.SettingsHomePage
+import com.zmf.agent.feature.settings.TtsSettingsPage
 import com.zmf.agent.capability.prompt.PromptStore
 import com.zmf.agent.uikit.layout.LocalUiWindow
 import com.zmf.agent.uikit.theme.Motion
@@ -126,13 +129,14 @@ internal fun ChatPageLayers(
                 page == AppPage.SCHEDULE ||
                 page == AppPage.GENERAL || page == AppPage.MEMORY ||
                 page == AppPage.CONTEXT_HUB || page == AppPage.CONTEXT_CONFIG ||
-                page == AppPage.ABOUT || page == AppPage.ARCHIVE
+                page == AppPage.ABOUT || page == AppPage.ARCHIVE || page == AppPage.TTS
         ) {
             SettingsHomePage(
                 onBack = { page = null },
                 onGeneral = { page = AppPage.GENERAL },
                 onModel = { page = AppPage.MODEL },
                 onMemory = { page = AppPage.MEMORY },
+                onTts = { page = AppPage.TTS },
                 onContextInsight = { openContextHub(false) },
                 onContextConfig = { page = AppPage.CONTEXT_CONFIG },
                 onPackage = { page = AppPage.PACKAGE },
@@ -161,8 +165,15 @@ internal fun ChatPageLayers(
                 // 导出与导入的结果显示在数据页，不附加到主页状态行
                 backupNotice = viewModel.backupNotice,
                 orphanStatus = orphanStatus,
+                showOrphanCleanup = viewModel.attachmentCleanupAvailable,
                 onRefreshAttachment = { viewModel.refreshAttachmentUsage() },
-                onCleanOrphans = { viewModel.cleanOrphanImages { message -> orphanStatus = message } }
+                onCleanOrphans = {
+                    viewModel.moveOrphanImagesToTrash { message ->
+                        orphanStatus = message
+                        // 清理现在是把整批文件移入回收站：入口里的条数与占用要跟着刷新
+                        trashRefreshKey++
+                    }
+                }
             )
         }
 
@@ -233,12 +244,20 @@ internal fun ChatPageLayers(
             )
         }
 
+        // 语音朗读：引擎、音色、语速与自动朗读都在这一页。偏好在页面内直接读写 TtsPrefs，
+        // 该层不做装配；页面返回回设置首页。
+        PageSlide(visible = page == AppPage.TTS) {
+            TtsSettingsPage(onBack = { page = AppPage.SETTINGS })
+        }
+
         // 上下文洞察：纯只读页面。刷新由页面进入时自行发起（onRefresh），该层不重复调用。
         PageSlide(visible = page == AppPage.CONTEXT_HUB) {
             ContextInsightPage(
                 initialSessionId = viewModel.currentSessionId,
                 currentSessionId = viewModel.currentSessionId,
                 workspaces = viewModel.workspaceList.map { it.id to it.name },
+                // 会话正文版本号：启动预热补完其余会话正文后自增，页面据此在原位重算一次
+                dataEpoch = viewModel.sessionDataEpoch,
                 onBack = { page = if (contextHubFromHome) null else AppPage.SETTINGS },
                 loadSession = { viewModel.insightSession(it) },
                 loadGlobal = { viewModel.globalInsight(it) }
@@ -284,7 +303,8 @@ internal fun ChatPageLayers(
                         scope.launch {
                             balance = BalanceClient.fetchBalance(
                                 ApiConfig.loadApiKey(context),
-                                ApiConfig.loadBaseUrl(context)
+                                ApiConfig.loadBaseUrl(context),
+                                ProviderCatalog.balancePath(ProviderStore.current(context).id)
                             )
                             balanceBusy = false
                         }

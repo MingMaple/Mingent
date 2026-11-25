@@ -1,5 +1,4 @@
 package com.zmf.agent.feature.chat
-import com.zmf.agent.core.llm.ApiDefaults
 
 /**
  * 统计快照：ChatViewModel 每次变化都整体换一个新对象，页面直接读。
@@ -15,7 +14,7 @@ import com.zmf.agent.core.llm.ApiDefaults
  * - total*Tokens / totalRequests：本会话累计（落盘在 sessions.json 的会话记录里，切会话能接上）。
  * - contextTokens：真正发给模型的那份请求视图的估算 token 数
  *   （ContextCompactor.compact(messages, contextPolicy).estimatedTokens，不含界面上的全量历史）。
- * - contextWindow：作为分母，取 ApiDefaults.CONTEXT_WINDOW。
+ * - contextWindow：作为分母，取当前 provider 与模型的上下文窗口（用户覆盖优先，无则回落目录默认值）。
  * - global* / today* / firstUsedDate：全局历史总账（UsageLedger 落盘 stats.json，只增不减）。
  */
 data class UsageStats(
@@ -27,7 +26,7 @@ data class UsageStats(
     val totalCompletionTokens: Int = 0, // 会话累计输出
     val totalRequests: Int = 0,         // 本会话成功请求次数（收到 usage 的次数）
     val contextTokens: Int = 0,         // 当前请求视图的估算 token 数
-    val contextWindow: Int = 0,         // 模型窗口，取 ApiDefaults.CONTEXT_WINDOW
+    val contextWindow: Int = 0,         // 模型窗口，取当前 provider 与模型的上下文窗口
     // ---- 全局历史总账（UsageLedger）----
     val globalPromptTokens: Int = 0,
     val globalCompletionTokens: Int = 0,
@@ -37,3 +36,4 @@ data class UsageStats(
     val todayRequests: Int = 0,
     val firstUsedDate: String = ""      // "yyyy-MM-dd"，从没用过时为空串，界面显示「—」
 )
+

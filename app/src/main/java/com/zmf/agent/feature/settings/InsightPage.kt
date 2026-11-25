@@ -20,14 +20,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -47,8 +47,11 @@ import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -57,6 +60,7 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.zmf.agent.core.prefs.ArchivedFilter
 import com.zmf.agent.core.store.InsightColors
 import com.zmf.agent.core.store.InsightGlobalView
 import com.zmf.agent.core.store.InsightPart
@@ -68,7 +72,10 @@ import com.zmf.agent.core.store.LedgerComposition
 import com.zmf.agent.core.store.SessionComposition
 import com.zmf.agent.uikit.common.stableStatusBarPadding
 import com.zmf.agent.uikit.components.AdaptiveStatRow
+import com.zmf.agent.uikit.common.SaltMenuPopover
+import com.zmf.agent.uikit.common.SaltMenuRow
 import com.zmf.agent.uikit.common.saltRowClickable
+import com.zmf.agent.uikit.icons.DshIcons
 import com.zmf.agent.uikit.theme.Motion
 import com.zmf.agent.uikit.theme.Palette
 import com.zmf.agent.uikit.theme.baselineTextDensity
@@ -93,13 +100,19 @@ private object InsightPageMemory {
  * 上下文洞察页（单页）。
  *
  * 顶部为本会话模块（三张卡、左上角三个按钮切换），下方为全局统计，最下方为会话列表。
- * 点会话行会滚回顶部并把模块换成该会话；离开页面后状态复位。
+ * 点会话行会滚回顶部并把模块换成该会话；离开页面时仅复位选中的会话与标签页，
+ * 全局范围由 [InsightPageMemory] 在本次进程内保留。
+ *
+ * @param dataEpoch 会话正文版本号（`ChatViewModel.sessionDataEpoch`）。启动预热把其余会话的
+ *   正文补进内存后 +1；本页两条现算数据都以它作为加载键，于是预热完成时已打开的页面会在
+ *   原位重算一次。预热早已完成的常规启动里该值在开页前即为终值，开页仍只算一次。
  */
 @Composable
 fun ContextInsightPage(
     initialSessionId: String,
     currentSessionId: String,
     workspaces: List<Pair<String, String>>,
+    dataEpoch: Int = 0,
     onBack: () -> Unit,
     loadSession: (String) -> InsightSessionView,
     loadGlobal: (InsightRange) -> InsightGlobalView
@@ -118,10 +131,15 @@ fun ContextInsightPage(
     var seenPressTick by remember { mutableIntStateOf(0) }
     // 外部触摸计数：每点一次图表之外 +1，图表据此收起浮层
     var dismissTick by remember { mutableIntStateOf(0) }
-    LaunchedEffect(range) {
+    // 加载键里带 dataEpoch（会话正文版本号）：首屏提前放行后，预热约 0.4 s 才补完其余会话正文；
+    // 若用户恰好在这个窗口里打开本页，两张卡都只按 range/viewedId 算一次，会停在偏小的数字。
+    // 预热完成时 dataEpoch +1，这里随之重算一次——用户不需要切会话或退出重进。
+    // 预热早已完成的常规启动里 dataEpoch 在开页前就是终值，键不变，开页仍只算一次。
+    // 重算期间 global/session 保留旧值，只做同值替换或一次数值纠正，不出现加载态或闪空。
+    LaunchedEffect(range, dataEpoch) {
         global = withContext(Dispatchers.IO) { loadGlobal(range) }
     }
-    LaunchedEffect(viewedId) {
+    LaunchedEffect(viewedId, dataEpoch) {
         session = withContext(Dispatchers.IO) { loadSession(viewedId) }
     }
 
@@ -574,6 +592,11 @@ private fun GlobalSection(
                                     color = accent.copy(alpha = 0.70f)
                                 ),
                                 TooltipRow(
+                                    label = "缓存写入",
+                                    value = countText(day.cacheWrite.toLong()),
+                                    color = accent.copy(alpha = 0.55f)
+                                ),
+                                TooltipRow(
                                     label = "输出",
                                     value = countText(day.output.toLong()),
                                     color = accent
@@ -709,17 +732,19 @@ private fun SessionListCard(
     val onSurface = MaterialTheme.colorScheme.onSurface
     var query by remember { mutableStateOf("") }
     var workspaceFilter by remember { mutableStateOf<String?>(null) }
-    var archiveFilter by remember { mutableIntStateOf(0) }
+    // 默认隐藏已归档，三档与抽屉菜单同序同文案；状态只在页面内，离开即复位（不读写 DrawerPrefs）
+    var archiveFilter by remember { mutableStateOf(ArchivedFilter.HIDE) }
     var visibleCount by remember { mutableIntStateOf(5) }
     var menuOpen by remember { mutableStateOf(false) }
+    var filterAnchor by remember { mutableStateOf(Rect.Zero) }
     LaunchedEffect(workspaceFilter, archiveFilter, query) {
         visibleCount = 5
     }
     val archiveRows = rows.filter { row ->
         when (archiveFilter) {
-            1 -> !row.archived
-            2 -> row.archived
-            else -> true
+            ArchivedFilter.HIDE -> !row.archived
+            ArchivedFilter.SHOW -> true
+            ArchivedFilter.ONLY -> row.archived
         }
     }
     val filtered = archiveRows.filter { row ->
@@ -736,11 +761,7 @@ private fun SessionListCard(
     val workspaceName: (String?) -> String = { id ->
         spaceNames[id] ?: "未分类"
     }
-    val archiveLabel = when (archiveFilter) {
-        1 -> "隐藏已归档"
-        2 -> "仅显示已归档"
-        else -> "全部会话（显示已归档）"
-    }
+    val archiveLabel = ARCHIVED_FILTER_LABELS.first { it.first == archiveFilter }.second
     InsightCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -756,10 +777,11 @@ private fun SessionListCard(
                 color = onSurface.copy(alpha = 0.45f)
             )
             // 锚点固定宽度并让文字靠右：三个选项的标签长短不同，若锚点随文字变宽，
-            // DropdownMenu 贴着锚点左缘弹，位置就会在「中间偏右」与「最右侧」之间跳
+            // 伴随面板贴着锚点右缘弹，位置就会在「中间偏右」与「最右侧」之间跳
             Box(modifier = Modifier.width(184.dp), contentAlignment = Alignment.CenterEnd) {
                 Row(
                     modifier = Modifier
+                        .onGloballyPositioned { filterAnchor = it.boundsInWindow() }
                         .saltRowClickable(RoundedCornerShape(8.dp)) { menuOpen = true }
                         .padding(horizontal = 8.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -779,26 +801,29 @@ private fun SessionListCard(
                         softWrap = false
                     )
                 }
-                DropdownMenu(
-                    expanded = menuOpen,
-                    onDismissRequest = { menuOpen = false },
-                    containerColor = MaterialTheme.colorScheme.surface,
-                    shape = RoundedCornerShape(16.dp),
-                    tonalElevation = 0.dp,
-                    shadowElevation = 8.dp
-                ) {
-                    DropdownMenuItem(
-                        text = { Text(prefix("全部会话", archiveFilter == 0)) },
-                        onClick = { archiveFilter = 0; menuOpen = false }
-                    )
-                    DropdownMenuItem(
-                        text = { Text(prefix("隐藏已归档", archiveFilter == 1)) },
-                        onClick = { archiveFilter = 1; menuOpen = false }
-                    )
-                    DropdownMenuItem(
-                        text = { Text(prefix("仅显示已归档", archiveFilter == 2)) },
-                        onClick = { archiveFilter = 2; menuOpen = false }
-                    )
+            }
+        }
+        // 与抽屉「视图选项」里的会话分类菜单同一个组件、同一套圆角／字号／勾选态；
+        // 只是状态本地持有，不读写 DrawerPrefs，也不影响抽屉
+        if (menuOpen) {
+            SaltMenuPopover(anchor = filterAnchor, onDismiss = { menuOpen = false }) {
+                ARCHIVED_FILTER_LABELS.forEach { (filter, label) ->
+                    SaltMenuRow(
+                        text = label,
+                        trailing = {
+                            if (filter == archiveFilter) {
+                                Icon(
+                                    imageVector = DshIcons.Check,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp),
+                                    tint = Palette.Neutral
+                                )
+                            }
+                        }
+                    ) {
+                        archiveFilter = filter
+                        menuOpen = false
+                    }
                 }
             }
         }
@@ -984,8 +1009,12 @@ private fun WorkspaceChip(text: String, selected: Boolean, onClick: () -> Unit) 
 
 private const val WORKSPACE_NONE = "__none__"
 
-private fun prefix(text: String, selected: Boolean): String =
-    if (selected) "✓ " + text else text
+/** 会话分类三档的文案与顺序，与抽屉「视图选项」里的菜单逐字一致。 */
+private val ARCHIVED_FILTER_LABELS = listOf(
+    ArchivedFilter.HIDE to "隐藏已归档",
+    ArchivedFilter.SHOW to "全部对话（显示已归档）",
+    ArchivedFilter.ONLY to "仅显示已归档"
+)
 
 /**
  * 让该行左右各越出一段内距，铺到卡片边缘。
@@ -1044,9 +1073,6 @@ private fun timingSegments(
         seg("其他开销", timing.other, null, InsightColors.OTHER)
     )
 }
-
-private fun timingSegments(timing: InsightTiming): List<TimingSeg> =
-    timingSegments(timing, 0, 0)
 
 private fun compositionSegments(c: SessionComposition): List<Pair<Float, Color>> =
     compositionSegments(c.system, c.skills, c.tools, c.user, c.inject, c.assistant, c.toolResults, c.output)

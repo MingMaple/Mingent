@@ -2,6 +2,8 @@ package com.zmf.agent.capability.mcp
 
 import android.content.Context
 import com.zmf.agent.core.log.FileLog
+import com.zmf.agent.core.store.McpServer
+import com.zmf.agent.core.store.McpServerStore
 import com.zmf.agent.capability.tools.ToolRegistry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow

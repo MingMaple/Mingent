@@ -1,5 +1,6 @@
 package com.zmf.agent.capability.skill
 
+import com.zmf.agent.core.store.SkillStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test

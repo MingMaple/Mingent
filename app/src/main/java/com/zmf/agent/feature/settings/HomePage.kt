@@ -39,7 +39,7 @@ import com.zmf.agent.uikit.theme.Palette
 /**
  * 设置首页：入口分为三张卡，按「日常是否改动」分组，避免多一层分类跳转。
  *  - 通用设置 / 包管理 / 数据：与 App 日常使用相关；
- *  - 模型 / 上下文洞察 / 上下文配置 / 长期记忆：AI 底层配置，改动频率低；
+ *  - 模型 / 上下文洞察 / 上下文配置 / 长期记忆 / 语音朗读：AI 底层配置，改动频率低；
  *  - 关于：只读信息，单独成卡，避免与可点击项混淆。
  *
  * 上下文拆为「洞察 / 配置」两行：前者只读、后者可改，同页展示易相互干扰。
@@ -51,6 +51,7 @@ fun SettingsHomePage(
     onGeneral: () -> Unit,
     onModel: () -> Unit,
     onMemory: () -> Unit,
+    onTts: () -> Unit,
     onContextInsight: () -> Unit,
     onContextConfig: () -> Unit,
     onPackage: () -> Unit,
@@ -143,6 +144,9 @@ fun SettingsHomePage(
                     HomeNavRow(icon = DshIcons.Sliders, title = "上下文配置", onClick = onContextConfig)
                     HomeDivider()
                     HomeNavRow(icon = DshIcons.Bookmark, title = "长期记忆", onClick = onMemory)
+                    HomeDivider()
+                    // 朗读与模型、上下文同属「AI 底层」一档：都是让模型产出被听 / 被读的方式
+                    HomeNavRow(icon = DshIcons.Speaker, title = "语音朗读", onClick = onTts)
                 }
                 HomeCard {
                     HomeNavRow(icon = DshIcons.Info, title = "关于", onClick = onAbout)

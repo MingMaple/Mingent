@@ -68,13 +68,17 @@ object SessionLog {
      * [fields] 是会话字段的 JSON（**不含** messages 数组）；[messages] 是事件里逐条追加的消息 JSON，
      * [chatMessages] 是它们的解码形态（比对与上层使用，两者下标始终一一对应）。
      * [seq] 是已使用的最大事件序号，下一个事件用 `seq + 1`。
+     *
+     * 三个成员都是「整体替换」而非就地改写：`sessionFromFields` 会把 [chatMessages] 原样交给
+     * `ChatSession.messages`，读侧可能在同一把锁外迭代它。每次追加都在副本上折叠后换引用，
+     * 已交出去的列表因此永远是一份不再变化的快照（避免并发迭代抛 ConcurrentModificationException）。
      */
     class Fold internal constructor(
         val header: Header,
         @Volatile var seq: Long,
         @Volatile var fields: JSONObject,
-        val messages: MutableList<JSONObject>,
-        val chatMessages: MutableList<ChatMessage>
+        @Volatile var messages: MutableList<JSONObject>,
+        @Volatile var chatMessages: MutableList<ChatMessage>
     )
 
     // ---- 事件构造 ----
@@ -110,7 +114,7 @@ object SessionLog {
         allowTruncate: Boolean
     ): List<JSONObject>? {
         var l = 0
-        while (l < target.size && l < disk.size && target[l] == disk[l]) l++
+        while (l < target.size && l < disk.size && sameOnDisk(target[l], disk[l])) l++
         val events = ArrayList<JSONObject>()
         val at = System.currentTimeMillis()
         // 只有磁盘比目标长才需要截断；等长原地变化（用量回填）走 msg.upd，不算截断
@@ -120,7 +124,9 @@ object SessionLog {
         // 原地变化：未截断的公共区间里下标 i 内容不同——整条替换
         val inPlaceEnd = if (truncating) l else minOf(disk.size, target.size)
         for (i in l until inPlaceEnd) {
-            if (target[i] != disk[i]) events.add(updEvent(0, at, i, SessionStore.messageToJson(target[i])))
+            if (!sameOnDisk(target[i], disk[i])) {
+                events.add(updEvent(0, at, i, SessionStore.messageToJson(target[i])))
+            }
         }
         // 新增消息
         val diskEnd = if (truncating) l else disk.size
@@ -128,6 +134,32 @@ object SessionLog {
             events.add(msgEvent(0, at, i, SessionStore.messageToJson(target[i])))
         }
         return events
+    }
+
+    /**
+     * 两条消息在**落盘形态**上是否等价。
+     *
+     * [ChatMessage] 是 data class，`imageDataUrls`（请求期临时 data URL，不落盘）参与等值比较：
+     * 内存里的历史 user 消息在组装请求时会被补上 data URL，而磁盘读回的一律是空列表。
+     * 直接比 data class 会让这些消息永远「不相等」，每次落盘都为每条历史消息写一条 `msg.upd`
+     * （长会话整表重写）。比较前剔除该字段即可等价——其余字段都是落盘内容。
+     */
+    private fun sameOnDisk(a: ChatMessage, b: ChatMessage): Boolean =
+        a == b || a.copy(imageDataUrls = emptyList()) == b.copy(imageDataUrls = emptyList())
+
+    /**
+     * 磁盘正文是否为内存正文的严格延长（按落盘形态逐条比较）。
+     *
+     * 定时任务等后台写者只往尾部追加；命中该条件说明内存停在后台写入之前。
+     * 界面据此在重载与落盘时让位给磁盘，避免用旧快照把后台追加的消息截掉。
+     * 比较剔除 `imageDataUrls`：内存里的历史消息在组装请求时常被补上该字段，磁盘读回为空。
+     */
+    fun isDiskExtension(disk: List<ChatMessage>, memory: List<ChatMessage>): Boolean {
+        if (disk.size <= memory.size) return false
+        for (i in memory.indices) {
+            if (!sameOnDisk(memory[i], disk[i])) return false
+        }
+        return true
     }
 
     // ---- 读 ----
@@ -326,42 +358,69 @@ object SessionLog {
             val payload = frame.joinToString("\n") + "\n"
             if (!ZstdFrames.appendFrame(file, payload.toByteArray(Charsets.UTF_8))) return false
         }
-        // 全部帧落盘成功后才折进内存：失败时调用方作废缓存，下次从磁盘重新折叠
+        // 全部帧落盘成功后才折进内存：失败时调用方作废缓存，下次从磁盘重新折叠。
+        // 折叠在副本上进行、最后整体替换引用（copy-on-write）：已交给读侧的旧列表不会再被改写，
+        // 锁外迭代不会命中结构性修改。只有确实要改的成员才复制，meta-only 追加不复制消息列表。
         fold.seq = seq
+        var nextFields: JSONObject? = null
+        var nextMessages: MutableList<JSONObject>? = null
+        var nextChatMessages: MutableList<ChatMessage>? = null
+
+        fun copyMessagesOnce() {
+            if (nextMessages != null) return
+            nextMessages = ArrayList(fold.messages)
+            nextChatMessages = ArrayList(fold.chatMessages)
+        }
+
         for (event in events) {
             val type = event.optString("t")
             when (type) {
                 TYPE_META -> {
-                    val patch = event.optJSONObject("p")
-                    if (patch != null) for (key in patch.keys()) fold.fields.put(key, patch.opt(key))
+                    val patch = event.optJSONObject("p") ?: continue
+                    var fields = nextFields
+                    if (fields == null) {
+                        fields = JSONObject()
+                        for (key in fold.fields.keys()) fields.put(key, fold.fields.opt(key))
+                        nextFields = fields
+                    }
+                    for (key in patch.keys()) fields.put(key, patch.opt(key))
                 }
 
                 TYPE_MSG -> {
-                    val message = event.optJSONObject("m")
-                    if (message != null) {
-                        fold.messages.add(message)
-                        SessionStore.messageFromJson(message)?.let { fold.chatMessages.add(it) }
-                    }
+                    val message = event.optJSONObject("m") ?: continue
+                    copyMessagesOnce()
+                    nextMessages!!.add(message)
+                    SessionStore.messageFromJson(message)?.let { nextChatMessages!!.add(it) }
                 }
 
                 TYPE_MSG_UPD -> {
                     val mno = event.optInt("mno", -1)
-                    val message = event.optJSONObject("m")
-                    if (mno >= 0 && mno < fold.messages.size && message != null) {
-                        fold.messages[mno] = message
-                        SessionStore.messageFromJson(message)?.let { fold.chatMessages[mno] = it }
-                    }
+                    val message = event.optJSONObject("m") ?: continue
+                    val size = nextMessages?.size ?: fold.messages.size
+                    if (mno < 0 || mno >= size) continue
+                    val decoded = SessionStore.messageFromJson(message) ?: continue
+                    copyMessagesOnce()
+                    nextMessages!![mno] = message
+                    nextChatMessages!![mno] = decoded
                 }
 
                 TYPE_TRUNC -> {
-                    val keep = event.optInt("keep", -1).coerceAtMost(fold.messages.size)
-                    if (keep >= 0 && keep < fold.messages.size) {
-                        fold.messages.subList(keep, fold.messages.size).clear()
-                        fold.chatMessages.subList(keep, fold.chatMessages.size).clear()
+                    val keep = event.optInt("keep", -1)
+                    if (keep < 0) continue
+                    val clamped = keep.coerceAtMost(nextMessages?.size ?: fold.messages.size)
+                    if (clamped < (nextMessages?.size ?: fold.messages.size)) {
+                        copyMessagesOnce()
+                        val messages = nextMessages!!
+                        val chatMessages = nextChatMessages!!
+                        messages.subList(clamped, messages.size).clear()
+                        chatMessages.subList(clamped, chatMessages.size).clear()
                     }
                 }
             }
         }
+        nextFields?.let { fold.fields = it }
+        nextMessages?.let { fold.messages = it }
+        nextChatMessages?.let { fold.chatMessages = it }
         return true
     }
 
