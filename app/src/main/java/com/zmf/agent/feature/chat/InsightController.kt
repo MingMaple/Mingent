@@ -111,7 +111,7 @@ class InsightController(
         runMemoryAction { MemoryAdmin.refresh(appContext, workspaceRoot()) }
     }
 
-    /** 检索记忆；空查询直接忽略（内核会以退出码 2 报「--query 必填」，避免一次无效往返）。 */
+    /** 检索记忆；空查询直接忽略（内核会以退出码 2 报「--query 必填」，避免一次不必要的往返）。 */
     fun searchMemory(q: String) {
         val query = q.trim()
         if (query.isEmpty()) return

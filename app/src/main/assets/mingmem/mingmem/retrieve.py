@@ -382,7 +382,7 @@ def retrieve(conn, query, scopes, limit=DEFAULT_LIMIT, include_ask=False,
     max_rrf = max(rrf.values()) if rrf else 1.0
     # 稠密加分只看名次：第 1 名拿满 DENSE_W，往后线性衰减到 0。
     # 为什么不能"只要出现在向量通道就给分"：61 条语料里向量通道会返回 51 个邻居，
-    # 人人都加分 ⇒ 相对次序不变、调权重完全无效（实测 0.35/0.7/1.0 指标一模一样）。
+    # 人人都加分 ⇒ 相对次序不变、调权重完全不起作用（实测 0.35/0.7/1.0 指标一模一样）。
     dense_bonus = {}
     for rank, (nid, _sim) in enumerate(vec[:DENSE_ADMIT_MAX], 1):
         dense_bonus[nid] = max(0.0, 1.0 - (rank - 1) / float(DENSE_ADMIT_MAX))

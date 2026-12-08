@@ -521,7 +521,7 @@ private fun buildRounds(all: List<ChatMessage>): List<TraceRound> {
  * 页面一次推导出来的三张表：轮 → 时间线条目 → 概览块。
  *
  * 三者必须是同一次遍历的产物（块的 order 就是条目里的先后），所以合成一个对象整体缓存；
- * 拆成三个 remember 会各自失效、互相错位，缓存反而成了问题的来源。
+ * 拆分为三个 remember 会各自失效、互相错位，缓存反而成了问题的来源。
  */
 private class TraceModel(
     val rounds: List<TraceRound>,
@@ -1211,7 +1211,7 @@ private fun TraceOverview(
     // 拖动中的草稿边界；非 null = 手指还按在概览上
     var draft by remember { mutableStateOf<SelectionDraft?>(null) }
     // 贴边自动平移的按帧协程挂在这个 scope 上：awaitEachGesture 是受限挂起上下文，
-    // 在里面再开 coroutineScope 会连带把 awaitPointerEvent 变成非法调用
+    // 在里面再开 coroutineScope 会连带把 awaitPointerEvent 变成不在允许范围的调用
     val dragScope = rememberCoroutineScope()
     // 概览里该亮着的块：拖动中先跟着草稿走，松手后才把集合下发给时间线
     val activeKeys = draft?.let { keysIn(geo, events, it.startX, it.endX) } ?: selection

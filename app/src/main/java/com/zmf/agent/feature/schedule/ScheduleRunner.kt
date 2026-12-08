@@ -30,7 +30,6 @@ import com.zmf.agent.core.fs.PathGate
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.model.ChatMessage
 import com.zmf.agent.core.model.SessionPreference
-import com.zmf.agent.core.prefs.TtsPrefs
 import com.zmf.agent.core.model.ORIGIN_PEER
 import com.zmf.agent.core.model.ORIGIN_SCHEDULE
 import com.zmf.agent.core.model.ProducedArtifact
@@ -126,12 +125,6 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
     private const val CATCH_UP_MS = 6 * 60 * 60 * 1000L
 
     /**
-     * 迟到多久算「本机在推迟这类闹钟」：超过即把该任务升级为闹钟式排期。
-     * 真机上 `setExactAndAllowWhileIdle` 熄屏后会被推迟到数天之后，而正常窗口只有几十秒。
-     */
-    private const val LATE_ESCALATE_MS = 90_000L
-
-    /**
      * 两次尝试之间的等待。
      *
      * 闹钟把设备从待机唤醒时，网络往往尚未就绪：立即重试会以同一原因再失败一次，
@@ -185,31 +178,71 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
             return
         }
         // 平台排期由 capability 的窄口负责：此处只决定「用精确还是非精确」。
-        // 默认用 setExactAndAllowWhileIdle（无副作用）。个别 ROM 会把这类闹钟推迟到数天之后，
-        // 任务被推迟过一次（clockAlarm）即改用 setAlarmClock：系统不会推迟，代价是状态栏闹钟图标。
-        // Android 12 及以上先检查「闹钟与提醒」权限：未授权时直接用非精确闹钟。
+        // 一律用 setAlarmClock：本机实测 setExactAndAllowWhileIdle 会被标成 exactAllowReason=compat，
+        // 窗口从 9 分钟涨到 1 小时，「精确」名不副实；闹钟式不受该降级影响，代价是状态栏闹钟图标。
+        // Android 12 及以上先检查「闹钟与提醒」权限：未授权时只能用非精确闹钟。
         val pi = pendingIntent(app, task.id)
+        // 记录实际走到哪条排期路径：事后区分「排上了但被系统丢弃」与「根本没排上」
+        val path: String
         if (AndroidPermissions.exactAlarmAllowed(app)) {
-            val exact = runCatching { PlatformAlarms.setExact(app, task.nextAt, pi, task.clockAlarm) }
+            val exact = runCatching { PlatformAlarms.setExact(app, task.nextAt, pi) }
             // 个别机型即使自检通过也会抛出 SecurityException：退回非精确闹钟，
             // 可能延迟数分钟，但必须保证任务最终执行
             exact.exceptionOrNull()?.let { FileLog.log(TAG, "闹钟排不上（" + it + "），改用非精确") }
             if (exact.getOrNull() != true) {
+                FileLog.log(TAG, "闹钟式排期未写入，改用非精确")
                 runCatching { PlatformAlarms.setInexact(app, task.nextAt, pi) }
                     .onFailure { FileLog.log(TAG, "闹钟排不上：" + it) }
+                path = "非精确"
+            } else {
+                path = "闹钟式"
             }
         } else {
             FileLog.log(TAG, "未获精确闹钟授权，改用非精确闹钟")
             runCatching { PlatformAlarms.setInexact(app, task.nextAt, pi) }
                 .onFailure { FileLog.log(TAG, "闹钟排不上：" + it) }
+            path = "非精确"
         }
-        FileLog.log(TAG, "排期「" + task.title + "」at=" + timeText(task.nextAt))
+        FileLog.log(TAG, "排期「" + task.title + "」at=" + timeText(task.nextAt) + "（" + path + "）")
     }
 
     /** 取消一条任务的闹钟（任务删除或停用时调用）。 */
     fun cancel(context: Context, taskId: String) {
         val app = context.applicationContext
         PlatformAlarms.cancel(app, pendingIntent(app, taskId))
+    }
+
+    /**
+     * 按表把已启用任务的闹钟再设一遍（幂等），用于补上丢失的闹钟。
+     *
+     * 只在两种时机调用：闹钟把进程唤醒时、用户打开界面时。本项目不设独立巡检闹钟：
+     * 定时任务之外的唤醒不在用户预期内，也会额外占用手机性能。
+     *
+     * 没有公开接口能查询「某个 PendingIntent 的闹钟是否还在」，因此这里不查询、直接重设：
+     * 同一 PendingIntent 再次设置会覆盖原闹钟，结果等价于刷新一次。
+     * 已过期（nextAt 不在未来）的任务不在此处理，交由 [rescheduleAll] 的补跑与推进逻辑决定，
+     * 否则会在唤醒后立刻再触发一轮。
+     */
+    fun selfCheck(context: Context, excludeId: String? = null) {
+        val app = context.applicationContext
+        val now = System.currentTimeMillis()
+        var armed = 0
+        var stale = 0
+        for (task in ScheduleStore.load(app)) {
+            if (!task.enabled) continue
+            if (excludeId != null && task.id == excludeId) continue
+            if (task.nextAt <= now) {
+                stale++
+                continue
+            }
+            schedule(app, task)
+            armed++
+        }
+        FileLog.log(
+            TAG,
+            "排期自检：重排 " + armed + " 条，跳过已过期 " + stale + " 条" +
+                (if (excludeId != null) "，当前任务由执行体排期" else "")
+        )
     }
 
     /**
@@ -270,8 +303,17 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
         // 由闹钟冷启动的进程没有界面，ChatViewModel 不会初始化日志：
         // 此处先绑定，否则整轮执行不留任何痕迹，事后无法判断「没触发」还是「触发后失败」
         FileLog.init(app)
-        AgentForegroundService.start(app)
+        FileLog.log(TAG, "闹钟到点：" + taskId)
+        // 被闹钟唤醒是仅有的两个能检修排期的时机之一（另一个是用户打开界面）。
+        // 这里按当前 nextAt 把其余已启用任务的闹钟幂等重排，顺带补上丢失的闹钟；
+        // 本任务的下一次由 runOnce 认领时排，若这里先推进 nextAt，runOnce 会误判「未到触发时刻」。
+        runCatching { selfCheck(app, excludeId = taskId) }
+            .onFailure { FileLog.log(TAG, "排期自检异常：" + it) }
+        // 前台服务只用于提高进程优先级：启动失败时仍要继续执行，否则整轮静默丢失
+        runCatching { AgentForegroundService.start(app) }
+            .onFailure { FileLog.log(TAG, "前台服务启动失败：" + it + "，改为普通后台执行") }
         val lock = PlatformAlarms.keepAwake(app, WAKE_LOCK_TIMEOUT_MS)
+        if (lock == null) FileLog.log(TAG, "未取得唤醒锁，继续在后台执行")
         PlatformAlarms.scope.launch {
             if (!running.add(taskId)) {
                 FileLog.log(TAG, "任务正在执行，忽略重复触发：" + taskId)
@@ -331,15 +373,8 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
         }
 
         val now = System.currentTimeMillis()
-        // 迟到判定要在写回之前完成：本轮若被推迟过，下一次排期就要换用闹钟式排期
+        // 迟到时长只用于记日志：本机闹钟式排期不会被窗口化，迟到说明设备在休眠或被执行阻塞
         val lateMillis = if (task.nextAt > 0L) now - task.nextAt else 0L
-        val escalate = lateMillis >= LATE_ESCALATE_MS && !task.clockAlarm
-        if (escalate) {
-            FileLog.log(
-                TAG,
-                "「" + task.title + "」比计划晚 " + (lateMillis / 1000) + " 秒，改用闹钟式排期"
-            )
-        }
         val computed = ScheduleStore.nextAfter(task, now)
         // 目标会话先解析：首次触发会新建会话，新的 targetSessionId 必须与「已触发」一起写入。
         // 若先写触发、再用旧快照补写 targetSessionId，后一次写盘会把 nextAt / lastRunAt 一并退回旧值，
@@ -355,12 +390,13 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
             lastRunAt = now,
             enabled = keepRunning,
             nextAt = if (keepRunning) computed else 0L,
-            clockAlarm = task.clockAlarm || escalate
+            // 一律闹钟式排期，字段保留只为兼容旧数据与界面展示
+            clockAlarm = true
         )
         ScheduleStore.upsert(app, fired)
         if (keepRunning) schedule(app, fired) else cancel(app, taskId)
         val startedAt = System.currentTimeMillis()
-        // 系统会将精确闹钟降级为窗口闹钟，延迟无法避免；记录一行以便区分「闹钟延迟」与「上一轮执行过久」
+        // 闹钟式排期不会被窗口化，迟到说明设备休眠或上一轮执行过久；记一行以便区分这两种情况
         if (lateMillis >= 5_000L) {
             FileLog.log(TAG, "「" + task.title + "」比计划晚 " + (lateMillis / 1000) + " 秒触发")
         }
@@ -392,12 +428,16 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
             // 中途进程被杀时至少留下「问过什么」，不会连提问一起丢。
             // programmatic = true 表示 App 代发：高危操作不认它为授权；
             // origin = schedule 让统计仍把它当作一轮任务计入（唤醒来源不同而已）。
-            appendPrompt(app, session, task)
+            //
+            // 朗读口径：与聊天页同一个入口（TtsPromptInjection.resolve），判在追加**之前**——
+            // 提示要随这条提问一起落盘，否则状态记成「已注入」而正文里没有，旧实现曾在此出错。
+            val tts = TtsPromptInjection.resolve(app, session.id, session.messages.size)
+            appendPrompt(app, session, task, tts.text, tts.kind)
             // 与普通任务同口径：提问落盘即记一轮（失败也记，和聊天页一样）
             UsageLedger.recordRound(app)
             ChatBridge.notifySessionsChanged()
             for (attempt in 1..MAX_ATTEMPTS) {
-                val outcome = runCatching { runRound(app, session, task) }.getOrElse {
+                val outcome = runCatching { runRound(app, session, task, tts) }.getOrElse {
                     RoundResult("", "执行异常：" + (it.message ?: it.javaClass.simpleName))
                 }
                 content = outcome.content
@@ -454,8 +494,13 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
      * [session] 必须为本轮提问落盘**之前**的快照：提问由 [runTurn] 交给 AgentLoop 追加，
      * 若快照已含该句，模型会看到同一句话出现两次。
      */
-    private suspend fun runRound(app: Context, session: ChatSession, task: ScheduleTask): RoundResult =
-        runTurn(app, session, task.prompt, task.workspaceId)
+    private suspend fun runRound(
+        app: Context,
+        session: ChatSession,
+        task: ScheduleTask,
+        tts: TtsPromptInjection.Decision
+    ): RoundResult =
+        runTurn(app, session, task.prompt, task.workspaceId, tts)
 
     /**
      * 后台回合的公共执行体：定时任务与 peer 投递共用，避免两处各写一份 AgentLoop 调用。
@@ -467,7 +512,8 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
         app: Context,
         session: ChatSession,
         userText: String,
-        workspaceId: String?
+        workspaceId: String?,
+        tts: TtsPromptInjection.Decision
     ): RoundResult {
         // 权限取目标会话的快照，缺失时退回全局默认：任务在后台执行，用户无法当场切档
         val permission = permissionLevelOfWire(session.permissionPreset) ?: PermissionStore.load(app)
@@ -540,21 +586,6 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
         val effort = session.reasoningEffort.takeIf { it.isNotBlank() }
             ?: ApiConfig.loadThinkingEffort(app)
         val thinking = effort != SessionPreference.EFFORT_OFF
-        // 朗读提示与聊天页同一状态机：后台投递也是会话的一轮，答复同样可能被朗读。
-        // opener 由循环代为追加，判定产生的文本经 ttsNoticeOnUserText 写进该条消息并随消息持久化；
-        // 判定此刻才落盘，本轮没跑起来（获取占用失败等）就不消耗恢复语。
-        // 退场重挂与聊天页同口径：最后一次开启语已被摘要覆盖时重新写入一次。
-        val summaryCovered = session.summaryUpTo in 1..messages.size
-        val lastNoticeIdx = messages.indexOfLast { it.ttsNotice.isNotEmpty() }
-        val ttsDecision = TtsPromptInjection.decide(
-            switchOn = TtsPrefs.loadEnabled(app),
-            state = session.ttsPromptState,
-            rearmNeeded = summaryCovered && lastNoticeIdx in 0 until session.summaryUpTo
-        )
-        if (ttsDecision.newState != session.ttsPromptState) {
-            SessionStore.setTtsPromptState(app, session.id, ttsDecision.newState)
-            FileLog.log(TAG, "朗读提示状态 " + session.ttsPromptState + " → " + ttsDecision.newState)
-        }
         val rounds = loop.run(
             messages = messages,
             // messages 是本轮开始前的快照，不含刚落盘的提问：这里由循环追加，避免同句出现两次。
@@ -575,7 +606,9 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
             // 后台无人值守：达到工具轮数上限时以空工具表收尾，保证本轮仍有正文
             unattended = true,
             // 语音朗读提示：与聊天页同一份文案与状态机，随 opener 持久化
-            ttsNoticeOnUserText = ttsDecision.text
+            // 朗读口径：与本轮提问一起落盘，请求里紧随该条展开成 system
+            ttsNoticeOnUserText = tts.text,
+            ttsNoticeKindOnUserText = tts.kind
         )
         // 时间账按「这次执行」记一次：与聊天页一样，失败的那一轮也要留下已消耗的等待与生成时间
         UsageLedger.recordTiming(
@@ -1060,7 +1093,13 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
                     FileLog.log(TAG, "peer 回合未执行：目标会话已删除：" + session.id)
                 } else {
                     val outcome = runCatching {
-                        runTurn(app, session, prompt, session.workspaceId)
+                        runTurn(
+                            app,
+                            session,
+                            prompt,
+                            session.workspaceId,
+                            TtsPromptInjection.Decision(null, "", session.ttsPromptState, session.ttsPromptAt)
+                        )
                     }.getOrElse {
                         RoundResult("", "执行异常：" + (it.message ?: it.javaClass.simpleName))
                     }
@@ -1136,12 +1175,20 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
      * 因此定时任务在无人值守时不会获得高危授权。
      * origin = schedule：统计口径仍按「正常任务」计一轮，唤醒来源不影响轮次。
      */
-    private fun appendPrompt(app: Context, session: ChatSession, task: ScheduleTask) {
+    private fun appendPrompt(
+        app: Context,
+        session: ChatSession,
+        task: ScheduleTask,
+        ttsNotice: String?,
+        ttsNoticeKind: String
+    ) {
         val prompt = ChatMessage(
             role = "user",
             content = task.prompt,
             programmatic = true,
-            origin = ORIGIN_SCHEDULE
+            origin = ORIGIN_SCHEDULE,
+            ttsNotice = ttsNotice.orEmpty(),
+            ttsNoticeKind = if (ttsNotice.isNullOrEmpty()) "" else ttsNoticeKind
         )
         if (SessionStore.appendMessages(app, session.id, listOf(prompt))) return
         // 开跑前目标会话被删除：把提问写进新会话，后续答复才有地方落

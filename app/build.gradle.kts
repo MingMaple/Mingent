@@ -40,7 +40,7 @@ android {
         targetSdk = 28
         // 版本规则（2026-10-26 定）：首位/中位由用户定（助手可推荐），末位由助手按改动程度自行 +1；
         // 每次打包 versionCode 必须 +1（跨 versionName 也不重置），否则系统会拒绝以低版本覆盖安装
-        versionCode = 436
+        versionCode = 466
         versionName = "1.3.10"
     }
 

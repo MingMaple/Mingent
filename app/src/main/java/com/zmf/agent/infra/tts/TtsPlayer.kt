@@ -152,7 +152,7 @@ class TtsPlayer {
         abandonFocus()
     }
 
-    /** 当前播放位置（毫秒）；没有播放器或状态非法时返回 0。 */
+    /** 当前播放位置（毫秒）；没有播放器或状态不在允许范围时返回 0。 */
     @get:MainThread
     val positionMs: Int
         get() = runCatching { player?.currentPosition ?: 0 }.getOrDefault(0)

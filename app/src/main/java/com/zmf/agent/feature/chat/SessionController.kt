@@ -13,6 +13,7 @@ import com.zmf.agent.capability.storage.StorageReclaimer
 import com.zmf.agent.capability.subagent.SubAgentRegistry
 import com.zmf.agent.capability.tools.shell.support.SessionCwd
 import com.zmf.agent.capability.tools.session.support.SessionRecords
+import com.zmf.agent.core.AppPaths
 import com.zmf.agent.core.fs.PathGate
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.prefs.UiStateStore
@@ -27,6 +28,7 @@ import com.zmf.agent.core.store.PlanStore
 import com.zmf.agent.core.store.TodoStore
 import com.zmf.agent.core.store.SessionBusy
 import com.zmf.agent.core.store.SessionLog
+import com.zmf.agent.core.store.SessionPaging
 import com.zmf.agent.core.store.SessionStore
 import com.zmf.agent.core.store.Storage
 import com.zmf.agent.core.store.StorageKind
@@ -79,6 +81,16 @@ class SessionController(
     private val messagesOf: (String) -> SnapshotStateList<ChatMessage>,
     /** 已载入内存的那些会话及其正文（落盘时折回各自的会话记录）。 */
     private val loadedMessages: () -> Map<String, SnapshotStateList<ChatMessage>>,
+    /** 窗口第一条消息的绝对序号；全量载入时为 0。 */
+    private val startOrdinalOf: (String) -> Int,
+    /** 全会话条数（含未载入）。写盘与判定一律用它，不用 `messages.size`。 */
+    private val totalOf: (String) -> Int,
+    /** 取 `[from, to)` 的正文；null = 补读失败（调用方必须中止，不得只写窗口）。 */
+    private val materialize: (String, Int, Int) -> List<ChatMessage>?,
+    /** 用显式窗口快照拼正文（IO 线程安全）：主线程取快照，IO 线程补读盘上头部。 */
+    private val materializeFrom: (String, List<ChatMessage>, Int, Int, Int, Int) -> List<ChatMessage>?,
+    /** 整体换掉某会话的窗口（打开会话 / 回滚后重载）。 */
+    private val putWindow: (String, List<ChatMessage>, Int, Int) -> Unit,
     /** 正在生成的那一轮所属会话；空闲时为 null。 */
     /** 这条会话是否正在跑回合（并行时代各会话各跑一个）。 */
     private val isTurnRunning: (String) -> Boolean,
@@ -102,7 +114,14 @@ class SessionController(
     /** 新建会话时快照进会话字段的当前思考强度（`off` 表示关闭思考）。 */
     private val currentEffort: () -> String,
     /** 标题请求的用量回调（会话 id + 服务端用量）：这条请求同样计费，交给上下文层入账。 */
-    private val onTitleUsage: (String, LlmEvent.Finished) -> Unit
+    private val onTitleUsage: (String, LlmEvent.Finished) -> Unit,
+    /**
+     * 记下某会话的全文件轮数（索引口径，0 = 未知）。
+     *
+     * 打开会话时顺手带出来给状态行：会话字段是「回合收尾 +1」累计的，回合在收尾前被杀就漏记，
+     * 而窗口计数只覆盖已载入的尾部——分页之后必须有一个全文件口径兜住。
+     */
+    private val noteRoundTotal: (String, Int) -> Unit
 ) {
 
     /** 全部会话，按 updatedAt 降序（第一个就是最近用过的）；侧边栏直接用。 */
@@ -150,6 +169,12 @@ class SessionController(
      * 现在状态先改、界面先动，写盘挪到 IO；连点排进来的多拍只保留最新一拍（旧快照是它的子集）。
      */
     private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** 首屏回合对齐向前探多少条（与「加载更早」的 12 条探针同量级，略宽）。 */
+    private val TURN_ALIGN_PROBE = 20
+
+    /** 整表重载是否在跑：回前台、切会话、通知返回可能连着触发，重复跑等于重复解压全部会话。 */
+    private var reloadInFlight = false
 
     /** 每条会话正在进行的模型标题任务；同一会话开始新任务前先取消旧的（对应 DSH 的 supersede）。 */
     private val titleJobs = HashMap<String, Job>()
@@ -271,12 +296,45 @@ class SessionController(
             // 它没有归属（老数据 → 未分类）时退回列表第一个，保证当前工作区始终是合法 id
             currentWorkspaceId = latest.workspaceId ?: workspaces.firstOrNull()?.id
             // 当前会话的正文从它自己的事件流读回（D1 懒加载：索引条目里没有正文）
-            val latestMessages = withContext(Dispatchers.IO) {
-                runCatching { SessionStore.loadOne(appContext, latest.id)?.messages }
-                    .getOrDefault(latest.messages)
+            //
+            // 冷启动也必须走分页：整份读入后再 clear+addAll 会绕过 putWindow，窗口起点恒为 0、
+            // 总量与窗口等长，`canLoadEarlier` 永远 false——同一条会话再也分不出页，折叠行没有
+            // 出现的机会（2026-11-26 10:0x 真机确认：76 条会话冷启动后无「按需加载」行）。
+            val file = File(AppPaths.sessionsDir(appContext), latest.id + ".jsonl")
+            val loaded = withContext(Dispatchers.IO) {
+                // 首屏与抽屉打开同口径：切点落在回合起点（user 消息）上，否则冷启动会以
+                // 一段「没有提问的回答」开页（见 [alignPageToTurn]）。
+                val p = runCatching { SessionPaging.readTail(file) }.getOrNull()
+                    ?.let { alignPageToTurn(file, it) }
+                // 索引里的全文件轮数：与这一页同一次同步，顺手带出来给状态行补窗口外的轮次
+                p to SessionPaging.roundTotal(file)
             }
-            messages.clear()
-            messages.addAll(latestMessages.orEmpty())
+            val page = loaded.first
+            noteRoundTotal(latest.id, loaded.second)
+            if (page != null && page.messages.isNotEmpty()) {
+                putWindow(latest.id, page.messages, page.startOrdinal, page.totalMessages)
+                FileLog.log(
+                    "session",
+                    "预热当前会话尾部：" + page.messages.size + " / " + page.totalMessages +
+                        " 条（自 " + page.startOrdinal + " 起）",
+                    sessionId = latest.id
+                )
+            } else {
+                // 索引不可用、文件缺失或旧格式：退回整份读取，但**必须显式写窗口**——
+                // 直接 clear+addAll 等于把起点写丢，之后所有「有没有更早」的判断都会失败。
+                val full = withContext(Dispatchers.IO) {
+                    runCatching { SessionStore.loadOne(appContext, latest.id)?.messages }
+                        .getOrDefault(latest.messages)
+                }.orEmpty()
+                putWindow(latest.id, full, 0, full.size)
+                // 整份载入即全量：轮数直接数，不再走索引
+                noteRoundTotal(latest.id, full.count { it.countsAsRound })
+                FileLog.log(
+                    "session",
+                    "当前会话正文整份读回（分页不可用）：" + full.size + " 条",
+                    sessionId = latest.id
+                )
+            }
             draftPort?.restore(latest.id)
         }
     }
@@ -402,30 +460,80 @@ class SessionController(
         FileLog.log("session", "切到会话 " + target.id + "（" + messages.size + " 条消息）")
     }
 
+    /**
+     * 把一页的起点退到该页之前最近的一条 user 消息（回合起点）。
+     *
+     * 只往前探 [TURN_ALIGN_PROBE] 条：整段都是助手/工具消息（罕见）时维持原切点，
+     * 不为了对齐把首屏撑成一个巨大的窗口。
+     */
+    private fun alignPageToTurn(file: File, page: SessionPaging.Page): SessionPaging.Page {
+        if (page.startOrdinal <= 0) return page
+        if (page.messages.firstOrNull()?.role == "user") return page
+        val probeFrom = (page.startOrdinal - TURN_ALIGN_PROBE).coerceAtLeast(0)
+        val probe = SessionPaging.readRange(file, probeFrom, page.startOrdinal) ?: return page
+        var aligned = -1
+        for (i in probe.messages.indices.reversed()) {
+            if (probe.messages[i].role == "user") {
+                aligned = probeFrom + i
+                break
+            }
+        }
+        if (aligned < 0 || aligned >= page.startOrdinal) return page
+        val extra = SessionPaging.readRange(file, aligned, page.startOrdinal) ?: return page
+        return SessionPaging.Page(
+            extra.messages + page.messages,
+            aligned,
+            page.totalMessages,
+            aligned > 0
+        )
+    }
+
     /** 把某条会话设为当前会话：消息、选中工作区、累计、待办与草稿一并切换。 */
     private fun open(target: ChatSession) {
         currentSessionId = target.id
         persistOpenedSession(target.id)
         // 会话可能属于其他工作区（UI 直接点击某分组中的会话）：选中态随之切换，避免两处不一致
         currentWorkspaceId = target.workspaceId
-        // 内存里那一份是正文的唯一真相：只有第一次打开（这份还是空的）时才用记录填一次。
+        // 内存里那一份是正文的唯一真相：只有第一次打开（这份还是空的）时才从盘上解一页。
         // 不能无条件 clear+addAll：生成中的回合可能正在向这份列表追加，清掉即等于丢失这些回合
         val list = messagesOf(target.id)
-        if (list.isEmpty() && target.messages.isNotEmpty()) {
-            list.addAll(target.messages)
-        } else if (list.isEmpty() && !isTurnRunning(target.id)) {
-            // D1 懒加载：预热尚未完成时记录里也没有正文，从该会话的事件流现读（IO）。
-            // 读到后直接填进这份列表：Compose 观察的就是它，晚几毫秒出现正文没有副作用
+        if (list.isEmpty() && !isTurnRunning(target.id)) {
+            // 按需加载：先分页解尾部一页，读不到才退回记录自带正文——与 loadInitial 的预热同形。
+            // 顺序不能反：清空过的会话会把整份正文写回记录，先看记录就必然走成全量窗口（起点 0、
+            // 无折叠行），于是同一条会话冷启动有折叠行、进程内从抽屉打开却没有（2026-11-26 判缺陷）。
+            // 读到的页直接换进窗口：Compose 观察的就是那份列表，晚几毫秒出现正文没有副作用
             scope.launch {
-                val disk = withContext(Dispatchers.IO) {
-                    runCatching { SessionStore.loadOne(appContext, target.id)?.messages }.getOrNull()
+                val file = File(AppPaths.sessionsDir(appContext), target.id + ".jsonl")
+                val loaded = withContext(Dispatchers.IO) {
+                    val raw = runCatching { SessionPaging.readTail(file) }.getOrNull()
+                    // 首屏与 DSH 同口径：切点落在回合起点（user 消息）上。
+                    // 帧边界只保证「至少 50 条」，可能把某轮的助手/工具消息切在页首，
+                    // 于是首屏第一行是一段没有提问的回答——观感与语义都不对。
+                    // 顺带取出索引的全文件轮数：状态行要靠它补上窗口外那几轮
+                    (raw?.let { alignPageToTurn(file, it) }) to SessionPaging.roundTotal(file)
                 }
-                // 读取期间回合开跑或预热已折入正文时让位：内存里那份才是唯一真相
-                if (disk != null && list.isEmpty() && !isTurnRunning(target.id)) {
-                    list.addAll(disk)
-                    resetStats()
-                    FileLog.log("session", "懒加载会话正文：" + target.id + "，" + disk.size + " 条")
+                val page = loaded.first
+                noteRoundTotal(target.id, loaded.second)
+                // 读取期间回合开跑或已折入正文时让位：内存里那份才是唯一真相
+                if (!list.isEmpty() || isTurnRunning(target.id)) return@launch
+                if (page != null && page.messages.isNotEmpty()) {
+                    putWindow(target.id, page.messages, page.startOrdinal, page.totalMessages)
+                    FileLog.log(
+                        "session",
+                        "按需加载会话尾部（抽屉打开）：" + target.id + "，" + page.messages.size +
+                            " / " + page.totalMessages + " 条（自 " + page.startOrdinal + " 起）"
+                    )
+                } else if (target.messages.isNotEmpty()) {
+                    // 文件缺失、索引不可用或旧格式：退回记录自带正文，但**必须显式写窗口**——
+                    // 起点一丢，之后「有没有更早」的判断就全失效，同一条会话再也分不出页
+                    putWindow(target.id, target.messages, 0, target.messages.size)
+                    noteRoundTotal(target.id, target.messages.count { it.countsAsRound })
+                    FileLog.log(
+                        "session",
+                        "打开会话退回记录正文：" + target.id + "，" + target.messages.size + " 条"
+                    )
                 }
+                // 两者都没有：保持空窗口，不写
             }
         }
         clearToolOutcomes()
@@ -1017,7 +1125,11 @@ class SessionController(
             FileLog.log("session", "后台回合占用中，跳过截断落盘：" + id)
             return
         }
-        val snapshot = messagesOf(id).toList()
+        // 截断是破坏性动作：必须先拿到全量正文，补读失败就放弃本次截断（保持原状）
+        val snapshot = materialize(id, 0, totalOf(id)) ?: run {
+            FileLog.log("session", "截断落盘中止：补读全量正文失败（" + id + "）")
+            return
+        }
         val record = recordWithSnapshot(id, snapshot) ?: return
         persistScope.launch {
             runCatching { SessionStore.saveAuthoritative(appContext, record) }
@@ -1035,12 +1147,21 @@ class SessionController(
             FileLog.log("session", "后台回合占用中，跳过界面落盘：" + id)
             return
         }
-        val snapshot = override ?: messagesOf(id).toList()
-        val record = recordWithSnapshot(id, snapshot) ?: return
+        // 主线程只做一次列表快照（读 Compose 状态必须在主线程）；补读盘上头部是解压操作，
+        // 放到 IO——切会话时这里每次都会跑，留在主线程就是那几百毫秒的掉帧。
+        val window = messagesOf(id).toList()
+        val start = startOrdinalOf(id)
+        val total = totalOf(id)
         // D1：正文回写以本会话为单位直接落盘。普通路径一律**不截断**（save）：磁盘更长时
         // 保留后台写入的尾部，与「界面与后台不互相覆盖」的口径一致；截断只由 persistAfterCut 发起。
         // 实际写盘在 IO；事件为空时 upsert 不产生任何写入
         persistScope.launch {
+            val snapshot = override ?: materializeFrom(id, window, start, total, 0, total) ?: run {
+                FileLog.log("session", "会话落盘中止：补读全量正文失败（" + id + "）")
+                return@launch
+            }
+            val record = withContext(Dispatchers.Main) { recordWithSnapshot(id, snapshot) }
+                ?: return@launch
             runCatching { SessionStore.save(appContext, listOf(durableRecord(record))) }
                 .onFailure { FileLog.log("session", "会话落盘失败：" + (it.message ?: it.javaClass.simpleName)) }
         }
@@ -1148,7 +1269,12 @@ class SessionController(
         // 检查点属于「正在生成的那一轮」：并行时用户可能已经在看别的会话，不能拿当前会话的正文去写
         val active = sessionId
         if (active.isEmpty()) return
-        val durable = checkpointMessages(messagesOf(active))
+        // 检查点要写整份正文：窗口只含尾部时必须先补读，失败则本次不写（不写半份）
+        val full = materialize(active, 0, totalOf(active)) ?: run {
+            FileLog.log("session", "检查点写盘中止：补读全量正文失败（" + active + "）")
+            return
+        }
+        val durable = checkpointMessages(full)
         // 快照只属于这条会话：先写它，再把其余在跑的会话与当前会话各落一次
         persistSession(active, durable)
         persistCurrent()
@@ -1202,6 +1328,9 @@ class SessionController(
             val list = loaded[session.id] ?: return@map session
             // 空列表不折：可能是「刚建还没填」的那份，用空内容覆盖记录会把正文抹掉
             if (list.isEmpty() || list == session.messages) return@map session
+            // 窗口不完整（只载入了尾部）时绝不折：记录里要的是全量正文，
+            // 把尾部当正文折回去，下一次 saveAuthoritative 会把早期内容整段截掉
+            if (startOrdinalOf(session.id) > 0 || totalOf(session.id) > list.size) return@map session
             changed = true
             session.copy(messages = list.toList())
         }
@@ -1242,23 +1371,36 @@ class SessionController(
      * 依赖正文的消费者（总账回填、附件引用统计、洞察统计）从此读到全量数据，
      * 与旧版「启动即全量在内存」的语义对齐——只是把解压挪出了首屏关键路径。
      */
+    /**
+     * 启动预热：**只准备当前会话的尾部一页**，不再把所有会话正文折回内存。
+     *
+     * 为什么改：旧实现调 `SessionStore.load` 全表读取，会话越多、每会话越长，冷启动越慢，
+     * 且内存里同时驻留所有会话的全文。现在每个会话在被打开时才按需读尾部，
+     * 其余会话只保留索引里的元数据（标题、条数、用量）。
+     */
     suspend fun warmUpSessions() {
         if (persistenceBlocked()) return
-        val full = withContext(Dispatchers.IO) {
-            runCatching { SessionStore.load(appContext) }.getOrDefault(emptyList())
+        val id = currentSessionId
+        if (id.isEmpty() || messagesOf(id).isNotEmpty() || isTurnRunning(id)) return
+        val file = File(AppPaths.sessionsDir(appContext), id + ".jsonl")
+        val loaded = withContext(Dispatchers.IO) {
+            // 与冷启动预热、抽屉打开同口径：切点退到回合起点，首行必须是提问
+            val p = runCatching { SessionPaging.readTail(file) }.getOrNull()
+                ?.let { alignPageToTurn(file, it) }
+            p to SessionPaging.roundTotal(file)
         }
-        if (full.isEmpty()) return
-        val loaded = loadedMessages()
-        sessions = sessions.map { record ->
-            val disk = full.firstOrNull { it.id == record.id } ?: return@map record
-            val memory = loaded[record.id]
-            if (record.messages.isNotEmpty() || (memory != null && memory.isNotEmpty())) {
-                record
-            } else {
-                record.copy(messages = disk.messages)
-            }
+        val page = loaded.first
+        noteRoundTotal(id, loaded.second)
+        if (page == null) return
+        if (messagesOf(id).isEmpty() && !isTurnRunning(id)) {
+            putWindow(id, page.messages, page.startOrdinal, page.totalMessages)
+            resetStats()
+            FileLog.log(
+                "session",
+                "预热当前会话尾部：" + page.messages.size + " / " + page.totalMessages +
+                    " 条（自 " + page.startOrdinal + " 起）"
+            )
         }
-        FileLog.log("session", "会话预热完成：" + sessions.size + " 条记录已带正文")
     }
 
     /**
@@ -1310,31 +1452,73 @@ class SessionController(
             mergeSessionSettingsFromDisk()
             return
         }
+        if (reloadInFlight) return
+        reloadInFlight = true
         persistCurrent()
         foldLoadedMessages()
-        val disk = SessionStore.load(appContext)
+        // 内存快照在主线程取；整表解压与合并在 IO——这是回前台那次掉帧的主因
+        val memory = sessions.toList()
         val id = currentSessionId
-        val mine = sessions.firstOrNull { it.id == id }
+        val memoryTotal = maxOf(totalOf(id), messagesOf(id).size)
+        persistScope.launch {
+            try {
+                // 先比索引：全都没变就直接收工，不解压任何正文（DSH 的口径：列表只读索引/投影）
+                val summaries = runCatching { SessionStore.loadSummaries(appContext) }.getOrNull()
+                if (summaries != null && summaries.size == memory.size) {
+                    val byId = memory.associateBy { it.id }
+                    val unchanged = summaries.all { summary ->
+                        val kept = byId[summary.id] ?: return@all false
+                        kept.updatedAt == summary.updatedAt &&
+                            kept.msgCount == summary.msgCount &&
+                            kept.title == summary.title &&
+                            kept.promptTokens == summary.promptTokens &&
+                            kept.completionTokens == summary.completionTokens
+                    }
+                    if (unchanged) {
+                        withContext(Dispatchers.Main) {
+                            FileLog.log("session", "回前台：盘上无变化，跳过整表解析")
+                        }
+                        return@launch
+                    }
+                }
+                val disk = runCatching { SessionStore.load(appContext) }.getOrNull() ?: return@launch
+                val merged = mergeFromDisk(disk, memory)
+                withContext(Dispatchers.Main) { applyReload(merged, id, memoryTotal) }
+            } finally {
+                reloadInFlight = false
+            }
+        }
+    }
+
+    /**
+     * 磁盘读到的会话与内存合并（纯函数，在 IO 线程跑）。
+     *
+     * 盘上内容更长且内存内容为其前缀 ⇒ 其他来源（定时任务）追加过，以磁盘为准；
+     * 否则仍以内存为准（用户正在编辑的那份不能被旧快照顶掉）。
+     */
+    private fun mergeFromDisk(disk: List<ChatSession>, memory: List<ChatSession>): List<ChatSession> {
         val merged = ArrayList<ChatSession>(disk.size + 1)
         for (session in disk) {
-            val memory = sessions.firstOrNull { it.id == session.id }
-            // 盘上内容更长且内存内容为其前缀 ⇒ 其他来源（定时任务）追加过，以磁盘为准；
-            // 否则仍以内存为准（用户正在编辑的那份不能被旧快照顶掉）。
-            // 前缀比较按落盘形态进行，内存里的 imageDataUrls 不参与。
-            val memoryWins = memory != null &&
-                !SessionLog.isDiskExtension(session.messages, memory.messages)
+            val inMemory = memory.firstOrNull { it.id == session.id }
+            val memoryWins = inMemory != null &&
+                !SessionLog.isDiskExtension(session.messages, inMemory.messages)
             merged.add(
                 if (memoryWins) {
-                    session.copy(messages = memory.messages, updatedAt = memory.updatedAt)
+                    session.copy(messages = inMemory.messages, updatedAt = inMemory.updatedAt)
                 } else {
                     session
                 }
             )
         }
-        if (mine != null && disk.none { it.id == id }) merged.add(mine)
+        return merged
+    }
+
+    /** 合并结果回到主线程后落地：换列表、同步已载入窗口、必要时同步当前会话的分页窗口。 */
+    private suspend fun applyReload(mergedFromDisk: List<ChatSession>, id: String, memoryTotal: Int) {
+        val merged = ArrayList(mergedFromDisk)
+        val mine = sessions.firstOrNull { it.id == id }
+        if (mine != null && mergedFromDisk.none { it.id == id }) merged.add(mine)
         sessions = merged.sortedByDescending { it.updatedAt }
-        // 已载入的其他会话同样跟随磁盘：open() 只在列表为空时用记录填充，
-        // 若只换记录不换列表，切过去仍看到后台追加之前的旧快照。
         val loaded = loadedMessages()
         for (session in merged) {
             if (session.id == id || isTurnRunning(session.id)) continue
@@ -1343,16 +1527,20 @@ class SessionController(
             list.clear()
             list.addAll(session.messages)
         }
-        // 当前会话在盘上更长（后台追加过）时，界面这份 messages 也要一起换掉：
-        // 若仅替换 sessions，正在查看的会话仍停留在旧快照上，从通知返回时即为空白。
         val refreshed = merged.firstOrNull { it.id == id }
-        val memoryCount = messagesOf(id).size
-        if (refreshed != null && refreshed.messages.size > memoryCount) {
+        if (refreshed != null && refreshed.messages.size > memoryTotal) {
+            val file = File(AppPaths.sessionsDir(appContext), id + ".jsonl")
+            val loadedPair = withContext(Dispatchers.IO) {
+                SessionPaging.readTail(file) to SessionPaging.roundTotal(file)
+            }
+            val page = loadedPair.first
             val list = messagesOf(id)
             list.clear()
-            list.addAll(refreshed.messages)
+            list.addAll(page?.messages ?: refreshed.messages)
+            putWindow(id, list.toList(), page?.startOrdinal ?: 0, page?.totalMessages ?: refreshed.messages.size)
+            noteRoundTotal(id, loadedPair.second)
             resetStats()
-            FileLog.log("session", "当前会话已同步盘上新增的 " + (refreshed.messages.size - memoryCount) + " 条")
+            FileLog.log("session", "当前会话已同步盘上新增的 " + (refreshed.messages.size - memoryTotal) + " 条")
         }
         FileLog.log("session", "从磁盘重载 " + sessions.size + " 条会话")
         // 清单与正文同源落盘：后台回合（定时任务）改了 todos.json，

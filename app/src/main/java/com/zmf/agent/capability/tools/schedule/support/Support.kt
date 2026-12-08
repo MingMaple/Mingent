@@ -21,7 +21,7 @@ import java.util.Locale
 /** 间隔上限：7 天，与定时任务域的约束一致。 */
 internal const val MAX_EVERY_MINUTES = 7 * 24 * 60
 
-/** 解析「时:分」形式的时刻；格式或取值范围非法时返回 null。 */
+/** 解析「时:分」形式的时刻；格式或取值不在允许范围时返回 null。 */
 internal fun parseMinuteOfDay(raw: String): Pair<Int, Int>? {
     val parts = raw.trim().split(":")
     if (parts.size != 2) return null

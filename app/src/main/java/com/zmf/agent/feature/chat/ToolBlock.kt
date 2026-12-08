@@ -125,7 +125,7 @@ fun ToolBlock(
      * 非空时代替「参数 / 代码 / 输出」三段，展开后只呈现这一块文字。
      *
      * 供提问条目使用：一次问答的可读正文（题面、选项、答复、状态）本身就是完整信息，
-     * 拆成「参数」与「结果」两段反而要用户在 JSON 与答案之间来回对照。
+     * 拆分为「参数」与「结果」两段反而要用户在 JSON 与答案之间来回对照。
      * 折叠行为、行高、箭头、复制入口与其他工具条目完全一致。
      */
     detailText: String? = null,
@@ -345,7 +345,7 @@ private fun buildToolCopyText(
     code: String?,
     output: String?
 ): String = buildString {
-    append("🔧 ").append(toolName)
+    append(toolName)
     if (arguments.isNotBlank()) append("\n\n参数\n").append(arguments)
     if (code != null && code.isNotBlank()) append("\n\n代码\n").append(code)
     if (output != null) append("\n\n输出\n").append(output)

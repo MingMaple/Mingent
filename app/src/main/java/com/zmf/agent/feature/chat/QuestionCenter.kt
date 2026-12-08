@@ -23,7 +23,7 @@ import kotlinx.coroutines.withContext
 /** 提问卡缺省标题：题目未给出 header 时使用。 */
 internal const val QUESTION_DEFAULT_TITLE = "需要你的选择"
 
-/** 通知正文最多列出的选项数；超出时改为一句「共 N 项，点开作答」。 */
+/** 通知正文最多列出的选项数；超出时改为一句「共 N 项，点击作答」。 */
 private const val NOTIFY_OPTION_LIMIT = 5
 
 /**
@@ -346,7 +346,7 @@ internal object QuestionCenter : AskBridge.Port {
                 append(labels.take(NOTIFY_OPTION_LIMIT).joinToString("\n") { "· " + it })
             }
             if (labels.size > NOTIFY_OPTION_LIMIT) {
-                append("\n共 ").append(labels.size).append(" 项，点开作答")
+                append("\n共 ").append(labels.size).append(" 项，点击作答")
             }
         }
         Notifier.notifyQuestion(context, QUESTION_DEFAULT_TITLE, body, request.sessionId)

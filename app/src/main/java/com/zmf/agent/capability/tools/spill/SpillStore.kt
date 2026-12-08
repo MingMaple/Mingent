@@ -49,7 +49,7 @@ object SpillStore {
         var han = 0
         var other = 0
         for (ch in text) {
-            // 代理对（emoji 等）会被拆成两个 Char，按普通字符算；估算略偏高不影响判断
+            // 代理对（emoji 等）会被拆分为两个 Char，按普通字符算；估算略偏高不影响判断
             if (isHan(ch.code)) han++ else other++
         }
         // 其他字符 4 个算一个 token，向上取整

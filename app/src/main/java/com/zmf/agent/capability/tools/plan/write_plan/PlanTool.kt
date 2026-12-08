@@ -73,7 +73,7 @@ class PlanTool : Tool {
 
         // 「缺少参数」与「显式 null」需分别报告：org.json 的 optJSONArray 无法区分这两种情况
         if (!args.has("steps") || args.isNull("steps")) {
-            return ToolResult.Error("[E_INVALID] 缺少 steps：请把计划拆成可执行步骤，一项一步放进字符串数组。")
+            return ToolResult.Error("[E_INVALID] 缺少 steps：请把计划拆分为可执行步骤，一项一步放进字符串数组。")
         }
         val array = args.optJSONArray("steps")
             ?: return ToolResult.Error(

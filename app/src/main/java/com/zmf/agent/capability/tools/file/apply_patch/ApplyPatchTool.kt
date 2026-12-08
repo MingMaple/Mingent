@@ -65,7 +65,7 @@ class ApplyPatchTool : Tool {
         }
         if (patch.toByteArray(Charsets.UTF_8).size > MAX_PATCH_BYTES) {
             return ToolResult.Error(
-                "[E_TOO_LARGE] 补丁正文超过上限 " + (MAX_PATCH_BYTES / 1024) + " KB；请拆成多批调用"
+                "[E_TOO_LARGE] 补丁正文超过上限 " + (MAX_PATCH_BYTES / 1024) + " KB；请拆分为多批调用"
             )
         }
         val dryRun = args.optBoolean("dry_run", false)
@@ -80,7 +80,7 @@ class ApplyPatchTool : Tool {
         }
         if (plan.files.size > MAX_FILES) {
             return ToolResult.Error(
-                "[E_TOO_LARGE] 单批最多 " + MAX_FILES + " 个文件，本批 " + plan.files.size + " 个；请拆成多批调用"
+                "[E_TOO_LARGE] 单批最多 " + MAX_FILES + " 个文件，本批 " + plan.files.size + " 个；请拆分为多批调用"
             )
         }
         val totalLines = plan.files.sumOf { file ->
@@ -88,7 +88,7 @@ class ApplyPatchTool : Tool {
         }
         if (totalLines > MAX_TOTAL_LINES) {
             return ToolResult.Error(
-                "[E_TOO_LARGE] 单批最多 " + MAX_TOTAL_LINES + " 行，本批 " + totalLines + " 行；请拆成多批调用"
+                "[E_TOO_LARGE] 单批最多 " + MAX_TOTAL_LINES + " 行，本批 " + totalLines + " 行；请拆分为多批调用"
             )
         }
 

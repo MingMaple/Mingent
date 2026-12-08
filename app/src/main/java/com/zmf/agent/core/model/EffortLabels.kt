@@ -10,7 +10,7 @@ package com.zmf.agent.core.model
  */
 object EffortLabels {
 
-    /** 标签：首字母大写；`off` 为界面上的关闭档；非法值回落默认档。 */
+    /** 标签：首字母大写；`off` 为界面上的关闭档；无法识别的值回落默认档。 */
     fun label(effort: String): String = when (effort.trim().lowercase()) {
         SessionPreference.EFFORT_OFF -> "Off"
         "low" -> "Low"

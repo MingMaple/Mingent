@@ -193,11 +193,13 @@ fun TtsSettingsPage(onBack: () -> Unit) {
                     }
                     TtsDivider()
                     // 「按朗读改写回复」紧接总开关：它改变的是助手怎么写，不是怎么读，
-                    // 因此不放在语速与自动朗读那一组朗读参数里
+                    // 因此不放在语速与自动朗读那一组朗读参数里。
+                    // 总开关关闭时一并禁用（灰显、不可点）：两个子开关的取值只随总开关走，
+                    // 手动点亮一个「总开关关着」的子开关，会让模型收到「回复会被朗读」而实际没有朗读。
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .saltCardRow {
+                            .saltCardRow(enabled = speakEnabled) {
                                 val next = !writeForSpeech
                                 writeForSpeech = next
                                 TtsPrefs.saveWriteForSpeech(context, next)
@@ -209,14 +211,15 @@ fun TtsSettingsPage(onBack: () -> Unit) {
                             text = "按朗读改写回复",
                             modifier = Modifier.weight(1f),
                             fontSize = 15.sp,
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (speakEnabled) 1f else 0.45f)
                         )
                         SaltSwitch(
                             checked = writeForSpeech,
                             onCheckedChange = { on ->
                                 writeForSpeech = on
                                 TtsPrefs.saveWriteForSpeech(context, on)
-                            }
+                            },
+                            enabled = speakEnabled
                         )
                     }
                     TtsDivider()
@@ -233,7 +236,7 @@ fun TtsSettingsPage(onBack: () -> Unit) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .saltCardRow {
+                            .saltCardRow(enabled = speakEnabled) {
                                 val next = !autoSpeak
                                 autoSpeak = next
                                 TtsPrefs.saveAutoSpeak(context, next)
@@ -245,14 +248,15 @@ fun TtsSettingsPage(onBack: () -> Unit) {
                             text = "自动朗读新回复",
                             modifier = Modifier.weight(1f),
                             fontSize = 15.sp,
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (speakEnabled) 1f else 0.45f)
                         )
                         SaltSwitch(
                             checked = autoSpeak,
                             onCheckedChange = { on ->
                                 autoSpeak = on
                                 TtsPrefs.saveAutoSpeak(context, on)
-                            }
+                            },
+                            enabled = speakEnabled
                         )
                     }
                 }
@@ -354,8 +358,10 @@ fun TtsSettingsPage(onBack: () -> Unit) {
                 // 卡三：说明，仅陈述事实，不承载设置项（第一段交代卡一「按朗读改写回复」的效果）
                 TtsCard {
                     Text(
-                        text = "开启「按朗读改写回复」后，助手会改用适合朗读的口语短句书写回复，" +
-                            "网址与出处集中放在末尾。关闭后回复与平常相同，朗读照常进行。",
+                        text = "开启「按朗读改写回复」后，助手会改用适合朗读的口语短句书写回复：" +
+                            "代码、表格与链接先说明用途再放到末尾，分点用口语顺序词连成段落。" +
+                            "关闭后立即恢复普通写法：列表、表格、代码块都可以正常使用；" +
+                            "关掉之后再发消息就不会再收到任何朗读相关的书写要求。",
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(horizontal = 16.dp, vertical = 14.dp),

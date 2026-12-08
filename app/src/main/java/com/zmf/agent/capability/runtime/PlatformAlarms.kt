@@ -36,22 +36,18 @@ object PlatformAlarms {
     }
 
     /**
-     * 精确排期。
+     * 排一个定时任务闹钟。
      *
-     * clockAlarm = true 时改用 setAlarmClock（系统不会推迟，代价是状态栏闹钟图标）；
-     * 否则用 setExactAndAllowWhileIdle。拿不到 AlarmManager 时返回 false。
+     * 一律用 setAlarmClock：系统不推迟，也不会按非精确窗口处理。代价是状态栏常驻闹钟图标，
+     * 用户 2026-12-08 确认接受。拿不到 AlarmManager 时返回 false。
      */
-    fun setExact(context: Context, atMillis: Long, intent: PendingIntent, clockAlarm: Boolean): Boolean {
+    fun setExact(context: Context, atMillis: Long, intent: PendingIntent): Boolean {
         val manager = context.getSystemService(Context.ALARM_SERVICE) as? AlarmManager
         if (manager == null) {
             FileLog.log(TAG, "拿不到 AlarmManager")
             return false
         }
-        if (clockAlarm) {
-            manager.setAlarmClock(AlarmManager.AlarmClockInfo(atMillis, clockShowIntent(context)), intent)
-        } else {
-            manager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, atMillis, intent)
-        }
+        manager.setAlarmClock(AlarmManager.AlarmClockInfo(atMillis, clockShowIntent(context)), intent)
         return true
     }
 

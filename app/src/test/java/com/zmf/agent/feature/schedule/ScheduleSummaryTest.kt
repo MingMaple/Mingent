@@ -33,10 +33,24 @@ class ScheduleSummaryTest {
         assertEquals(0, state.upTo)
     }
 
+    /**
+     * 分界的合法域是 `[0, 总条数]`，`== 总条数` 表示「摘要覆盖全部」——`/clear` 写的就是这个值。
+     *
+     * 旧规则把 `saved >= size` 一律判为超出范围，是为了绕开「正文已清空」的旧语义；
+     * 现在正文保留、分界后移，覆盖全部必须被承认，否则清空过的定时会话会重放整段历史。
+     */
+    @Test
+    fun boundaryCoveringEverything_isHonoured() {
+        val history = listOf(user("一"), assistant("二"))
+        val state = ScheduleRunner.scheduledSummaryState(history, "摘要", 2)
+        assertEquals("摘要", state.text)
+        assertEquals(2, state.upTo)
+    }
+
     @Test
     fun boundaryOutOfRange_isIgnored() {
         val history = listOf(user("一"), assistant("二"))
-        assertTrue(ScheduleRunner.scheduledSummaryState(history, "摘要", 2).text.isEmpty())
+        assertTrue("超出总条数应判为超出范围", ScheduleRunner.scheduledSummaryState(history, "摘要", 3).text.isEmpty())
         assertTrue(ScheduleRunner.scheduledSummaryState(history, "摘要", 0).text.isEmpty())
         assertTrue(ScheduleRunner.scheduledSummaryState(emptyList(), "摘要", 1).text.isEmpty())
     }

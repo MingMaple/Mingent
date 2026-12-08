@@ -5,6 +5,12 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.padding
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -47,6 +53,9 @@ import com.zmf.agent.uikit.markdown.FileLinkRouter
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import java.io.File
+
+/** 距顶自动预取的条目阈值：首个可见条目进入窗口顶部这么多条以内即自动补一页。 */
+private const val EARLIER_PREFETCH_TOP_ITEMS = 8
 
 /**
  * 消息流与其上的两层浮层：面板遮罩、分叉时的「瞬灭」盖板。
@@ -164,6 +173,8 @@ internal fun ColumnScope.ChatMessageList(
     // 贴底计算与 contentPadding 必须共用同一份取值，否则底部会固定留出可上滑的空区。
     val listBottomInset = if (window.compactChrome) 8.dp else 16.dp
     val listBottomInsetPx = with(density) { listBottomInset.toPx() }.toInt()
+    // 吸附允许补的最大差额：只补测不准的那几 dp，不承担「回到刚离开的位置」这种整屏位移。
+    val settleSlackPx = with(density) { 12.dp.toPx() }.toInt()
     // 提问不再挂在消息列末尾：它在输入区槽位以伴随面板形态出现（见 QuestionPanel），
     // 这张列表只负责消息本身，滚动跟随也就回到「最后一条消息」这一种目标。
     // 自动重试节点：跟随在本轮消息之后占用列表最后一格（对齐 DSH 把 model-retry 放进消息流）
@@ -248,6 +259,68 @@ internal fun ColumnScope.ChatMessageList(
         snapshotFlow { listState.isNearBottom(bottomTolerancePx) }.collect { wasAtBottom = it }
     }
 
+    // 手势优先于位置：用户往回翻过，就锁住「不吸底」，直到他自己滑回末尾。
+    //
+    // 只用 200dp 容差判「贴底」是不够的：上翻 349px 仍被判为贴底，流式回复一变高，
+    // settle 就把列表拽回底部（2026-11-28 真机：settle 执行 animateScrollBy(397)）。
+    // 容差留给键盘动画，吸附是否允许另由这道手势锁决定。
+    var userAwayFromBottom by remember(viewModel.currentSessionId) { mutableStateOf(false) }
+    // 回到末尾的判定要严：末条下沿落在视口内且距底不超过一个条目高。
+    val returnToBottomPx = with(density) { 24.dp.toPx() }.toInt()
+    // 诊断（保留）：手势抬起的时刻。吸底日志带出「距手势结束多少毫秒」，
+    // 才能把 0.6–1.5 秒的回弹拆分为「手势滑停 + 120ms 延迟 + 动画」三段。只记时间，不参与判定。
+    var gestureEndAt by remember { mutableStateOf(0L) }
+    LaunchedEffect(listState) {
+        // 只在「进入滚动的那一帧」记一行：滚动中的位置/末条高度每帧都在变，
+        // 逐帧记会把日志刷满（首版即如此，512KB 二十秒就轮转一档）。
+        var scrollingBefore = false
+        snapshotFlow {
+            val info = listState.layoutInfo
+            val tail = info.visibleItemsInfo.lastOrNull()
+            val tailGap = if (tail != null && tail.index == followIndexState.value)
+                tail.offset + tail.size - info.viewportEndOffset else Int.MAX_VALUE
+            Triple(listState.isScrollInProgress, listState.lastScrolledBackward, tailGap)
+        }.collect { (scrolling, backward, tailGap) ->
+            if (scrolling && backward) userAwayFromBottom = true
+            else if (!scrolling && tailGap <= returnToBottomPx) userAwayFromBottom = false
+            if (scrolling) {
+                // 手势开始也要记：只有「开始过」才说明事件真的到达了列表。
+                if (gestureEndAt != 0L) gestureEndAt = 0L
+                if (!scrollingBefore) {
+                    scrollingBefore = true
+                    com.zmf.agent.core.log.FileLog.log(
+                        "session",
+                        "滚动诊断 手势开始：逆向=" + backward +
+                            " 首项=" + listState.firstVisibleItemIndex +
+                            " 偏移=" + listState.firstVisibleItemScrollOffset +
+                            " 手势锁=" + userAwayFromBottom
+                    )
+                }
+                return@collect
+            }
+            scrollingBefore = false
+            gestureEndAt = android.os.SystemClock.uptimeMillis()
+            val info = listState.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()
+            val tail = info.visibleItemsInfo.lastOrNull { it.index == followIndexState.value }
+            com.zmf.agent.core.log.FileLog.log(
+                "session",
+                "滚动诊断 手势结束：逆向=" + backward +
+                    " 贴底判断=" + listState.isNearBottom(bottomTolerancePx) +
+                    " 首项=" + listState.firstVisibleItemIndex +
+                    " 偏移=" + listState.firstVisibleItemScrollOffset +
+                    " 手势锁=" + userAwayFromBottom +
+                    " 项下标=" + (last?.index ?: -1) + " 末条距底=" +
+                    (tail?.let { it.offset + it.size - info.viewportEndOffset } ?: -1) + "px"
+            )
+        }
+    }
+
+    // 诊断（保留）：跟随日志上一次记过的消息条数，用来把逐字刷新折成一条一行。
+    var followedLoggedSize by remember { mutableStateOf(-1) }
+    // 用户自己发消息 = 明确要看这一条：手势锁此时解除一次。
+    // 手势锁挡的是「后台在长、人在读历史」，不挡「我刚发的消息去哪了」。
+    var seenUserMessages by remember(viewModel.currentSessionId) { mutableStateOf(-1) }
     // 新消息 / 工具返回 / 流式正文任一变化都会让上面的键变化。仅在用户原本贴底时跟随，
     // 向上翻阅历史时不被拉回底部（此前每次工具调用都会弹回底部）。
     // 读数搬进 snapshotFlow 后，逐帧变化只驱动这一条协程，不再让消息列重组；
@@ -260,10 +333,35 @@ internal fun ColumnScope.ChatMessageList(
                 viewModel.messages.lastOrNull()?.content?.length ?: 0,
                 viewModel.messages.lastOrNull()?.reasoningContent?.length ?: 0,
                 // 重试节点的出现 / 翻次也要触发跟随，否则它可能停在视口外
-                viewModel.modelRetry?.retry ?: 0
+                viewModel.modelRetry?.retry ?: 0,
+                viewModel.messages.count { it.role == "user" }
             )
-        }.collectLatest {
+        }.collectLatest { values ->
+            val userCount = values.last()
+            if (seenUserMessages < 0) {
+                seenUserMessages = userCount
+            } else if (userCount > seenUserMessages) {
+                seenUserMessages = userCount
+                userAwayFromBottom = false
+                com.zmf.agent.core.log.FileLog.log(
+                    "session",
+                    "滚动诊断 发送解除手势锁：user 条数=" + userCount
+                )
+            }
+            // 手势锁优先：用户往回翻过就不再跟随，直到他自己滑回末尾。
+            if (userAwayFromBottom) return@collectLatest
             if (!wasAtBottom) return@collectLatest
+            // 诊断（保留）：跟随只在条数变化时记一行（流式逐字刷新不记），
+            // 否则一次回答就能刷满半份日志，把真正要看的吸底行冲掉。
+            val messageSize = viewModel.messages.size
+            if (messageSize != followedLoggedSize) {
+                followedLoggedSize = messageSize
+                com.zmf.agent.core.log.FileLog.log(
+                    "session",
+                    "滚动诊断 follow：条数=" + itemsState.value.size + "/" + messageSize +
+                        " 贴底判断=true 手势中=" + listState.isScrollInProgress
+                )
+            }
             followBottom(listState, followIndexState.value, followInsetState.value)
         }
     }
@@ -274,16 +372,128 @@ internal fun ColumnScope.ChatMessageList(
     // 跟随逻辑因此被抵消，最终停留在顶部。
     // 此处单独设置一次性锚定：无论当前位置如何，先落至最后一条并恢复「贴底」前提。
     var anchoredInitialPosition by remember(viewModel.currentSessionId) { mutableStateOf(false) }
+    // 离开会话时记下阅读位置（绝对序号 + 项内偏移），切回来再恢复。
+    //
+    // 必须记住「最后一帧非空」的那份列表：切会话时 items 会先被清空再重组，
+    // 取最新值得拿到空表，据此换算出的序号一律是 0，回位就落到会话顶部
+    // （2026-11-26 真机日志：`阅读位置保存：…项下标=15 … 项数=0`）。
+    val itemsForSave = androidx.compose.runtime.remember(viewModel.currentSessionId) {
+        androidx.compose.runtime.mutableStateOf(items)
+    }
+    // 窗口起点与列表配套留一份快照：dispose 时再去问，可能已经是新会话的起点，序号会整体平移
+    val baseForSave = androidx.compose.runtime.remember(viewModel.currentSessionId) {
+        androidx.compose.runtime.mutableStateOf(viewModel.transcriptStart(viewModel.currentSessionId))
+    }
+    androidx.compose.runtime.SideEffect {
+        if (items.isNotEmpty()) {
+            itemsForSave.value = items
+            baseForSave.value = viewModel.transcriptStart(viewModel.currentSessionId)
+        }
+    }
+    androidx.compose.runtime.DisposableEffect(viewModel.currentSessionId) {
+        val id = viewModel.currentSessionId
+        onDispose {
+            val list = itemsForSave.value
+            // 一条都没有就不写：宁可保留上一次的记录，也不要覆盖成「序号 0」把用户送回顶部
+            if (list.isEmpty()) return@onDispose
+            val position = listState.firstVisibleItemIndex
+            val base = baseForSave.value
+            val ordinal = when (val item = list.getOrNull(position)) {
+                is ChatItem.UserItem -> base + item.index
+                is ChatItem.AssistantItem -> base + item.indices.first()
+                // 折叠行代表「窗口首条」
+                is ChatItem.LoadEarlier -> base
+                null -> base
+            }
+            SessionScrollMemory.save(id, ordinal, listState.firstVisibleItemScrollOffset)
+            // 诊断（保留）：回位偏移时凭这行判断「记下的序号」是否就是离开时那一条，
+            // 以及此刻的窗口起点（窗口被重建过就会整体平移）。
+            com.zmf.agent.core.log.FileLog.log(
+                "session",
+                "阅读位置保存：" + id + "，序号=" + ordinal + " 窗口起=" + base +
+                    " 项下标=" + position + " 偏移=" + listState.firstVisibleItemScrollOffset +
+                    " 项数=" + list.size
+            )
+        }
+    }
     LaunchedEffect(items.size, viewModel.currentSessionId) {
-        if (anchoredInitialPosition || items.isEmpty()) return@LaunchedEffect
+        if (anchoredInitialPosition || items.isEmpty()) {
+            // 诊断（保留）：这条 effect 的键含 items.size，进入会话后仍会因新条目重跑；
+            // 记一行证明它是被一次性锚定挡下的、并没有第二次改滚动位置。
+            com.zmf.agent.core.log.FileLog.log(
+                "session",
+                "滚动诊断 恢复跳过：锚定=" + anchoredInitialPosition +
+                    " 项数=" + items.size + " 会话=" + viewModel.currentSessionId
+            )
+            return@LaunchedEffect
+        }
+        // 有记录就回原位，没有才落底。恢复成功即置 anchoredInitialPosition，
+        // 不让下面的「落底」逻辑再覆盖一次。
+        val id = viewModel.currentSessionId
+        val saved = SessionScrollMemory.peek(id)
+        if (saved != null) {
+            val starts = items.mapNotNull { item ->
+                when (item) {
+                    is ChatItem.UserItem -> item.index
+                    is ChatItem.AssistantItem -> item.indices.first()
+                    is ChatItem.LoadEarlier -> null
+                }
+            }
+            val target = restoreItemIndex(saved.ordinal, viewModel.transcriptStart(id), starts)
+            // 诊断（保留）：与上面「保存」那行配对读——序号对而目标项偏一，问题在映射；
+            // 序号本身就不对，问题在保存时机（窗口起点已变）。
+            com.zmf.agent.core.log.FileLog.log(
+                "session",
+                "阅读位置恢复：" + id + "，记录序号=" + saved.ordinal +
+                    " 窗口起=" + viewModel.transcriptStart(id) + " 目标项=" + target.index +
+                    " 夹取=" + target.clamped + " 项数=" + items.size +
+                    " 锚定=" + anchoredInitialPosition +
+                    " 首项=" + (if (items.firstOrNull() is ChatItem.LoadEarlier) "折叠行" else "消息")
+            )
+            if (target.index >= 0) {
+                val offset = if (items.firstOrNull() is ChatItem.LoadEarlier) 1 else 0
+                if (target.clamped) {
+                    com.zmf.agent.core.log.FileLog.log(
+                        "session",
+                        "阅读位置早于已载入区，退让到窗口首条：" + id + "（序号 " + saved.ordinal + "）"
+                    )
+                }
+                try {
+                    listState.scrollToItem(target.index + offset, saved.offset)
+                } finally {
+                    SessionScrollMemory.forget(id)
+                    wasAtBottom = false
+                    anchoredInitialPosition = true
+                }
+                return@LaunchedEffect
+            }
+        }
         wasAtBottom = true
         // 先完成滚动，再放开绘制：两次状态写入位于同一协程，中间不会插入新的一帧。
         // 若在滚动前放开绘制，读盘完成后会先呈现会话顶部一帧，随后再跳到底部。
+        com.zmf.agent.core.log.FileLog.log(
+            "session",
+            "滚动诊断 首屏落底：会话=" + id + " 项数=" + items.size + " 末项=" + items.lastIndex
+        )
         try {
             followBottom(listState, items.lastIndex, listBottomInsetPx)
         } finally {
             anchoredInitialPosition = true
         }
+    }
+
+    // 距顶自动预取（DSH use-chat-viewport 同口径：距顶 ≤ 2 个视口高才自动请求）：
+    // LazyColumn 拿不到全列表的像素高度，用「上方剩余条目数」近似——首个可见条目
+    // 已靠到折叠行附近（≤ 8 个条目）时视为进入预取带，自动补一页。
+    // 手动点击与自动预取共用 loadEarlier 的 LOADING/BUSY 守卫，快速滚动不会重入；
+    // 前插由稳定 key 保位，锚定补偿只属于点击路径，这里不做二次滚动。
+    LaunchedEffect(viewModel.currentSessionId) {
+        snapshotFlow { listState.firstVisibleItemIndex }
+            .collect { index ->
+                if (viewModel.canLoadEarlier && index in 1..EARLIER_PREFETCH_TOP_ITEMS) {
+                    viewModel.loadEarlier()
+                }
+            }
     }
 
     // 键盘动画期间逐帧跟随底部：视口每减少 Δ，列表同步滚动 Δ，最后一条消息在屏幕上保持不动。
@@ -323,14 +533,53 @@ internal fun ColumnScope.ChatMessageList(
     // 只监听视口会漏掉这一类变化，那时底部就会留下固定的可上滑余量。
     // 跟随下标与上面那条协程共用同一份 rememberUpdatedState（followIndexState）
     LaunchedEffect(listState) {
+        // 诊断（保留）：记下上一次快照，才能说清这次重发是「视口变了」还是「末条高度变了」。
+        var prevPair: Pair<Int, Int>? = null
         snapshotFlow {
             val info = listState.layoutInfo
             val last = info.visibleItemsInfo.lastOrNull()
             info.viewportEndOffset to (if (last?.index == followIndexState.value) last.size else 0)
-        }.collectLatest {
+        }.collectLatest { current ->
+            val previous = prevPair
+            prevPair = current
             delay(120)
+            // 诊断（保留）：只记一笔现场，不改判定。吸底真的动了才值得看这一行。
+            val info = listState.layoutInfo
+            val tail = info.visibleItemsInfo.lastOrNull { it.index == followIndexState.value }
+            val tailBottomDist = tail?.let { it.offset + it.size - info.viewportEndOffset } ?: -1
+            val source = when {
+                previous == null -> "首帧"
+                previous.first != current.first && previous.second != current.second -> "视口+末条高"
+                previous.first != current.first -> "视口"
+                previous.second != current.second -> "末条高"
+                else -> "无变化"
+            }
+            com.zmf.agent.core.log.FileLog.log(
+                "session",
+                "滚动诊断 settle 现场：触发源=" + source +
+                    " 视口=" + (previous?.first ?: -1) + "→" + current.first +
+                    " 末条高=" + (previous?.second ?: -1) + "→" + current.second +
+                    " 贴底判断=" + wasAtBottom +
+                    " 手势锁=" + userAwayFromBottom +
+                    " 手势中=" + listState.isScrollInProgress +
+                    " 逆向=" + listState.lastScrolledBackward +
+                    " 距手势结束=" + (if (gestureEndAt == 0L) "无" else
+                        (android.os.SystemClock.uptimeMillis() - gestureEndAt).toString() + "ms") +
+                    " 末条距底=" + tailBottomDist + "px"
+            )
+            // 吸附只在「没有手势、用户在底部、并且差得不多」时补差：
+            // 末条高度变化会把「末条高」那一项从 size 变成 0，从而在用户上翻时也发出一次；
+            // 这类触发只允许补几 dp，不能整屏吸回（2026-11-28 真机：上翻 349px 后 animateScrollBy(397)）。
+            if (listState.isScrollInProgress) return@collectLatest
+            if (userAwayFromBottom) return@collectLatest
             if (!wasAtBottom) return@collectLatest
-            settleToBottom(listState, followIndexState.value, listBottomInsetPx)
+            val heightTriggered = previous != null && previous.second != current.second
+            if (heightTriggered && tailBottomDist > settleSlackPx) return@collectLatest
+            val branch = settleToBottom(listState, followIndexState.value, listBottomInsetPx)
+            com.zmf.agent.core.log.FileLog.log(
+                "session",
+                "滚动诊断 settle 执行：" + branch + "，贴底判断=" + wasAtBottom
+            )
         }
     }
 
@@ -373,9 +622,13 @@ internal fun ColumnScope.ChatMessageList(
                         items(
                             count = items.size,
                             key = { position ->
+                                // key 用**绝对序号**，不能用窗口内下标：前插一页后所有下标都会平移，
+                                // 用下标会让每个 key 都变，LazyColumn 无法保持锚点（滚动位置会跳）。
+                                val base = viewModel.transcriptStart(viewModel.currentSessionId)
                                 when (val item = items[position]) {
-                                    is ChatItem.UserItem -> "u" + item.index
-                                    is ChatItem.AssistantItem -> "a" + item.indices.first()
+                                    is ChatItem.UserItem -> "u" + (base + item.index)
+                                    is ChatItem.AssistantItem -> "a" + (base + item.indices.first())
+                                    is ChatItem.LoadEarlier -> "earlier"
                                 }
                             },
                             // 区分 contentType：用户气泡与助手回合结构不同，不区分会使列表
@@ -384,10 +637,74 @@ internal fun ColumnScope.ChatMessageList(
                                 when (items[position]) {
                                     is ChatItem.UserItem -> "user"
                                     is ChatItem.AssistantItem -> "assistant"
+                                    is ChatItem.LoadEarlier -> "earlier"
                                 }
                             }
                         ) { position ->
                             when (val item = items[position]) {
+                                is ChatItem.LoadEarlier -> LoadEarlierRow(
+                                    // 到顶后折叠行常驻为末态（`earlierEndSession`），这一行不可再点
+                                    state = if (viewModel.canLoadEarlier) viewModel.earlierState
+                                    else EarlierState.END,
+                                    onClick = {
+                                        // 锚定：记下「此刻第一可见项」的**绝对序号**，插入后按序号找回那一条。
+                                        // 不能按「插入的消息条数」补下标：一页消息进来会重新分组成若干回合，
+                                        // 条目数少于消息数，按条数补会跳过头（2026-11-26 真机：首条 r2 msg 8
+                                        // 被补到了「第二轮第二十条」）。插入是状态驱动的，返回时列表可能还没重组，
+                                        // 所以等条目数真的变了再量。
+                                        val position = listState.firstVisibleItemIndex
+                                        val offset = listState.firstVisibleItemScrollOffset
+                                        val base = viewModel.transcriptStart(viewModel.currentSessionId)
+                                        val anchor = when (val item = items.getOrNull(position)) {
+                                            is ChatItem.UserItem -> base + item.index
+                                            is ChatItem.AssistantItem -> base + item.indices.first()
+                                            else -> base
+                                        }
+                                        val before = viewModel.messages.size
+                                        val added = viewModel.loadEarlier()
+                                        if (added > 0) {
+                                            scope.launch {
+                                                // 等消息表真的变长（最多 800ms，等不到也照常量目标项），
+                                                // 然后用**新条目表**按序号找回锚点——手上的旧 items 是
+                                                // 重组前的快照，用它算出来的下标必然指错。
+                                                withTimeoutOrNull(800) {
+                                                    snapshotFlow { viewModel.messages.size }
+                                                        .first { it > before }
+                                                }
+                                                val id = viewModel.currentSessionId
+                                                val fresh = buildChatItems(
+                                                    viewModel.messages,
+                                                    viewModel.showEarlierRow
+                                                )
+                                                val starts = fresh.mapNotNull { item ->
+                                                    when (item) {
+                                                        is ChatItem.UserItem -> item.index
+                                                        is ChatItem.AssistantItem -> item.indices.first()
+                                                        is ChatItem.LoadEarlier -> null
+                                                    }
+                                                }
+                                                val target = restoreItemIndex(
+                                                    anchor,
+                                                    viewModel.transcriptStart(id),
+                                                    starts
+                                                )
+                                                if (target.index >= 0) {
+                                                    // 折叠行占第 0 项，消息条目整体后移一位
+                                                    val shift =
+                                                        if (fresh.firstOrNull() is ChatItem.LoadEarlier) 1 else 0
+                                                    listState.scrollToItem(target.index + shift, offset)
+                                                }
+                                                com.zmf.agent.core.log.FileLog.log(
+                                                    "session",
+                                                    "加载更早锚定：" + id + "，锚点序号=" + anchor +
+                                                        " 插入消息=" + added + " 条目增=" + (fresh.size - items.size) +
+                                                        " 目标项=" + target.index + " 夹取=" + target.clamped
+                                                )
+                                            }
+                                        }
+                                    }
+                                )
+
                                 is ChatItem.UserItem -> UserRow(
                                     message = item.message,
                                     roundsFromEnd = item.roundsFromEnd,
@@ -486,3 +803,41 @@ internal fun ColumnScope.ChatMessageList(
                     }
 }
 
+
+/**
+ * 消息流顶部的折叠行：单行、五态、无条数与时间（与 DSH 同构）。
+ *
+ * 为什么不做成摘要行：DSH 实测没有「已折叠 N 条」这种行；历史行一律保留，
+ * 真正被摘要替代的只是「请求视图」那一段，界面上不体现为折叠。
+ *
+ * 状态含义：
+ * - [EarlierState.IDLE] 加载更早（可点）
+ * - [EarlierState.LOADING] 正在加载（禁用，防连点发出第二个请求）
+ * - [EarlierState.BUSY] 正在处理（本轮生成中，禁用）
+ * - [EarlierState.ERROR] 重新加载（可点重试）
+ * - [EarlierState.END] 已到会话开头（禁用）
+ */
+@Composable
+private fun LoadEarlierRow(state: EarlierState, onClick: () -> Unit) {
+    val enabled = state == EarlierState.IDLE || state == EarlierState.ERROR
+    val text = when (state) {
+        EarlierState.IDLE -> "加载更早"
+        EarlierState.LOADING -> "正在加载"
+        EarlierState.BUSY -> "正在处理"
+        EarlierState.ERROR -> "重新加载"
+        EarlierState.END -> "已到会话开头"
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (enabled) Modifier.clickable { onClick() } else Modifier)
+            .padding(vertical = 10.dp),
+        horizontalArrangement = Arrangement.Center
+    ) {
+        Text(
+            text = text,
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 0.55f else 0.3f)
+        )
+    }
+}

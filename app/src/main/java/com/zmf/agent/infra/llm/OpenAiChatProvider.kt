@@ -61,7 +61,7 @@ class OpenAiChatProvider(
                 .post(buildRequestJson(request).toString().toRequestBody(JSON))
                 .build()
         } catch (e: Exception) {
-            emit(LlmEvent.Failed(-1, "接口地址无效，请在设置 → 模型里检查地址是否以 https:// 开头", LlmFailureCodes.CONFIG))
+            emit(LlmEvent.Failed(-1, "接口地址不正确，请在设置 → 模型里检查地址是否以 https:// 开头", LlmFailureCodes.CONFIG))
             return@flow
         }
 

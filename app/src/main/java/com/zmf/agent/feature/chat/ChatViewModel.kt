@@ -59,6 +59,7 @@ import com.zmf.agent.core.model.ChatMessage
 import com.zmf.agent.core.model.PermissionLevel
 import com.zmf.agent.capability.tools.ToolRegistry
 import com.zmf.agent.capability.tools.SandboxRegression
+import com.zmf.agent.uikit.common.NoticeCenter
 import com.zmf.agent.capability.tools.file.support.TrashStore
 import com.zmf.agent.capability.tools.displayName
 import com.zmf.agent.capability.tools.spill.SpillStore
@@ -118,6 +119,9 @@ class ChatViewModel(context: Context) {
          * 提高至 64：一次提问可容纳搭建环境、编译、批量修改文件等长任务；真正死循环仍有「停止」按钮兜底。
          */
         private const val MAX_ROUNDS = 64
+
+        /** 「加载更早」的轮次对齐探测窗：从切点往前最多回看这么多条，找最近的一个回合开头。 */
+        internal const val TURN_ALIGN_PROBE = 12
     }
 
     private val appContext: Context = context.applicationContext
@@ -199,6 +203,152 @@ class ChatViewModel(context: Context) {
     /** 已载入内存的那些会话（落盘时把它们折回各自的会话记录，见 `SessionController.persistAll`）。 */
     internal fun loadedMessages(): Map<String, SnapshotStateList<ChatMessage>> = messageStore.loaded()
 
+    /** 折叠行状态：每会话一份，只影响界面，不落盘。 */
+    internal var earlierState by mutableStateOf(EarlierState.IDLE)
+        private set
+
+    /**
+     * 「已到会话开头」是否要画：**本会话**曾通过「加载更早」翻到过顶。
+     *
+     * 对齐 DSH（ChatView.tsx:253-255）：`hasMore === false` 后末态**常驻**（disabled），
+     * 而不是闪一下就收——收掉的话用户翻回顶部永远看不到「到底了」；
+     * 首次打开就完整覆盖的会话不渲染此行（`earlierEndSession` 不是当前会话）。
+     * 按会话记 id，避免 A 会话的末态串到 B 会话的顶部。
+     */
+    private var earlierEndSession by mutableStateOf<String?>(null)
+
+    /** 更早是否还有内容（窗口起点 > 0）。 */
+    internal val canLoadEarlier: Boolean
+        get() = transcriptStart(currentSessionId) > 0
+
+    /** 折叠行要不要画：还有更早，或本会话已翻到过顶（末态常驻）。 */
+    internal val showEarlierRow: Boolean
+        get() = canLoadEarlier || earlierEndSession == currentSessionId
+
+    /**
+     * 「加载更早」：往前补一页（DSH 的页大小，50 条且至少 2 轮由数据层保证）。
+     *
+     * 返回本次插入的条数，供界面做滚动锚定（插入 k 条则可见下标 +k）。
+     * 正在生成或已有一次加载在跑时直接返回 0——快速连点不会发第二个读请求。
+     */
+    internal fun loadEarlier(): Int {
+        val id = currentSessionId
+        if (earlierState == EarlierState.LOADING) return 0
+        if (sender.isStreamingFor(id)) {
+            earlierState = EarlierState.BUSY
+            return 0
+        }
+        val start = transcriptStart(id)
+        if (start <= 0) {
+            earlierState = EarlierState.END
+            return 0
+        }
+        earlierState = EarlierState.LOADING
+        var from = (start - com.zmf.agent.core.store.SessionPaging.PAGE_MESSAGES).coerceAtLeast(0)
+        // 轮次对齐（DSH turnWindow 同口径）：切点落在回合开头——从切点往前多探一小段，
+        // 把切点退到该范围内最早的一条用户消息上；找不到（整段都是助手/工具）才维持原切点。
+        // 页本身宁可多含几条，也不从回合中间断开。
+        if (from > 0) {
+            val probeFrom = (from - TURN_ALIGN_PROBE).coerceAtLeast(0)
+            val probe = materialize(id, probeFrom, start)
+            if (probe != null) {
+                var aligned = -1
+                for (i in (from - 1 - probeFrom) downTo 0) {
+                    if (probe[i].role == "user") {
+                        aligned = probeFrom + i
+                        break
+                    }
+                }
+                if (aligned in 0 until from) from = aligned
+            }
+        }
+        val page = materialize(id, from, start)
+        if (page == null || page.isEmpty()) {
+            earlierState = EarlierState.ERROR
+            return 0
+        }
+        // 前插：窗口起点随之前移，旧内容原样保留在后半段
+        val current = messagesOf(id).toList()
+        messageStore.put(id, page + current, from, transcriptTotal(id))
+        if (from == 0) {
+            // 翻到会话开头：末态「已到会话开头」常驻（本会话内），行不可再点
+            earlierState = EarlierState.END
+            earlierEndSession = id
+        } else {
+            earlierState = EarlierState.IDLE
+        }
+        return page.size
+    }
+
+    /** 窗口第一条消息的绝对序号；全量载入时为 0。 */
+    internal fun transcriptStart(sessionId: String): Int = messageStore.startOrdinal(sessionId)
+
+    /** 全会话条数（含未载入）。**不要**拿 `messagesOf(id).size` 当总量。 */
+    internal fun transcriptTotal(sessionId: String): Int = messageStore.total(sessionId)
+
+    /**
+     * 取 `[from, to)` 的正文：窗口覆盖就直接切片，不覆盖就按侧车索引从盘上补读。
+     *
+     * 返回 null 表示补读失败。调用方必须**中止并保持原状**——落盘、回滚、删除、交接件
+     * 这几条路径一旦「只按窗口处理」，就是静默丢数据。
+     */
+    internal fun materialize(sessionId: String, from: Int, to: Int): List<ChatMessage>? {
+        val window = messageStore.window(sessionId)
+        return assemble(sessionId, window.messages, window.startOrdinal, window.total, from, to)
+    }
+
+    /**
+     * 用**显式传入的**窗口快照拼一段正文（不读 Compose 状态）。
+     *
+     * 供落盘路径在 IO 线程调用：主线程只做一次 `messagesOf(id).toList()` 快照，
+     * 补读盘上头部的解压放到 IO——否则每次切会话/回前台都要在主线程解压，直接掉帧。
+     */
+    internal fun assemble(
+        sessionId: String,
+        windowMessages: List<ChatMessage>,
+        startOrdinal: Int,
+        windowTotal: Int,
+        from: Int,
+        to: Int
+    ): List<ChatMessage>? {
+        val effectiveTotal = maxOf(windowTotal, startOrdinal + windowMessages.size)
+        val end = to.coerceIn(0, effectiveTotal)
+        val begin = from.coerceIn(0, end)
+        if (begin == end) return emptyList()
+        val windowStart = startOrdinal
+        val windowEnd = windowStart + windowMessages.size
+        if (begin >= windowStart && end <= windowEnd) {
+            return windowMessages.subList(begin - windowStart, end - windowStart).toList()
+        }
+        // 跨越窗口边界：盘上只可靠到窗口起点为止，**窗口内的部分一律取内存**。
+        // 不能整段读盘——本轮新增的消息还没落盘，`readRange` 只返回磁盘上已有的条数，
+        // 多出来的会被静默丢掉，随后「收尾同步落盘」用这份残缺快照去写，差集为空，整轮丢失
+        // （2026-11-27 真机：窗口起 186、内存 238、盘上 236，三次问询全部没落盘）。
+        val file = java.io.File(
+            com.zmf.agent.core.AppPaths.sessionsDir(appContext),
+            sessionId + ".jsonl"
+        )
+        val headEnd = minOf(end, windowStart)
+        val head = if (begin < headEnd) {
+            com.zmf.agent.core.store.SessionPaging.readRange(file, begin, headEnd)?.messages
+                ?: return null
+        } else {
+            emptyList()
+        }
+        val tail = if (end > windowStart && windowEnd > windowStart) {
+            val tailBegin = (maxOf(begin, windowStart) - windowStart).coerceIn(0, windowMessages.size)
+            val tailEnd = (end - windowStart).coerceIn(tailBegin, windowMessages.size)
+            windowMessages.subList(tailBegin, tailEnd).toList()
+        } else {
+            emptyList()
+        }
+        // 盘上条数与序号对不上（索引失效、文件被截断、后台又追加了尾部）时宁可报失败，
+        // 也不返回少一截的正文——落盘路径拿到少一截的快照就会静默丢数据
+        if (head.size != headEnd - begin) return null
+        if (head.size + tail.size != end - begin) return null
+        return head + tail
+    }
+
     /**
      * 一轮对话开始：把回合账目挂到它所属的会话上。
      *
@@ -209,9 +359,22 @@ class ChatViewModel(context: Context) {
         context.beginTurn(sessionId)
     }
 
-    /** 一轮对话收尾（正常结束、被停止、异常都走这里）：摘掉这条会话的回合账目。 */
+    /**
+     * 一轮对话收尾（正常结束、被停止、异常都走这里）：摘掉这条会话的回合账目，
+     * 并执行本回合受理的清空。
+     *
+     * 清空放在这里而不是工具里：工具的调用处在回合中途，那时清空会让已派发的工具调用
+     * 与其结果不再配对；回合收口之后正文已落盘，清空只改「助手下一轮看到什么」。
+     * 失败不重试，正文与字段保持原样，只留一条 `CLEAR(ok=false)`。
+     */
     internal fun endTurn(sessionId: String) {
         context.endTurn(sessionId)
+        val outcome = context.runPendingClear(sessionId) ?: return
+        if (outcome.ok) {
+            NoticeCenter.success("上下文已清空")
+        } else {
+            NoticeCenter.error("清空未执行：" + outcome.message)
+        }
     }
 
     /** tool_call_id -> 工具是否成功；只用于界面给工具卡上色，不参与请求（按当前显示会话取）。 */
@@ -235,6 +398,26 @@ class ChatViewModel(context: Context) {
         appContext = appContext,
         messagesOf = { id -> messagesOf(id) },
         loadedMessages = { loadedMessages() },
+        startOrdinalOf = { id -> transcriptStart(id) },
+        totalOf = { id -> transcriptTotal(id) },
+        materialize = { id, from, to -> materialize(id, from, to) },
+        materializeFrom = { id, msgs, start, total, from, to -> assemble(id, msgs, start, total, from, to) },
+        putWindow = { id, msgs, start, total ->
+            messageStore.put(id, msgs, start, total)
+            // 窗口换了内容就要重算水位：打开会话是「先写窗口、界面稍后读到」，
+            // 若不快照一次，上下文浮窗会停在「窗口还空着」时算出的那个数（真机出现过 ~2.9K / 1%）。
+            // 只对当前显示的会话做：别的会话的数字不归这条状态行管。
+            if (id == currentSessionId) this@ChatViewModel.context.refreshContext()
+            // 只留最近几份窗口：DSH 的会话实例按引用计数回收，我们不回收就会随翻会话线性涨内存。
+            // 丢掉是安全的——窗口随时能按序号从盘上重读；当前会话与在跑的回合永不丢。
+            val dropped = messageStore.trim(
+                max = 6,
+                keep = sender.turnSessions.toSet() + currentSessionId
+            )
+            if (dropped.isNotEmpty()) {
+                com.zmf.agent.core.log.FileLog.log("session", "窗口回收 " + dropped.size + " 份：" + dropped.joinToString(","))
+            }
+        },
         isTurnRunning = { id -> sender.isStreamingFor(id) },
         turnSessions = { sender.turnSessions },
         forgetMessages = { id -> messageStore.forget(id) },
@@ -257,7 +440,9 @@ class ChatViewModel(context: Context) {
         // 标题请求也计费：用量交回上下文层，与会话累计、总账同口径入账
         onTitleUsage = { sessionId, finished ->
             this@ChatViewModel.context.recordTitleUsage(sessionId, finished)
-        }
+        },
+        // 打开会话时索引给出的全文件轮数：状态行「N 轮」靠它补上窗口外与漏记的轮次
+        noteRoundTotal = { id, rounds -> this@ChatViewModel.context.noteRoundTotal(id, rounds) }
     )
 
     /** 全部会话，按 updatedAt 降序（第一个就是最近用过的）；侧边栏直接用。 */
@@ -358,6 +543,7 @@ class ChatViewModel(context: Context) {
         reportError = { lastError = it },
         applyPermission = { setPermission(it) },
         summarizeNow = { summarizeNow() },
+        grantClear = { grantClearConsent() },
         sendNow = { text, programmatic -> send(text, summaryScope, programmatic) }
     )
 
@@ -416,6 +602,10 @@ class ChatViewModel(context: Context) {
         scope = summaryScope,
         messagesOf = { id -> messagesOf(id) },
         loadedMessages = { loadedMessages() },
+        startOrdinalOf = { id -> transcriptStart(id) },
+        totalOf = { id -> transcriptTotal(id) },
+        materialize = { id, from, to -> materialize(id, from, to) },
+        putWindow = { id, msgs, start, total -> messageStore.put(id, msgs, start, total) },
         currentSessionId = { currentSessionId },
         sessions = { sessionList },
         writeSessions = { sessionStore.replaceSessions(it) },
@@ -461,6 +651,8 @@ class ChatViewModel(context: Context) {
     private val sender: SendController = SendController(
         appContext = appContext,
         messagesOf = { id -> messagesOf(id) },
+        totalOf = { id -> transcriptTotal(id) },
+        materialize = { id, from, to -> materialize(id, from, to) },
         beginTurn = { id -> beginTurn(id) },
         endTurn = { id -> endTurn(id) },
         context = this.context,
@@ -809,6 +1001,18 @@ class ChatViewModel(context: Context) {
 
     /** 清除本会话摘要：请求视图恢复全量（见 [ContextState.clearContextSummary]）。 */
     fun clearContextSummary() = context.clearContextSummary()
+
+    /**
+     * `/clear` 的授权入口：授予一次清空授权（5 分钟、一次性、用后即失效），返回剩余分钟数。
+     *
+     * `/clear` 不执行清空（用户 2026-11-26 01:32 裁定）：本函数只记授权并给一句提示，
+     * 清空由助手在下一轮调 `context_clear` 完成，执行落在回合收口（见 [endTurn]）。
+     */
+    private fun grantClearConsent(): Int {
+        val sessionId = currentSessionId
+        val grant = context.grantClear(sessionId)
+        return grant.minutes
+    }
 
     /** 给 AgentLoop 的摘要视图信息：摘要文本 + 分界 + 兜底标记。 */
     private fun summaryState(): ContextSummaryState = context.summaryState(currentSessionId)

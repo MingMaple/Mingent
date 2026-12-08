@@ -671,7 +671,7 @@ object BackupArchive {
                                         // 清单已读取，不重复落盘
                                         name == MANIFEST_NAME -> Unit
 
-                                        // D1.3-G：data/sessions/<file> 目录段——放宽「带 / 即非法」的唯一例外
+                                        // D1.3-G：data/sessions/<file> 目录段——放宽「带 / 即拒绝」的唯一例外
                                         name.startsWith(PREFIX_DATA + SESSIONS_DIR_NAME + "/") -> {
                                             val fileName = name.removePrefix(PREFIX_DATA + SESSIONS_DIR_NAME + "/")
                                             if (!SESSION_FILE_REGEX.matches(fileName)) {
@@ -682,7 +682,7 @@ object BackupArchive {
                                             restored.add("会话数据 sessions/" + fileName)
                                         }
 
-                                        // data/context/<子目录>/<文件>：与 sessions 段同为「带 / 即非法」的例外，
+                                        // data/context/<子目录>/<文件>：与 sessions 段同为「带 / 即拒绝」的例外，
                                         // 但多一层子目录白名单（见 ContextArchiveStore.importTarget）
                                         name.startsWith(PREFIX_DATA + CONTEXT_DIR_NAME + "/") -> {
                                             val rel = name.removePrefix(PREFIX_DATA + CONTEXT_DIR_NAME + "/")

@@ -162,7 +162,7 @@ fun WorkspaceDirPicker(
                     }
                 )
                 // 纯图标按钮：打开系统目录选择器。图标复用抽屉中「工作区」的线稿文件夹，
-                // 不使用 emoji：emoji 自带颜色，tint 对其无效
+                // 不使用 emoji：emoji 自带颜色，tint 对其不生效
                 Box(
                     modifier = Modifier
                         .size(36.dp)
@@ -179,7 +179,7 @@ fun WorkspaceDirPicker(
             }
         }
 
-        // ---- 第二行：校验结果说明（路径无效时在此说明，不弹新窗口）----
+        // ---- 第二行：校验结果说明（路径不可用时在此说明，不弹新窗口）----
         Spacer(Modifier.height(8.dp))
         val hint = when (val current = probe) {
             DirProbe.Blank -> "留空将使用应用私有目录（默认）"

@@ -119,7 +119,7 @@ class TreeRoot internal constructor(
     private val rootDocId: String =
         runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrDefault("")
 
-    /** 这个根本身是否可用（无法取得 treeDocumentId 时视为无效）。 */
+    /** 这个根本身是否可用（无法取得 treeDocumentId 时视为不可用）。 */
     val isAvailable: Boolean get() = rootDocId.isNotEmpty()
 
     /** 全部子项（不递归）。 */

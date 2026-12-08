@@ -171,7 +171,43 @@ data class ChatSession(
      * 只在回合开局判定并落盘一次，注入文本本身只存在于请求视图、不落盘。
      * 旧数据缺键按 `none` 读：从未注入过的历史会话在开关关闭后不得出现恢复语。
      */
-    val ttsPromptState: String = SessionPreference.TTS_PROMPT_NONE
+    val ttsPromptState: String = SessionPreference.TTS_PROMPT_NONE,
+    /**
+     * 上一次注入的提示在全量消息里的绝对序号（-1 = 当前没有生效的提示）。
+     *
+     * 只做 O(1) 校验：`at < summaryUpTo` 说明已被摘要覆盖、`at >= 消息总数` 说明已被回滚裁掉，
+     * 两种都视为「历史里已经没有这份策略」，下次运行重新注入。不做每轮全文扫描。
+     */
+    val ttsPromptAt: Int = -1,
+    /**
+     * 本会话累计成功的压缩次数（闸门强制与助手自主都计一次）。
+     *
+     * 两个上限读 `ContextBands`：达 4 次关闭助手入口与提示，只保留强制线；达 6 次不再压缩，
+     * 转清空流程（阶段 3）。计数落在这里而不是 `ContextState` 的内存字段：进程被杀后
+     * 上限仍然有效，否则重开一次就能绕过次数上限。旧数据缺键按 0 读。
+     */
+    val compactionCount: Int = 0,
+    /**
+     * 已提示过的档位（`soft` / `advise`；空串 = 没提示过）。
+     *
+     * 同档只提示一次，压缩成功后清空——否则水位停在 0.35 上方时每一步都会再插一条提示，
+     * 既刷屏也会让尾部每步都变。旧数据缺键按空串读。
+     */
+    val notifiedTier: String = "",
+    /**
+     * 压缩任务「已开启未收尾」标记。
+     *
+     * 启动时读到 true 说明上次进程在压缩途中被杀：按中断处理（放弃本次、记一条 `compress(ok=false)`、
+     * 清标记），与 [turnOpen] 的恢复口径同构。旧数据缺键按 false 读。
+     */
+    val compactOpen: Boolean = false,
+    /**
+     * 最近一次「清空上下文」成功的时刻（0 = 从未清空过）。
+     *
+     * 只作「发生过」的事实留档（设置页「上次清空」与事件核对）；摘要是否进请求由
+     * [summaryUpTo] 判定，不再有第二个开关。旧数据缺键按 0 读。
+     */
+    val lastClearAt: Long = 0L
 ) {
     /**
      * 是否已「唤醒」：至少产生过一条正文，或确实发生过一次请求。
@@ -466,6 +502,7 @@ object SessionStore {
     // 这条 user 消息发出时附带的运行时快照：不渲染，只为了请求前缀逐字节可复现（见 ChatMessage 注释）
     private const val KEY_MSG_SNAPSHOT = "runtimeSnapshot"
     private const val KEY_MSG_TTS_NOTICE = "ttsNotice"
+    private const val KEY_MSG_TTS_KIND = "ttsNoticeKind"
     // 这条 user 消息是不是 App 代发的：高危确认只认真实用户输入（见 ChatMessage.programmatic）
     private const val KEY_MSG_PROGRAMMATIC = "programmatic"
     // 唤醒来源：用户 / 定时任务；只影响后台统计口径（见 ChatMessage.origin）
@@ -480,6 +517,13 @@ object SessionStore {
     // P32 / X06 / D1 索引所需的新字段：旧文件无这些键，读取为缺省值
     private const val KEY_TURN_OPEN = "turnOpen"
     private const val KEY_TTS_PROMPT_STATE = "ttsPromptState"
+    private const val KEY_TTS_PROMPT_AT = "ttsPromptAt"
+    // 阶段 2：压缩计数 / 已提示档位 / 压缩开合标记。旧文件无这些键，读取为缺省值
+    private const val KEY_COMPACTION_COUNT = "compactionCount"
+    private const val KEY_NOTIFIED_TIER = "notifiedTier"
+    private const val KEY_COMPACT_OPEN = "compactOpen"
+    // 阶段 3：清空时刻 / 交接件回填标记。旧文件无这些键，读取为缺省值
+    private const val KEY_LAST_CLEAR_AT = "lastClearAt"
     private const val KEY_TURNS = "turns"
     private const val KEY_WALL_MS = "wallMs"
     private const val KEY_MSG_COUNT = "msgCount"
@@ -527,6 +571,13 @@ object SessionStore {
         KEY_INHERITED_USAGE to JSONObject.NULL,
         KEY_TURN_OPEN to false,
         KEY_TTS_PROMPT_STATE to SessionPreference.TTS_PROMPT_NONE,
+        KEY_COMPACTION_COUNT to 0,
+        KEY_NOTIFIED_TIER to "",
+        KEY_COMPACT_OPEN to false,
+        KEY_LAST_CLEAR_AT to 0L,
+        // 历史遗漏项（交接 §6.2 第 3 条）：`cacheWriteTokens` 一直有读写却没有登记，
+        // 于是「缓存写入归零」这类变化永远写不进差分补丁。补登记与清空流程无关，单独一处。
+        KEY_CACHE_WRITE_TOKENS to 0,
         KEY_TURNS to 0,
         KEY_WALL_MS to 0L,
         KEY_MSG_COUNT to 0
@@ -796,19 +847,25 @@ object SessionStore {
      * 否则界面随后按内存记录落盘会把这里的补丁冲掉。
      */
     @Synchronized
-    fun setTtsPromptState(context: Context, id: String, state: String) {
+    fun setTtsPromptState(context: Context, id: String, state: String, at: Int = -1) {
         if (!jsonlMode(context)) {
             val all = load(context)
-            val merged = all.map { if (it.id == id) it.copy(ttsPromptState = state) else it }
+            val merged = all.map {
+                if (it.id == id) it.copy(ttsPromptState = state, ttsPromptAt = at) else it
+            }
             if (merged != all) legacySave(context, merged)
             return
         }
         val file = sessionFile(context, id)
         val fold = foldOf(context, id) ?: return
         val disk = sessionFromFold(fold) ?: return
-        if (disk.ttsPromptState == state) return
+        if (disk.ttsPromptState == state && disk.ttsPromptAt == at) return
         val events = listOf(
-            SessionLog.metaEvent(0, System.currentTimeMillis(), JSONObject().put(KEY_TTS_PROMPT_STATE, state))
+            SessionLog.metaEvent(
+                0,
+                System.currentTimeMillis(),
+                JSONObject().put(KEY_TTS_PROMPT_STATE, state).put(KEY_TTS_PROMPT_AT, at)
+            )
         )
         if (SessionLog.appendEvents(file, fold, events)) {
             cache[id] = FoldCache(fold, file.length(), file.lastModified())
@@ -830,6 +887,8 @@ object SessionStore {
             return
         }
         cache.remove(id)
+        // 侧车索引先走：它只是派生数据，正文删了它还在就是孤儿
+        SessionPaging.deleteIndexForSession(AppPaths.sessionsDir(context), id)
         runCatching { sessionFile(context, id).delete() }
             .onFailure { FileLog.log(TAG, "删除会话文件失败：" + id + "：" + it) }
         SessionIndex.remove(context, id)
@@ -1163,6 +1222,10 @@ object SessionStore {
             title = "分支 · " + base.title.ifBlank { "新会话" },
             messages = messages,
             workspaceId = base.workspaceId,
+            // 朗读口径随正文一起继承：提示就在被复制的那几条消息里，序号原样有效；
+            // 分叉点若在提示之前，序号会大于新会话的消息总数，判定时自然视为「已无口径」并重新注入
+            ttsPromptState = base.ttsPromptState,
+            ttsPromptAt = base.ttsPromptAt,
             promptTokens = base.promptTokens,
             completionTokens = base.completionTokens,
             requests = base.requests,
@@ -1343,6 +1406,13 @@ object SessionStore {
         if (session.ttsPromptState != SessionPreference.TTS_PROMPT_NONE) {
             obj.put(KEY_TTS_PROMPT_STATE, session.ttsPromptState)
         }
+        if (session.ttsPromptAt >= 0) { obj.put(KEY_TTS_PROMPT_AT, session.ttsPromptAt) }
+        // 阶段 2 三个字段同样「与缺省值不同才写」：没压缩过的会话不多写一个字节
+        if (session.compactionCount != 0) obj.put(KEY_COMPACTION_COUNT, session.compactionCount)
+        if (session.notifiedTier.isNotEmpty()) obj.put(KEY_NOTIFIED_TIER, session.notifiedTier)
+        if (session.compactOpen) obj.put(KEY_COMPACT_OPEN, true)
+        // 阶段 3 两个字段：同上，缺省值不写键
+        if (session.lastClearAt != 0L) obj.put(KEY_LAST_CLEAR_AT, session.lastClearAt)
         if (session.turns != 0) obj.put(KEY_TURNS, session.turns)
         if (session.wallMs != 0L) obj.put(KEY_WALL_MS, session.wallMs)
         // 消息条数以调用方给的 messages 列表为准（事件流下与消息事件同步推进）
@@ -1400,6 +1470,11 @@ object SessionStore {
             ttsPromptState = SessionPreference.ttsPromptStateOrNull(
                 fields.optString(KEY_TTS_PROMPT_STATE, SessionPreference.TTS_PROMPT_NONE)
             ) ?: SessionPreference.TTS_PROMPT_NONE,
+            ttsPromptAt = fields.optInt(KEY_TTS_PROMPT_AT, -1),
+            compactionCount = fields.optInt(KEY_COMPACTION_COUNT, 0),
+            notifiedTier = fields.optString(KEY_NOTIFIED_TIER, ""),
+            compactOpen = fields.optBoolean(KEY_COMPACT_OPEN, false),
+            lastClearAt = fields.optLong(KEY_LAST_CLEAR_AT, 0L),
             turns = fields.optInt(KEY_TURNS, 0),
             wallMs = fields.optLong(KEY_WALL_MS, 0L),
             // 正文在场时以正文条数为准；索引条目（无正文）读 msgCount 字段
@@ -1584,6 +1659,7 @@ object SessionStore {
         if (message.usageModel.isNotEmpty()) obj.put(KEY_MSG_USAGE_MODEL, message.usageModel)
         if (message.runtimeSnapshot.isNotEmpty()) obj.put(KEY_MSG_SNAPSHOT, message.runtimeSnapshot)
         if (message.ttsNotice.isNotEmpty()) obj.put(KEY_MSG_TTS_NOTICE, message.ttsNotice)
+        if (message.ttsNoticeKind.isNotEmpty()) obj.put(KEY_MSG_TTS_KIND, message.ttsNoticeKind)
         // 仅写入 true：旧版本无此键，读取为 false 表示用户手动输入
         if (message.programmatic) obj.put(KEY_MSG_PROGRAMMATIC, true)
         // 仅写入非默认来源：旧版本无此键，读取为「用户手动发送」
@@ -1693,6 +1769,7 @@ object SessionStore {
             // 旧会话无此键：读取为空串，请求中不拼接，行为与既有实现一致
             runtimeSnapshot = obj.optString(KEY_MSG_SNAPSHOT, ""),
             ttsNotice = obj.optString(KEY_MSG_TTS_NOTICE, ""),
+            ttsNoticeKind = obj.optString(KEY_MSG_TTS_KIND, ""),
             // 旧会话无此键：false 表示用户手动输入
             programmatic = obj.optBoolean(KEY_MSG_PROGRAMMATIC, false),
             // 旧会话无此键：默认「用户手动发送」，统计口径与旧版本一致

@@ -135,10 +135,16 @@ internal fun ChatComposerArea(
     val contextSnapshotNow = viewModel.contextSnapshot
     val contextBreakdownNow = viewModel.contextBreakdown
     val contextUsage = remember(contextSnapshotNow, contextBreakdownNow) {
+        // 「已用」与三段构成必须自洽：三段之和就是已用，也就是闸门判定的那个水位。
+        // 系统提示词一段并进技能目录与摘要抬头（它们同样是拼进 system 的内容），
+        // 否则会话一旦有摘要或技能，「~29.7K」的三段加不到「~2.9K」的已用上（真机实测过）。
+        val system = contextBreakdownNow.systemTokens +
+            contextBreakdownNow.skillTokens +
+            contextBreakdownNow.summaryTokens
         ContextUsageInfo(
-            used = contextSnapshotNow.estimatedTokens,
+            used = system + contextBreakdownNow.toolTokens + contextBreakdownNow.messageTokens,
             window = contextSnapshotNow.window,
-            systemTokens = contextBreakdownNow.systemTokens,
+            systemTokens = system,
             toolTokens = contextBreakdownNow.toolTokens,
             messageTokens = contextBreakdownNow.messageTokens
         )

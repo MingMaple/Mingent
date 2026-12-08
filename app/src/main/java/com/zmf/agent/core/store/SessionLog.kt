@@ -220,7 +220,7 @@ object SessionLog {
         return fold
     }
 
-    /** 把一个事件折进 [fold]；非法（seq 断号 / mno 不连续 / 未知类型）返回 false。 */
+    /** 把一个事件折进 [fold]；事件不在允许范围（seq 断号 / mno 不连续 / 未知类型）返回 false。 */
     private fun applyEvent(fold: Fold, obj: JSONObject): Boolean {
         val type = obj.optString("t", "")
         val seq = obj.optLong("seq", Long.MIN_VALUE)

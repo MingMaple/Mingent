@@ -125,7 +125,7 @@ internal class ContextRecallIndex private constructor(
          * 把一段文本切成检索用 token：中文按双字组，拉丁与数字按整词，统一小写。
          *
          * 与 `session_search` 同口径：中文双字组保证「上下文压缩」不会命中只含「上下文」的无关记录，
-         * 拉丁整词避免 `tool` 命中 `toolbar`。单字中文保留单字，避免两个字的词被拆成空集。
+         * 拉丁整词避免 `tool` 命中 `toolbar`。单字中文保留单字，避免两个字的词被拆分为空集。
          */
         internal fun tokensOf(text: String): List<String> {
             if (text.isEmpty()) return emptyList()

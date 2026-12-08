@@ -49,8 +49,27 @@ data class ContextPolicy(
      * 空串 = 跟随当前对话模型（同时复用当前请求通道）；非空时编码成 `providerId|model`，
      * 摘要请求按该提供商的 Key / 端点发；旧版本落盘的裸模型名按当前 provider 解释。
      */
-    val summaryModel: String = ""
+    val summaryModel: String = "",
+    /**
+     * 由模型自主压缩（自动式），对应「启用压缩」下方那个子开关。
+     *
+     * 打开后机械式闸门（触发比例／条数阈值／步边界强制线）整体失效，改由助手按水位提示
+     * 自行调用 `context_compact`（压缩）或走授权清空（换任）；上面那些配置项一起置灰但**值保留**，
+     * 关掉子开关即恢复原样。清空授权语义（只由用户发 `/clear` 发起、回合末执行）不随本开关变化。
+     *
+     * 与 [enabled] 的关系：父开关关着时子开关恒为关（见 [mechanicalGates]），
+     * 但**不覆写**本字段——那是用户的记忆值，父开关重新打开后要原样恢复。
+     */
+    val agentDriven: Boolean = false
 ) {
+
+    /**
+     * 机械式闸门是否生效：总开关打开，且没有切到「由模型自主压缩」。
+     *
+     * 界面置灰、闸门判定、开局额度三处共用这一条，避免三处各判一次而走偏。
+     * 注意它不等于 [enabled]：父开关关掉时机械式同样不生效（原本就是全量发送）。
+     */
+    val mechanicalGates: Boolean get() = enabled && !agentDriven
 
     /**
      * 设置页 / 侧边栏显示的一行说明，例如「0.4 窗口 · 16 条 · 留 8 轮 / 16%」。
@@ -61,6 +80,8 @@ data class ContextPolicy(
     val summary: String
         get() {
             if (!enabled) return "关闭"
+            // 自动式下比例／条数那些参数都不生效，只写这一句：日志里要能一眼看出走的是哪套实现
+            if (agentDriven) return "由模型自主"
             // 只留两位小数：0.4f 直接 toString 可能变成 0.40000001
             val ratioText = (round(triggerRatio * 100f).toInt() / 100f).toString()
             val countText = if (triggerByCount) " · " + triggerCount + " 条" else ""
@@ -133,22 +154,73 @@ object ContextStore {
     private const val KEY_RETAIN_RATIO = "context_retain_ratio"
     private const val KEY_RETAIN_TOKENS = "context_retain_tokens"
 
+    /**
+     * 子开关「由模型自主压缩」。旧用户没有这个键：按 false 读入（机械式），升级后行为不变。
+     *
+     * 单独一个键而不是并进 KEY_ENABLED：父开关关闭时子开关显示为关，但用户选过的状态要留住，
+     * 两个语义必须分开存。
+     */
+    private const val KEY_AGENT_DRIVEN = "context_agent_driven"
+
+    /**
+     * 策略 → 键值对：落盘与单测共用。
+     *
+     * 抽出来是为了让「存取往返」可以脱离 Android 测：`prefs` 只是这份映射的载体，
+     * 键名与类型一变，写在这里的只有一处。
+     */
+    internal fun encode(policy: ContextPolicy): Map<String, Any> = linkedMapOf(
+        KEY_ENABLED to policy.enabled,
+        KEY_RATIO to policy.triggerRatio,
+        KEY_BY_COUNT to policy.triggerByCount,
+        KEY_COUNT to policy.triggerCount,
+        KEY_KEEP_ROUNDS to policy.fallbackKeepRounds,
+        KEY_RETAIN_RATIO to policy.retainRatio,
+        KEY_RETAIN_TOKENS to policy.retainTokens,
+        KEY_SUMMARY_MODEL to policy.summaryModel,
+        KEY_AGENT_DRIVEN to policy.agentDriven
+    )
+
+    /**
+     * 键值对 → 策略：缺键一律取 [defaults] 里的默认值（旧用户没有 `context_agent_driven` 就是这一条），
+     * 读完立刻归一化。
+     *
+     * @param read 取一个键；第二个参数是该键的默认值，调用方按默认值的类型决定用哪种读取方法
+     */
+    internal fun decode(read: (String, Any) -> Any?): ContextPolicy = normalize(
+        ContextPolicy(
+            enabled = read(KEY_ENABLED, defaults.enabled) as? Boolean ?: defaults.enabled,
+            triggerRatio = read(KEY_RATIO, defaults.triggerRatio) as? Float ?: defaults.triggerRatio,
+            triggerByCount = read(KEY_BY_COUNT, defaults.triggerByCount) as? Boolean
+                ?: defaults.triggerByCount,
+            triggerCount = read(KEY_COUNT, defaults.triggerCount) as? Int ?: defaults.triggerCount,
+            fallbackKeepRounds = read(KEY_KEEP_ROUNDS, defaults.fallbackKeepRounds) as? Int
+                ?: defaults.fallbackKeepRounds,
+            retainRatio = read(KEY_RETAIN_RATIO, defaults.retainRatio) as? Float
+                ?: defaults.retainRatio,
+            retainTokens = read(KEY_RETAIN_TOKENS, defaults.retainTokens) as? Int
+                ?: defaults.retainTokens,
+            summaryModel = read(KEY_SUMMARY_MODEL, defaults.summaryModel) as? String
+                ?: defaults.summaryModel,
+            agentDriven = read(KEY_AGENT_DRIVEN, defaults.agentDriven) as? Boolean
+                ?: defaults.agentDriven
+        )
+    )
+
+    /** 默认策略：缺键时的取值来源，也是设置页「恢复默认」与测试的参照。 */
+    private val defaults = ContextPolicy()
+
     /** 从 prefs 读策略并归一化；越界的保留预算会回落并记一条告警。 */
     fun load(context: Context): ContextPolicy {
         val p = prefs(context)
-        val policy = normalize(
-            ContextPolicy(
-                enabled = p.getBoolean(KEY_ENABLED, true),
-                triggerRatio = p.getFloat(KEY_RATIO, ContextPolicy.DEFAULT_TRIGGER_RATIO),
-                triggerByCount = p.getBoolean(KEY_BY_COUNT, true),
-                triggerCount = p.getInt(KEY_COUNT, ContextPolicy.DEFAULT_TRIGGER_COUNT),
-                fallbackKeepRounds = p.getInt(KEY_KEEP_ROUNDS, ContextPolicy.DEFAULT_KEEP_ROUNDS),
-                // 旧版本 prefs 无这两个键：getFloat/getInt 的默认值即为兜底
-                retainRatio = p.getFloat(KEY_RETAIN_RATIO, ContextPolicy.DEFAULT_RETAIN_RATIO),
-                retainTokens = p.getInt(KEY_RETAIN_TOKENS, 0),
-                summaryModel = p.getString(KEY_SUMMARY_MODEL, null).orEmpty()
-            )
-        )
+        val policy = decode { key, def ->
+            when (def) {
+                is Boolean -> p.getBoolean(key, def)
+                is Int -> p.getInt(key, def)
+                is Float -> p.getFloat(key, def)
+                is String -> p.getString(key, def) ?: def
+                else -> def
+            }
+        }
         warnIfRetainClamped(policy)
         return policy
     }
@@ -156,16 +228,16 @@ object ContextStore {
     /** 归一化后写入 prefs：越界值在这一步被夹住，写盘后由调用方负责刷新界面。 */
     fun save(context: Context, policy: ContextPolicy) {
         val p = normalize(policy)
-        prefs(context).edit()
-            .putBoolean(KEY_ENABLED, p.enabled)
-            .putFloat(KEY_RATIO, p.triggerRatio)
-            .putBoolean(KEY_BY_COUNT, p.triggerByCount)
-            .putInt(KEY_COUNT, p.triggerCount)
-            .putInt(KEY_KEEP_ROUNDS, p.fallbackKeepRounds)
-            .putFloat(KEY_RETAIN_RATIO, p.retainRatio)
-            .putInt(KEY_RETAIN_TOKENS, p.retainTokens)
-            .putString(KEY_SUMMARY_MODEL, p.summaryModel)
-            .apply()
+        val editor = prefs(context).edit()
+        for ((key, value) in encode(p)) {
+            when (value) {
+                is Boolean -> editor.putBoolean(key, value)
+                is Int -> editor.putInt(key, value)
+                is Float -> editor.putFloat(key, value)
+                is String -> editor.putString(key, value)
+            }
+        }
+        editor.apply()
         warnIfRetainClamped(p)
     }
 
@@ -258,16 +330,24 @@ fun contextSummarySystemText(summary: String): String =
     "以下是本次会话更早对话的摘要（由你此前生成，不是用户的新发言，供你续接任务用）：\n" + summary
 
 /**
- * 摘要分界的唯一校验：只有「落在 user 消息边界、且在范围内」时才生效，失效一律返回 0（发全量最安全）。
+ * 分界校验：`saved` 是「已覆盖条数」，不是数组下标。
  *
- * 聊天页与定时任务都从这里取分界：两处各写一遍，一旦对历史长度或角色的判断分叉，
- * 请求视图与水位估算就会对不上。
+ * 合法域是 `[0, total]`，其中 `== total` 表示**覆盖全部**——`/clear` 写的就是这个值。
+ * 旧实现写成 `saved >= messages.size → 0`，于是「覆盖全部」永远判为不在允许范围；`handoverAt` 那个特判
+ * 就是为绕开它而加的，现在一并删掉。
+ *
+ * 必须先短路再判角色：`saved == total` 时根本不存在 `messages[saved]`，先取下标就必然越界。
+ * `saved < total` 时才要求分界落在整轮开头（user 消息），否则宁可退回全量也不把一轮切成半截。
  */
-fun validSummaryUpTo(messages: List<ChatMessage>, saved: Int): Int {
-    if (saved <= 0 || saved >= messages.size) return 0
-    if (messages[saved].role != "user") return 0
-    return saved
+fun validSummaryUpTo(total: Int, saved: Int, roleAt: (Int) -> String?): Int {
+    if (saved <= 0 || saved > total) return 0
+    if (saved == total) return saved
+    return if (roleAt(saved) == "user") saved else 0
 }
+
+/** 完整正文场景的便捷重载：列表长度即总量，角色直接从列表取。 */
+fun validSummaryUpTo(messages: List<ChatMessage>, saved: Int): Int =
+    validSummaryUpTo(messages.size, saved) { messages.getOrNull(it)?.role }
 
 /**
  * 请求视图的工具配对清洗：丢弃空 assistant 占位、孤立的 tool 消息，以及「有 tool_calls 但结果不完整」的整组。
@@ -361,7 +441,7 @@ object ContextCompactor {
      * 按 token 预算算保留区的起点（0 = 一条都不裁）。
      *
      * 从最后一条向前累加估算 token，超出预算即停止；再向前对齐到整轮开头，
-     * 避免将一轮拆成两半（tool 结果会成为孤立消息，接口直接报错）。
+     * 避免将一轮拆分为两半（tool 结果会成为孤立消息，接口直接报错）。
      * 起点永远落在 user 边界上，和 [tailStartIndex] 同一套边界规则。
      */
     fun tailStartByBudget(history: List<ChatMessage>, budgetTokens: Int): Int {

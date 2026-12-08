@@ -244,7 +244,7 @@ fun SchedulePage(onBack: () -> Unit) {
         }
     }
 
-    // 删除确认：数据与闹钟必须同时删除，仅删除一侧会留下无效闹钟或无效任务
+    // 删除确认：数据与闹钟必须同时删除，仅删除一侧会留下不可用的闹钟或任务
     pendingDelete?.let { task ->
         AlertDialog(
             onDismissRequest = { pendingDelete = null },

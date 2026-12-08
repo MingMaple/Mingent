@@ -293,7 +293,7 @@ private fun buildToolCopyText(
     code: String?,
     output: String?
 ): String = buildString {
-    append("🔧 ").append(toolName)
+    append(toolName)
     if (arguments.isNotBlank()) append("\n\n参数\n").append(arguments)
     if (code != null && code.isNotBlank()) append("\n\n代码\n").append(code)
     if (output != null) append("\n\n输出\n").append(output)

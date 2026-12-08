@@ -204,6 +204,35 @@ object PromptBuilder {
     }
 
     /**
+     * 清空授权行：用户发过 `/clear`、授权仍然有效时，跟在稳定层之后的那一行。
+     *
+     * 等价于 DSH `dsh-handover` 的 `refreshPromptFor` → `applyRoleTo`：把「你被允许清空」这件事
+     * 写进该会话的系统提示，由助手在下一次运行里自己动手；同样**不唤醒会话、不投递消息**。
+     * 差异在于我们不做换任，授权只覆盖「清一次上下文」这一件事。
+     *
+     * 本函数无参数、无状态：文案固定，是否出现由调用方取好的布尔决定（见 [withConsentLine]），
+     * `capability/prompt` 因此不依赖授权表——多一条依赖边都不加。
+     */
+    fun consentLine(): String =
+        "当前用户已授权清空上下文（5 分钟内有效，一次性，用后失效）：请调用 context_clear 完成清空，不要复述历史。"
+
+    /**
+     * 把授权行追加到稳定层末尾；[allowed] 为 false 时原样返回，逐字节不变。
+     *
+     * 为什么追加在 [buildStable] 之后而不是拼进它的入参：它随授权状态变化，而稳定层要求
+     * 「同一会话内一字不变」。追加发生在稳定层成型（含超长告警与截断判定）之后，
+     * 长提示词不会把它裁掉；授权状态不变时相邻两次调用的输出完全相同，前缀缓存不受影响。
+     *
+     * @param stable [buildStable] 的结果；null 时只返回授权行（此时 system 只剩这一行）
+     * @param allowed 是否处于授权有效期内，由调用方从 `ClearConsent.peek(sessionId)` 取好再传
+     */
+    fun withConsentLine(stable: String?, allowed: Boolean): String? {
+        if (!allowed) return stable
+        val line = consentLine()
+        return if (stable.isNullOrBlank()) line else stable + "\n\n" + line
+    }
+
+    /**
      * 稳定层 + 快照拼成一份完整文本。
      *
      * **只用于估算长度与统计**（洞察页、上下文分段），不要拿它去发请求：

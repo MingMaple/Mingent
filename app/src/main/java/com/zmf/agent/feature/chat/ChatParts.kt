@@ -779,10 +779,23 @@ internal sealed interface ChatItem {
         val userIndex: Int,
         val trigger: String? = null
     ) : ChatItem
+
+    /**
+     * 消息流顶部的单行状态按钮（与 DSH 同构）。
+     *
+     * 它**不是**摘要行、也不显示条数与时间：只表示「更早还有内容 + 现在能不能取」。
+     * 为什么不做「收敛成 N 条」的摘要行：DSH 实测就没有这种行，历史行一律保留，
+     * 折叠只发生在请求视图（`summaryUpTo`）那一层。
+     */
+    data class LoadEarlier(val state: EarlierState) : ChatItem
 }
 
-internal fun buildChatItems(all: List<ChatMessage>): List<ChatItem> {
+/** 折叠行的五态（文案见 [ChatMessageList]）。 */
+internal enum class EarlierState { IDLE, LOADING, BUSY, ERROR, END }
+
+internal fun buildChatItems(all: List<ChatMessage>, hasMore: Boolean = false): List<ChatItem> {
     val out = ArrayList<ChatItem>()
+    if (hasMore) out.add(ChatItem.LoadEarlier(EarlierState.IDLE))
     var i = 0
     var lastUserIndex = -1
     // 系统转交通知（后台任务结算、子智能体结论）不是用户发言：跳过气泡，只在紧随其后的回合上方留一行触发说明。
@@ -1102,7 +1115,7 @@ internal fun FileGlyph(tint: Color) {
  * 已发送的图片缩略图：边长恒定（[SentThumbSide]）、crop 填充，点开详情、长按弹菜单。
  *
  * 尺寸恒定是关键：按原图比例铺开时，一条消息中竖图与横图的高度可相差半屏，外观差异明显。
- * 手势走同一个 pointerInput（见 [pressOrTap]）：拆成 clickable + 长按两个修饰符时，
+ * 手势走同一个 pointerInput（见 [pressOrTap]）：拆分为 clickable + 长按两个修饰符时，
  * 长按弹出菜单后手指一松，clickable 还会照常点一次，直接跳进详情页。
  */
 @Composable
@@ -1781,23 +1794,26 @@ private suspend fun scrollToBottomEdge(state: LazyListState, itemBottom: Int, bo
  * 此前的 animateScrollToItem(顶部对齐) + animateScrollBy(补差) 为两段，
  * 中间那一帧会停在最近一轮回复气泡的头部（「思考了 N 秒」那一行），
  * 用户看到的就是「先翻到思考、再翻回底部」。
+ *
+ * 返回值只服务于诊断日志（走的哪条分支、补差多少像素），不参与业务判定。
  */
-internal suspend fun settleToBottom(state: LazyListState, lastIndex: Int, bottomInsetPx: Int) {
-    if (lastIndex < 0) return
+internal suspend fun settleToBottom(state: LazyListState, lastIndex: Int, bottomInsetPx: Int): String {
+    if (lastIndex < 0) return "跳过（无跟随下标）"
     val info = state.layoutInfo.visibleItemsInfo.lastOrNull { it.index == lastIndex }
     if (info == null) {
         // 最后一条完全移出视口，视口高度减少超过半屏：只能先将其带入视口；
         // 该情形下不存在「气泡头部短暂显示」的画面。
         state.animateScrollToItem(lastIndex)
-        return
+        return "animateScrollToItem(末条在视口外)"
     }
     val overflow = info.offset + info.size - (state.layoutInfo.viewportEndOffset - bottomInsetPx)
-    if (overflow <= 0) return
+    if (overflow <= 0) return "不动（overflow=" + overflow + "）"
     state.animateScrollBy(overflow.toFloat(), Motion.spring())
     // 动画只走完「可量出」的那一段；仍有余量时补至末尾，避免底部残留空区。
     if (state.canScrollForward) {
         state.scroll { scrollBy(state.layoutInfo.viewportSize.height.toFloat()) }
     }
+    return "animateScrollBy(overflow=" + overflow + ")"
 }
 
 /**
@@ -1898,4 +1914,60 @@ internal fun rememberThumbnail(file: File, edgePx: Int): Bitmap? {
         value = withContext(Dispatchers.IO) { decodeSampledBitmap(file.absolutePath, edgePx) }
     }
     return bitmap
+}
+
+/**
+ * 前插 [added] 条之后，原本位于 [index] 的那一条的新下标。
+ *
+ * 为什么要单独一个函数：滚动锚定错一位，用户看到的就是「点了加载更早，视线被甩走」。
+ * 把它做成纯函数，单测能钉住，界面代码里只做一次加法。
+ */
+internal fun anchorIndexAfterPrepend(index: Int, added: Int): Int = index + added
+
+/** 一条会话上次离开时的阅读位置：**绝对序号** + 项内像素偏移。 */
+internal data class ScrollAnchor(val ordinal: Int, val offset: Int)
+
+/**
+ * 进程内的会话阅读位置表（不落盘）。
+ *
+ * 为什么用绝对序号而不是窗口内下标：往前加载一页后所有下标都会平移，
+ * 存下标的话「切回来」就会停在错误的位置。绝对序号与窗口无关，天然稳。
+ *
+ * 为什么冷启动不恢复：与 DSH 同口径——重启后应当回到最新一条，而不是上次翻到一半的旧位置。
+ */
+internal object SessionScrollMemory {
+
+    private val anchors = HashMap<String, ScrollAnchor>()
+
+    fun save(sessionId: String, ordinal: Int, offset: Int) {
+        if (sessionId.isEmpty()) return
+        anchors[sessionId] = ScrollAnchor(ordinal, offset)
+    }
+
+    /** 只读查看，不消费；应用成功后再 [forget]。 */
+    fun peek(sessionId: String): ScrollAnchor? = anchors[sessionId]
+
+    fun forget(sessionId: String) {
+        anchors.remove(sessionId)
+    }
+}
+
+/** 恢复目标：列表位置 + 是否被夹取（供调用方记日志）。 */
+internal data class RestoreTarget(val index: Int, val clamped: Boolean)
+
+/**
+ * 把「绝对序号」换算成列表位置。
+ *
+ * @param targetOrdinal 要恢复到的消息绝对序号
+ * @param windowStart 当前窗口第一条的绝对序号
+ * @param itemStarts 每个列表项第一条消息的**窗口内**下标（不含折叠行，升序）
+ * @return 命中的项位置；目标早于窗口首条时夹到 0 并标记 clamped（正常不该发生）
+ */
+internal fun restoreItemIndex(targetOrdinal: Int, windowStart: Int, itemStarts: List<Int>): RestoreTarget {
+    if (itemStarts.isEmpty()) return RestoreTarget(-1, false)
+    val local = targetOrdinal - windowStart
+    if (local <= itemStarts.first()) return RestoreTarget(0, local < itemStarts.first())
+    var best = 0
+    for (i in itemStarts.indices) if (itemStarts[i] <= local) best = i
+    return RestoreTarget(best, false)
 }

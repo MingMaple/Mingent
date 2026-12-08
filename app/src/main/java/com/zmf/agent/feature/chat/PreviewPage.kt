@@ -254,7 +254,7 @@ private fun PreviewBody(
         source.kind == FileKind.IMAGE -> ImageBody(source, modifier)
         source.kind == FileKind.VIDEO -> PreviewNotice(
             title = "本应用没有内置播放器",
-            detail = "点右上角的分享按钮，选择一个能播放它的应用。",
+            detail = "点击右上角的分享按钮，选择一个能播放它的应用。",
             modifier = modifier
         )
         source.kind == FileKind.DOCX -> DocxBody(source, modifier, onWebHide)
@@ -263,7 +263,7 @@ private fun PreviewBody(
         source.kind == FileKind.TEXT -> TextBody(source, markdown = false, modifier = modifier)
         else -> PreviewNotice(
             title = "该格式暂不支持预览",
-            detail = "点右上角的分享按钮，交给能打开它的应用查看。",
+            detail = "点击右上角的分享按钮，交给能打开它的应用查看。",
             modifier = modifier
         )
     }

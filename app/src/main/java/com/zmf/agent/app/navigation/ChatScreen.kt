@@ -161,8 +161,8 @@ fun ChatScreen(
     // ChatItem 只持有下标（UserItem 另持消息引用，不复制正文），条目结构因此只随「消息条数」变化：
     // 流式逐 token 改写末条内容时无需重建列表，正文由各行按索引读取最新消息自行刷新。
     // 原先以末条消息实例为键，流式每个 token 都会重扫全量消息并重建整个列表。
-    val items = remember(viewModel.currentSessionId, messageCount) {
-        buildChatItems(viewModel.messages)
+    val items = remember(viewModel.currentSessionId, messageCount, viewModel.showEarlierRow) {
+        buildChatItems(viewModel.messages, viewModel.showEarlierRow)
     }
 
     // 状态行的轮数与步数在 ViewModel 中为计算属性：轮数需遍历全部消息，步数需遍历会话表。

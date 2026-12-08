@@ -14,6 +14,7 @@ import com.zmf.agent.core.store.GoalStore
 import com.zmf.agent.core.store.PlanDoc
 import com.zmf.agent.core.store.PlanStore
 import com.zmf.agent.core.store.label
+import com.zmf.agent.uikit.common.NoticeCenter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -21,7 +22,7 @@ import kotlinx.coroutines.withContext
 private const val PLAN_APPROVE_TEXT = "按计划开始执行"
 
 /**
- * 计划模式、计划与目标、以及四条斜杠命令（/plan /goal /compact /permission）。
+ * 计划模式、计划与目标、以及五条斜杠命令（/plan /goal /compact /permission /clear）。
  *
  * 从 [ChatViewModel] 拆出，行为不变：状态字段名与原成员逐字一致，方法体原样保留；
  * 消息发送、权限切换、压缩与界面提示均以构造 lambda 注入，不反向持有 ViewModel。
@@ -34,6 +35,8 @@ class PlanGoalController(
     private val reportError: (String?) -> Unit,
     private val applyPermission: (PermissionLevel) -> Unit,
     private val summarizeNow: () -> Unit,
+    /** 授予一次清空授权，返回剩余有效分钟数（提示条文案按它写，不写死常量）。 */
+    private val grantClear: () -> Int,
     private val sendNow: (String, Boolean) -> Unit
 ) {
 
@@ -107,8 +110,27 @@ class PlanGoalController(
             "goal" -> handleGoalCommand(arg)
             "compact" -> handleCompactCommand()
             "permission" -> handlePermissionCommand(arg)
+            "clear" -> handleClearCommand()
             else -> false
         }
+    }
+
+    /**
+     * `/clear`：只**授权**，不执行清空。
+     *
+     * 与 DSH `dsh-handover` 的 `/allow-reset` 同构：命令做三件事——记下授权、刷新该会话的系统提示段、
+     * 回一句人话。真正的清空由助手在自己的下一次运行里调 `context_clear` 完成，落在回合结束。
+     * 命中即消费：不论成败都不把这句话作为消息发出去，也不起回合、不写正文。
+     */
+    private fun handleClearCommand(): Boolean {
+        if (isStreaming()) {
+            reportError("正在生成，本轮结束再发送 /clear")
+            return true
+        }
+        // 分钟数由授权回执给出：有效期调整时这里不需要跟着改字面量
+        val minutes = grantClear()
+        NoticeCenter.success("已允许本会话在 " + minutes + " 分钟内清空一次（用后即失效）")
+        return true
     }
 
     /**

@@ -76,7 +76,7 @@ class AppScreenCapture(context: Context) : ScreenCapture {
         val width = decor.width.takeIf { it > 0 } ?: metrics.widthPixels
         val height = decor.height.takeIf { it > 0 } ?: metrics.heightPixels
         if (width <= 0 || height <= 0) {
-            return captureFailed("本应用窗口尺寸无效：必须等待界面完成布局后重试。")
+            return captureFailed("本应用窗口尺寸不可用：必须等待界面完成布局后重试。")
         }
         val bitmap = try {
             Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)

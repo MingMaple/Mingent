@@ -124,7 +124,7 @@ object ApiConfig {
         return if (saved.isNullOrBlank()) ProviderCatalog.DEFAULT_EFFORT else saved
     }
 
-    /** 保存思考强度；非法值由 [loadThinkingEffort] 与 [effortLabel] 负责回落。 */
+    /** 保存思考强度；取值不在允许范围时由 [loadThinkingEffort] 与 [effortLabel] 负责回落。 */
     fun saveThinkingEffort(context: Context, effort: String) {
         prefs(context).edit().putString(KEY_EFFORT, effort).apply()
     }

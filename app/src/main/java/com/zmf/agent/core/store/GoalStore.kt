@@ -177,7 +177,7 @@ object GoalStore {
         }
     }
 
-    /** 阶段名 → 枚举；无法识别的取值（旧文件或手工修改）一律按 ACTIVE，避免目标停留在无效状态。 */
+    /** 阶段名 → 枚举；无法识别的取值（旧文件或手工修改）一律按 ACTIVE，避免目标停留在不可用状态。 */
     private fun parsePhase(raw: String): GoalPhase = when (raw.trim().uppercase()) {
         GoalPhase.PAUSED.name -> GoalPhase.PAUSED
         GoalPhase.NEEDS_USER.name -> GoalPhase.NEEDS_USER

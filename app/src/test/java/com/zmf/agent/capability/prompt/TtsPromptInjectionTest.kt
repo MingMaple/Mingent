@@ -8,138 +8,142 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 语音朗读提示的状态机判定（第十四批，DSH retained-diff 语义）：
- * 开启态只在状态变化时写入一次开启语（此后由历史携带，不重复写入）；
- * 关闭后仅对注入过的会话写入一次恢复语；从未注入过的会话不误报；
- * 最后一次开启语被摘要覆盖时在本轮重新写入一次（rearm）。
+ * 朗读口径的注入判定（2026-11-27 定稿）：
+ *
+ * - 只在**切换**时写一次，写在当轮 opener 上，此后随历史携带（每轮零成本）；
+ * - 开启写完整的朗读策略，关闭写完整的普通写作策略——不是「一份策略 + 一句撤销」；
+ * - 没用过这个功能的会话零注入；
+ * - 状态表两列：`state` 与 `at`（提示的绝对序号），每轮只做整数比较判断是否仍生效。
  */
 class TtsPromptInjectionTest {
 
-    /** 开关开 + 未注入（`none`）：写入开启语并记 `on`。 */
+    private fun decide(
+        switchOn: Boolean,
+        state: String = SessionPreference.TTS_PROMPT_NONE,
+        at: Int = -1,
+        total: Int = 10,
+        covered: Int = 0,
+        opener: Int = 10
+    ) = TtsPromptInjection.decide(switchOn, state, at, total, covered, opener)
+
+    /** 开启且历史里没有生效的朗读口径：写一次，记 `on` 与序号。 */
     @Test
-    fun switchOnFromNoneInjectsEnable() {
-        val decision = TtsPromptInjection.decide(
-            switchOn = true,
-            state = SessionPreference.TTS_PROMPT_NONE
-        )
-        assertEquals(TtsPromptInjection.ENABLE_TEXT, decision.text)
-        assertEquals(SessionPreference.TTS_PROMPT_ON, decision.newState)
+    fun switchOnWritesSpeakPolicyOnceAndRecordsOrdinal() {
+        val d = decide(switchOn = true, opener = 10)
+        assertEquals(TtsPromptInjection.SPEAK_STYLE_LINE, d.text)
+        assertEquals(TtsPromptInjection.KIND_SPEAK, d.kind)
+        assertEquals(SessionPreference.TTS_PROMPT_ON, d.newState)
+        assertEquals(10, d.newAt)
     }
 
-    /** 开关开 + 已是 `on`：不再写入（历史里已带开启语，retained-diff 语义）。 */
+    /** 已生效（状态 `on` 且序号仍在发送范围内）：不再写，避免历史膨胀。 */
     @Test
-    fun switchOnAlreadyArmedWritesNothing() {
-        val decision = TtsPromptInjection.decide(
-            switchOn = true,
-            state = SessionPreference.TTS_PROMPT_ON
-        )
-        assertNull(decision.text)
-        assertEquals(SessionPreference.TTS_PROMPT_ON, decision.newState)
+    fun alreadyArmedWritesNothing() {
+        val d = decide(switchOn = true, state = SessionPreference.TTS_PROMPT_ON, at = 3)
+        assertNull(d.text)
+        assertEquals(SessionPreference.TTS_PROMPT_ON, d.newState)
+        assertEquals(3, d.newAt)
     }
 
-    /** 开关开 + `on` + 最后一次开启语已被摘要覆盖：重新写入一次开启语（rearm）。 */
+    /** 关闭且历史里有生效的朗读口径：写一次完整的普通写作策略，状态归 `none`。 */
     @Test
-    fun switchOnRearmsAfterSummaryCoversNotice() {
-        val decision = TtsPromptInjection.decide(
-            switchOn = true,
-            state = SessionPreference.TTS_PROMPT_ON,
-            rearmNeeded = true
-        )
-        assertEquals(TtsPromptInjection.ENABLE_TEXT, decision.text)
-        assertEquals(SessionPreference.TTS_PROMPT_ON, decision.newState)
+    fun switchOffWritesFullPlainPolicyOnce() {
+        val d = decide(switchOn = false, state = SessionPreference.TTS_PROMPT_ON, at = 3, opener = 12)
+        assertEquals(TtsPromptInjection.PLAIN_STYLE_LINE, d.text)
+        assertEquals(TtsPromptInjection.KIND_PLAIN, d.kind)
+        assertEquals(SessionPreference.TTS_PROMPT_NONE, d.newState)
+        assertEquals(12, d.newAt)
     }
 
-    /** 开关开 + `off-pending`（关闭后又重新开启）：写入开启语并记 `on`。 */
+    /** 关闭且没有生效的口径：零注入——关闭态对没用过该功能的会话不产生任何文本。 */
     @Test
-    fun switchOnFromPendingReinjectsEnable() {
-        val decision = TtsPromptInjection.decide(
-            switchOn = true,
-            state = SessionPreference.TTS_PROMPT_OFF_PENDING
-        )
-        assertEquals(TtsPromptInjection.ENABLE_TEXT, decision.text)
-        assertEquals(SessionPreference.TTS_PROMPT_ON, decision.newState)
+    fun switchOffWithoutArmedPolicyInjectsNothing() {
+        val d = decide(switchOn = false, state = SessionPreference.TTS_PROMPT_NONE, at = -1)
+        assertNull(d.text)
+        assertEquals(SessionPreference.TTS_PROMPT_NONE, d.newState)
+        assertEquals(-1, d.newAt)
     }
 
-    /** 开关关 + `on`：写入一次恢复语，状态记 `off-pending`。 */
+    /** 缺省偏好（默认关闭）下新会话零注入。 */
     @Test
-    fun switchOffAfterOnWritesRestoreOnce() {
-        val decision = TtsPromptInjection.decide(switchOn = false, state = SessionPreference.TTS_PROMPT_ON)
-        assertEquals(TtsPromptInjection.RESTORE_TEXT, decision.text)
-        assertEquals(SessionPreference.TTS_PROMPT_OFF_PENDING, decision.newState)
+    fun defaultPreferenceLeavesFreshSessionUntouched() {
+        val d = decide(switchOn = TtsPrefs.DEFAULT_WRITE_FOR_SPEECH)
+        assertNull(d.text)
     }
 
-    /** 开关关 + `off-pending`：恢复语已写入过，本回合不写，状态归位 `none`。 */
+    /** 提示被回滚裁掉（序号越界）：视为已无口径，开关还开着时重新注入。 */
     @Test
-    fun switchOffPendingSettlesToNoneWithoutNotice() {
-        val decision = TtsPromptInjection.decide(
-            switchOn = false,
-            state = SessionPreference.TTS_PROMPT_OFF_PENDING
-        )
-        assertNull(decision.text)
-        assertEquals(SessionPreference.TTS_PROMPT_NONE, decision.newState)
+    fun rolledBackNoticeIsReinjected() {
+        val d = decide(switchOn = true, state = SessionPreference.TTS_PROMPT_ON, at = 30, total = 12)
+        assertEquals(TtsPromptInjection.SPEAK_STYLE_LINE, d.text)
+        assertEquals(SessionPreference.TTS_PROMPT_ON, d.newState)
     }
 
-    /** 开关关 + `none`：什么都不做（老会话不误报），状态保持 `none` 不产生写入。 */
+    /** 提示被摘要覆盖（序号落在分界之前）：同上，重新注入。 */
     @Test
-    fun switchOffNeverInjectedStaysSilent() {
-        val decision = TtsPromptInjection.decide(switchOn = false, state = SessionPreference.TTS_PROMPT_NONE)
-        assertNull(decision.text)
-        assertEquals(SessionPreference.TTS_PROMPT_NONE, decision.newState)
-    }
-
-    /** 开关关 + 不认识的旧值：按 `none` 处理，不写入、归位 `none`。 */
-    @Test
-    fun unknownLegacyStateFallsBackToNone() {
-        val decision = TtsPromptInjection.decide(switchOn = false, state = "legacy-value")
-        assertNull(decision.text)
-        assertEquals(SessionPreference.TTS_PROMPT_NONE, decision.newState)
+    fun compactedNoticeIsReinjected() {
+        val d = decide(switchOn = true, state = SessionPreference.TTS_PROMPT_ON, at = 3, covered = 8)
+        assertEquals(TtsPromptInjection.SPEAK_STYLE_LINE, d.text)
     }
 
     /**
-     * 偏好缺省值直接喂进状态机：新会话（`none`）在缺省值下不产生任何提示。
+     * 关闭态 + 提示已被摘要覆盖：不写。
      *
-     * 这条测的是「新会话零干扰」的代码侧前提——缺省值一旦被改成开启，
-     * 所有未主动开启的会话都会凭空多出一条开启语，本条立即失败。
+     * 摘要已把那条朗读口径挡在发送范围之外，模型本来就看到它了，没有需要撤销的内容；
+     * 此时再写一份普通写作策略等于给「从没用过该功能」的会话也加一段口径。
      */
     @Test
-    fun defaultPreferenceKeepsFreshSessionSilent() {
-        val decision = TtsPromptInjection.decide(
-            switchOn = TtsPrefs.DEFAULT_WRITE_FOR_SPEECH,
-            state = SessionPreference.TTS_PROMPT_NONE
-        )
-        assertNull(decision.text)
-        assertEquals(SessionPreference.TTS_PROMPT_NONE, decision.newState)
+    fun switchOffAfterCompactionWritesNothing() {
+        val d = decide(switchOn = false, state = SessionPreference.TTS_PROMPT_ON, at = 3, covered = 8)
+        assertNull(d.text)
+        assertEquals(SessionPreference.TTS_PROMPT_NONE, d.newState)
+        assertEquals(-1, d.newAt)
     }
 
-    /** 文案长度上限：开启语 ≤120 字、恢复语 ≤80 字（与委派口径一致）。 */
+    /** 旧数据状态 `off-pending`：按「历史里无生效口径」处理。 */
+    @Test
+    fun legacyPendingStateTreatedAsNoPolicy() {
+        assertEquals(
+            SessionPreference.TTS_PROMPT_NONE,
+            TtsPromptInjection.effectiveState(SessionPreference.TTS_PROMPT_OFF_PENDING, 3, 10, 0)
+        )
+    }
+
+    /** 开关的与：任一关闭都不算开启。 */
+    @Test
+    fun activeRequiresBothSwitches() {
+        assertTrue(TtsPromptInjection.active(writeForSpeech = true, ttsEnabled = true))
+        assertTrue(!TtsPromptInjection.active(writeForSpeech = true, ttsEnabled = false))
+        assertTrue(!TtsPromptInjection.active(writeForSpeech = false, ttsEnabled = true))
+    }
+
+    /** 两份文案都要能长期挂在历史里：朗读 ≤200 字、普通 ≤140 字。 */
     @Test
     fun textsStayWithinLengthBudget() {
-        assertTrue(TtsPromptInjection.ENABLE_TEXT.length <= 120)
-        assertTrue(TtsPromptInjection.RESTORE_TEXT.length <= 80)
+        assertTrue(TtsPromptInjection.SPEAK_STYLE_LINE.length <= 200)
+        assertTrue(TtsPromptInjection.PLAIN_STYLE_LINE.length <= 140)
     }
 
-    /** 全流程演练：开启写一次 → 连续开启轮不再写 → 关闭轮写一次恢复 → 再下一轮无。 */
+    /** 普通写作策略必须是正向口径：写清现在**可以**用什么。 */
+    @Test
+    fun plainPolicyStatesWhatIsAllowed() {
+        val text = TtsPromptInjection.PLAIN_STYLE_LINE
+        assertTrue(text.contains("列表"))
+        assertTrue(text.contains("表格"))
+        assertTrue(text.contains("代码块"))
+        assertTrue(!text.startsWith("语音朗读已关闭"))
+    }
+
+    /** 全流程：开（写一次）→ 继续开（不写）→ 关（写一次普通）→ 继续关（不写）。 */
     @Test
     fun fullCycleWritesExactlyOncePerTransition() {
-        var state = SessionPreference.TTS_PROMPT_NONE
-        // 开启：写一次开启语
-        val on = TtsPromptInjection.decide(switchOn = true, state = state)
-        assertEquals(TtsPromptInjection.ENABLE_TEXT, on.text)
-        state = on.newState
-        // 后续开启轮：历史已携带，不再写
-        repeat(2) {
-            val keep = TtsPromptInjection.decide(switchOn = true, state = state)
-            assertNull(keep.text)
-            state = keep.newState
-        }
-        assertEquals(SessionPreference.TTS_PROMPT_ON, state)
-        // 关闭后的下一轮：恰一次恢复语
-        val restore = TtsPromptInjection.decide(switchOn = false, state = state)
-        assertEquals(TtsPromptInjection.RESTORE_TEXT, restore.text)
-        state = restore.newState
-        // 再下一轮：无任何写入
-        val after = TtsPromptInjection.decide(switchOn = false, state = state)
+        val on = decide(switchOn = true, opener = 4)
+        assertEquals(TtsPromptInjection.SPEAK_STYLE_LINE, on.text)
+        val keep = decide(switchOn = true, state = on.newState, at = on.newAt, total = 6)
+        assertNull(keep.text)
+        val off = decide(switchOn = false, state = keep.newState, at = keep.newAt, total = 8, opener = 8)
+        assertEquals(TtsPromptInjection.PLAIN_STYLE_LINE, off.text)
+        val after = decide(switchOn = false, state = off.newState, at = off.newAt, total = 10)
         assertNull(after.text)
-        assertEquals(SessionPreference.TTS_PROMPT_NONE, after.newState)
     }
 }

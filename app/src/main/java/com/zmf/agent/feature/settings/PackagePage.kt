@@ -908,7 +908,7 @@ private fun SkillRow(entry: SkillEntry, onEdit: () -> Unit, onDelete: () -> Unit
             } else {
                 // 描述是模型挑选技能的唯一依据，缺了等于这个技能不会被用到，必须让用户看见
                 Text(
-                    text = "缺少描述：模型无法判断何时使用，点按补上",
+                    text = "缺少描述：模型无法判断何时使用，点击补上",
                     modifier = Modifier.padding(top = 2.dp),
                     fontSize = 11.sp,
                     color = UiColors.accentFg
@@ -1101,7 +1101,7 @@ private suspend fun readSkills(context: Context): List<SkillEntry> =
 
 /**
  * 把 headers 文本解析成 Map：「Key: Value」一行一条。
- * 空行、没有冒号的行、key 为空的行直接跳过：宁可缺少一个请求头，也不写入无效键。
+ * 空行、没有冒号的行、key 为空的行直接跳过：宁可缺少一个请求头，也不写入不可用的键。
  */
 private fun parseHeaders(text: String): Map<String, String> {
     val map = LinkedHashMap<String, String>()
@@ -1117,7 +1117,7 @@ private fun parseHeaders(text: String): Map<String, String> {
 }
 
 /**
- * 把参数文本按空格拆成数组：UI 上是「空格分隔」的一行，存的是数组，
+ * 把参数文本按空格拆分为数组：UI 上是「空格分隔」的一行，存的是数组，
  * 因此单个参数中确实需要包含空格时，只能通过其它方式编辑 mcp.json（此处不解析引号，避免错误吞并字符）。
  */
 private fun parseArgs(text: String): List<String> =

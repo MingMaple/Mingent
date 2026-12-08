@@ -13,7 +13,7 @@ import java.util.Locale
 /**
  * 计费构成八段：七段上下文 + 输出。
  *
- * 口径与 DSH 一致：服务端给的 prompt tokens 是真实总额，按请求视图的估算占比拆成七段；
+ * 口径与 DSH 一致：服务端给的 prompt tokens 是真实总额，按请求视图的估算占比拆分为七段；
  * 输出直接取 completionTokens。八段合计 = 真实输入 + 输出。
  */
 data class LedgerComposition(

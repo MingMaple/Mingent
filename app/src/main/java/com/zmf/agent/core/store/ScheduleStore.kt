@@ -49,9 +49,8 @@ data class ScheduleTask(
     /**
      * 是否改用闹钟式排期。
      *
-     * 本机一旦发现本任务的触发时间被系统大幅推迟（判定逻辑在 feature/schedule 的 ScheduleRunner），
-     * 就置为 true，此后改用 `setAlarmClock` 排期：系统不会把它推迟，代价是状态栏出现闹钟图标。
-     * 正常机型永远不会被置位，也就不会出现该图标。
+     * 2026-12-08 起排期一律用 `setAlarmClock`（不会按非精确窗口降级），本字段恒为 true，
+     * 只为兼容旧数据与界面展示保留；读取旧文件中 false 的任务不会导致降级排期。
      */
     val clockAlarm: Boolean = false,
     /**
@@ -225,7 +224,7 @@ object ScheduleStore {
     }
 
     /**
-     * "HH:mm" 的下一个到达时刻（当天的时刻已过则顺延到次日）；格式非法时返回 0。
+     * "HH:mm" 的下一个到达时刻（当天的时刻已过则顺延到次日）；格式无法识别时返回 0。
      *
      * daily 与 once 共用：once 持久化时同样通过它把 "HH:mm" 换算为绝对毫秒 atMillis。
      */

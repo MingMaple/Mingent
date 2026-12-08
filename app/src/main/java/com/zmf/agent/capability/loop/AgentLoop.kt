@@ -1,5 +1,8 @@
 package com.zmf.agent.capability.loop
 
+import com.zmf.agent.capability.context.clear.ClearConsent
+import com.zmf.agent.capability.context.bands.ContextGate
+import com.zmf.agent.capability.context.bands.ContextGateRegistry
 import com.zmf.agent.capability.context.ContextCompactor
 import com.zmf.agent.capability.context.ContextPolicy
 import com.zmf.agent.capability.context.ToolResultPruner
@@ -154,7 +157,15 @@ class AgentLoop(
      *
      * 以前这里取默认 1,048,576，小窗口模型会算出错误的告警线；默认值保留只为未接线的调用方兜底。
      */
-    private val windowTokens: () -> Int = { ProviderCatalog.DEFAULT_CONTEXT_WINDOW }
+    private val windowTokens: () -> Int = { ProviderCatalog.DEFAULT_CONTEXT_WINDOW },
+    /**
+     * 三线闸门（阶段 2）：请求装配时问「要不要提示」，步边界问「要不要强制压缩」。
+     *
+     * 默认从进程登记处取（见 `ContextGateRegistry`）：构造点分散在聊天页、定时任务与子智能体，
+     * 逐个加参数会扩散改动面。定时任务与子智能体那条路径不登记，于是没有闸门——后台本就不生成摘要。
+     * 没有闸门时行为与阶段 1 完全一致：不提示、不压缩，只沿用已有的摘要视图。
+     */
+    private val contextGate: () -> ContextGate? = { ContextGateRegistry.current }
 ) {
 
     /**
@@ -164,6 +175,37 @@ class AgentLoop(
      * 按指纹跳过将导致第 2..N 轮工具调用缺少工作区约定。
      */
     private var injectedInstructionsHash: String? = null
+
+    /**
+     * 该次循环要不要启用三线闸门。
+     *
+     * 子智能体没有自己的会话与预算，它的 toolContext.sessionId 指向父会话：若也启用闸门，
+     * 就会在父会话上注入提示、甚至在不属于它的回合里压缩父会话。因此子智能体一律不启用。
+     */
+    private fun gateFor(ctx: ToolContext): ContextGate? =
+        if (ctx.isSubAgent) null else contextGate()
+
+    /**
+     * 本回合的清空授权状态：首次调用时从 `ClearConsent` 取定，此后整回合不再变化。
+     *
+     * 取定而不是每步重读，是为了让同一回合内的 system 首段逐字节稳定（缓存不变量）；
+     * 跨回合会重新取——新建循环实例本就不承载上一回合的状态。
+     *
+     * 子智能体一律不给：它的 `sessionId` 指向父会话，授权行会让它替父会话清空。
+     */
+    private fun clearConsentThisTurn(ctx: ToolContext): Boolean {
+        clearConsentForTurn?.let { return it }
+        val granted = !ctx.isSubAgent && ClearConsent.peek(ctx.sessionId)
+        clearConsentForTurn = granted
+        if (granted) {
+            FileLog.log(
+                "context",
+                "系统提示附清空授权行（本回合内固定）：" + ctx.sessionId,
+                sessionId = ctx.sessionId
+            )
+        }
+        return granted
+    }
 
     /**
      * 本回合「尚未发出」的消息下标下界，由 [run] 在开局时确定。
@@ -189,6 +231,15 @@ class AgentLoop(
      * 这个序号只给 `snapshot` 前缀的日志提供「本回合第几次请求」的上下文，不参与任何分支条件。
      */
     private var snapshotSeq = 0
+
+    /**
+     * 本回合是否把清空授权行拼进 system；null = 本回合还没有组装过请求。
+     *
+     * 只在**本回合首次组装**时读一次授权表：授权一次性，工具消费之后状态就变了；若每步都重读，
+     * 同一回合内 system 首段会中途改写，该回合其余步骤的前缀缓存全部作废。
+     * 冻结到回合末不影响语义——一次授权只对应一次清空，重复调用本来就会被工具拒绝。
+     */
+    private var clearConsentForTurn: Boolean? = null
 
     /**
      * 上一轮 provider 流的毫秒数。
@@ -475,12 +526,13 @@ class AgentLoop(
          */
         unattended: Boolean = false,
         /**
-         * 语音朗读提示文本：仅在**本回合由循环代为追加 opener**（[userText] 非空）时使用，
-         * 写进该条 opener 的 `ttsNotice` 字段并随消息持久化。聊天页的 opener 由调用方
-         * 先行追加（字段已在消息上），传默认值即可。判定与状态机见
-         * [com.zmf.agent.capability.prompt.TtsPromptInjection]。
+         * 朗读口径文本：仅在**本回合由循环代为追加 opener**（[userText] 非空）时使用，写进该条
+         * opener 的 `ttsNotice` 字段并随消息持久化。聊天页的 opener 由调用方先行追加（字段已在消息上），
+         * 传默认值即可。判定见 [com.zmf.agent.capability.prompt.TtsPromptInjection]。
          */
-        ttsNoticeOnUserText: String? = null
+        ttsNoticeOnUserText: String? = null,
+        /** 与 [ttsNoticeOnUserText] 配套的口径种类（`speak` / `plain`），供状态表校验。 */
+        ttsNoticeKindOnUserText: String = ""
     ): Int {
         if (userText != null) {
             messages.add(
@@ -490,7 +542,8 @@ class AgentLoop(
                     images = images,
                     imageDataUrls = imageDataUrls,
                     programmatic = userTextProgrammatic,
-                    ttsNotice = ttsNoticeOnUserText.orEmpty()
+                    ttsNotice = ttsNoticeOnUserText.orEmpty(),
+                    ttsNoticeKind = if (ttsNoticeOnUserText.isNullOrEmpty()) "" else ttsNoticeKindOnUserText
                 )
             )
         }
@@ -598,7 +651,7 @@ class AgentLoop(
                     }
                 }
                 if (!completed) {
-                    // 无法恢复（未接线 / 未开启压缩 / 压缩无效）或重发仍失败：原样返回提供方信息，
+                    // 无法恢复（未接线 / 未开启压缩 / 压缩未生效）或重发仍失败：原样返回提供方信息，
                     // 不包装为「压缩失败」，也不吞没：用户需要看到提供方的原始说明
                     if (lastFailure.isNotEmpty()) ui.onFailure(lastFailureCode, lastFailure)
                     return round
@@ -625,7 +678,7 @@ class AgentLoop(
                         if (call.name == PLAN_TOOL) producedPlan = true
                         // 屏障②：执行有副作用的工具之前落盘。
                         // 仅为「已派发」保留证据：若在工具执行中崩溃，重载后能看到该调用并补一条「结果未知」，
-                        // 而非让模型误判未执行或已执行。只读工具不写盘，避免无效 IO。
+                        // 而非让模型误判未执行或已执行。只读工具不写盘，避免多余的 IO。
                         if (registry.mutates(call)) checkpoint(onCheckpoint, "before-tool:" + call.name)
                     }
                     // 工具耗时按段墙钟计：并发段只算一次重叠区间，避免把并行时长累加成多份
@@ -689,6 +742,11 @@ class AgentLoop(
                 // 一步内多个只读工具之间的进度从此入盘：一步内执行两个工具后杀进程，
                 // 重启能看到这一步之前的全部消息与该步结果，不出现整轮丢失
                 checkpoint(onCheckpoint, "step")
+
+                // 步边界三线闸门（阶段 2）：工具结果已回注、下一次请求尚未组装，此处判一次水位。
+                // 到强制线就地压缩（同一回合最多一次，与回合开局判定共享标记）；提示不在这里注入——
+                // 它只进下一次请求的尾部（见上方 [RequestAssembly] 的 contextNotice）。
+                gateFor(toolContext)?.compactAtStepBoundary(toolContext.sessionId)
 
                 if (producedPlan) {
                     // 记入日志是因为该轮结束得「早」：无正文、无下一轮，排查时需确认由工具触发
@@ -858,7 +916,9 @@ class AgentLoop(
         // 此处仅判断「是否存在摘要」：摘要开关控制「自动触发」，手动压缩生成的摘要在任何情况下均应生效
         if (state.text.isNotEmpty()) {
             val upTo = state.upTo
-            if (upTo in 0 until history.size && history[upTo].role == "user") {
+            // upTo == history.size 表示「摘要覆盖了全部历史」：此时没有下一条可判角色，
+            // 先短路放行，否则会静默退回全量发送（旧写法 `0 until size` 的漏）。
+            if (upTo in 0..history.size && (upTo == history.size || history[upTo].role == "user")) {
                 start = upTo
                 withSummary = true
             } else {
@@ -941,29 +1001,25 @@ class AgentLoop(
         // 不修改 messages 与界面；同一段内容的折叠形态恒定，前缀缓存不会因其逐轮波动。
         val pruneActive = withSummary || (policy.enabled && state.fallback)
         val viewMessages = if (pruneActive) ToolResultPruner.prune(sanitized) else sanitized
-        val request = ArrayList<ChatMessage>(viewMessages.size + 1)
         // system 只放**稳定层**（身份 / 环境 / 权限事实 / 边界 / 工具总则 / 沙箱与删除 / 沟通 / 记忆 /
          // 计划确认 / Skill / 附加指令）：
          // 契约是同一会话内**一字不变**：它位于请求最前缀，只有保持恒定才能命中 provider 的前缀缓存。
-        // 会变的（权限档 / 计划模式 / 工作区 / 时间 / 摘要）全部走末尾的运行时快照。
-        // 用户改附加指令 / 导入删除 Skill 时稳定层文本会变：位置 0 一经发出即固定，变化改为
-        // 在历史之后追加一条完整的新 system（见 [stableSystemFor]），只有通道不支持历史内 system 时才替换。
-        val systemText = PromptBuilder.buildStable(input, windowTokens())
+         // 会变的（权限档 / 计划模式 / 工作区 / 时间 / 摘要）全部走末尾的运行时快照。
+         // 用户改附加指令 / 导入删除 Skill 时稳定层文本会变：位置 0 一经发出即固定，变化改为
+         // 在历史之后追加一条完整的新 system（见 [stableSystemFor]），只有通道不支持历史内 system 时才替换。
+        // 清空授权行：追加在稳定层成型**之后**，长提示词不会把它裁掉；用户整份覆盖提示词时不追加
+        // （覆盖即表示不需要额外注入）。授权状态在本回合内固定，因此相邻两步的 system 逐字节相同。
+        val systemText = PromptBuilder.withConsentLine(
+            PromptBuilder.buildStable(input, windowTokens()),
+            input.systemOverride.isNullOrBlank() && clearConsentThisTurn(toolContext)
+        )
         val (slotSystem, appendedSystem) = stableSystemFor(toolContext, systemText)
-        if (slotSystem != null) request.add(ChatMessage(role = "system", content = slotSystem))
 
         // 工作区指令文件（AGENTS.md / CLAUDE.md 系列）：每次请求前读取，用户修改文件后下一轮即生效。
          // 存在时必须每轮携带：指令仅进入请求视图、不写入 messages，请求视图每轮重建，
-        // 缺少一轮则模型少一轮约定可参考。位置固定在 system 之后、历史之前，前缀亦保持稳定。
+         // 缺少一轮则模型少一轮约定可参考。位置固定在 system 之后、历史之前，前缀亦保持稳定。
         val instructions = withContext(Dispatchers.IO) { AgentInstructions.load(toolContext.workspaceRoot) }
         if (instructions != null) {
-            request.add(
-                ChatMessage(
-                    role = "user",
-                    content = "<system-reminder>Instructions from: " + instructions.displayPath +
-                        "\n\n" + instructions.text + "</system-reminder>"
-                )
-            )
             FileLog.log(
                 "instructions",
                 "injected " + instructions.displayPath + " " + instructions.text.length +
@@ -980,59 +1036,39 @@ class AgentLoop(
             // 文件被删除时也要清除指纹：相同内容重新出现时仍能记录一行「内容已变」
             injectedInstructionsHash = null
         }
-        // 压缩检查点：一条独立的 user 消息，紧跟在 system / 工作区指令之后、历史原文之前。
-         // 为何如此放置：checkpoint 是**合成 user 消息**，
-        // 放在被遮蔽区间的原位（即第一个可动消息处），一次生成后冻结；node 0（system）永不进入压缩区间。
-        // 这样「system + 检查点」成为永久复用的前缀，之后只追加新消息，缓存不会被压缩反复打断。
-        if (withSummary) {
-            request.add(ChatMessage(role = "user", content = PromptBuilder.checkpointText(state.text)))
-        }
-        request.addAll(viewMessages)
 
-        // 运行状态以**独立的一条 user 消息**跟在所属用户消息之后，不得拼入用户消息正文：
-        // 拼入时模型会将其视为用户原话的一部分，曾两次回答「本轮消息未附带状态块」。
-        // 只识别新格式（抬头 = PromptBuilder.SNAPSHOT_MARKER）：旧会话中的旧快照带有权限档 / 计划模式，
-        // 拼回请求等于将过期状态重新提供给模型，一律跳过。
-        // 语音朗读提示（ttsNotice）同样在此展开：写入时即随消息持久化，位置随历史固定，
-        // 每轮请求在该消息之后展开为一条独立 system 消息（DSH RuntimeContextProjection 的
-        // retained-diff 语义——只在状态变化时写入一次，此后由历史原样携带，跨回合前缀不移动）。
+        // 位序与展开规则全在 [RequestAssembly]：system → 工作区指令 → 压缩检查点 → 正文 →
+         // 逐条展开（运行时快照）→ 朗读口径行 → 三线提示 → 尾部追加快照 → 追加 system（插在末尾快照之前）。
+         // 检查点是**合成 user 消息**，紧跟 system / 工作区指令之后、原文之前：这样
+         // 「system + 指令 + 检查点」成为永久复用的前缀，压缩不打断后续缓存。
+         // 拼装本身不读盘、不写日志，因此可以按「同一份历史 + 两份不同尾部快照」做逐字节断言。
+         // 三线提示（阶段 2）：只问这一次请求要不要带一段提示，同档只出现一次（去重键在会话字段里）。
+         // 提示走尾部块、绝不写进 messages：写历史会让从该条起的前缀缓存全部失效。
+         val tierNotice = gateFor(toolContext)?.noticeForRequest(toolContext.sessionId)
+         val request = ArrayList(
+             RequestAssembly.buildRequestMessages(
+                 system = slotSystem,
+                 instructions = instructions,
+                 checkpointSummary = if (withSummary) state.text else null,
+                 viewMessages = viewMessages,
+                 appendedSnapshot = appendedSnapshot,
+                 appendedSystem = appendedSystem,
+                 contextNotice = tierNotice
+             )
+         )
         val ttsNoticeSeen = request.any { it.role == "user" && it.ttsNotice.isNotEmpty() }
-        val withState = ArrayList<ChatMessage>(request.size + 4)
-        for (message in request) {
-            withState.add(message)
-            if (message.role == "user" && message.ttsNotice.isNotEmpty()) {
-                withState.add(ChatMessage(role = "system", content = message.ttsNotice))
-            }
-            if (message.role == "user" &&
-                message.runtimeSnapshot.startsWith(PromptBuilder.SNAPSHOT_MARKER)
-            ) {
-                withState.add(ChatMessage(role = "user", content = message.runtimeSnapshot))
-            }
-        }
-        request.clear()
-        request.addAll(withState)
-        // 两条只存在于请求视图的追加消息，顺序固定：历史 → 追加 system（稳定层变化）→ 追加快照（状态变化）。
-        // 都不写回 messages、不落盘：下一轮请求按原历史重建，历史段因此逐字节不变。
-        appendedSnapshot?.let { request.add(ChatMessage(role = "user", content = it)) }
-        if (appendedSystem != null) {
-            // 末尾是快照时把 system 插在它之前，请求保持「最后一条是 user」的形状
-            val trailingSnapshot = request.lastOrNull()?.let {
-                it.role == "user" && it.content.startsWith(PromptBuilder.SNAPSHOT_MARKER)
-            } == true
-            request.add(
-                if (trailingSnapshot) request.size - 1 else request.size,
-                ChatMessage(role = "system", content = appendedSystem)
-            )
-        }
-        // 序列前缀断言（仅 tts 生效会话记录）：把本次请求的消息序列与同一会话上一请求对比——
+
+        // 序列前缀断言（带朗读口径的会话才记）：把本次请求的消息序列与同一会话上一请求对比——
         // 前 K 条（K = 上一请求条数 − 其仅存在于请求视图的尾差）必须逐字节一致。
         // 朗读提示随消息持久化、位置恒定，属于序列的稳定部分；相邻请求（跨回合亦然）一致
-        // ⇒ 历史段未被改写、注入只出现在历史追加位，服务端前缀缓存可完整复用。
-        // 尾差 = 上一请求末尾「不写回消息」的追加条（追加快照 / 追加 system），本就不该出现在下一请求里。
+        // ⇒ 历史段未被改写，服务端前缀缓存可完整复用。
+        // 尾差 = 上一请求末尾「不写回消息」的追加条（三线提示 / 追加快照 / 追加 system）。
         if (ttsNoticeSeen) {
             val seqHash = shortHash(request.joinToString(SEQ_DELIM) { it.role + SEQ_ROLE_DELIM + it.content })
             val prev = lastSeqBySession[toolContext.sessionId]
-            val tailOnly = (if (appendedSnapshot != null) 1 else 0) + (if (appendedSystem != null) 1 else 0)
+            val tailOnly = (if (appendedSnapshot != null) 1 else 0) +
+                (if (appendedSystem != null) 1 else 0) +
+                (if (tierNotice != null) 1 else 0)
             val verdict = if (prev == null) {
                 "本进程该会话首次记录"
             } else {
@@ -1423,7 +1459,7 @@ class AgentLoop(
         content += contentFilter.flush()
         reasoning += reasoningFilter.flush()
         if (contentFilter.tripped || reasoningFilter.tripped) {
-            ui.onError("模型输出里出现了非法标记，已截断，不会显示到界面")
+            ui.onError("模型输出里出现了不在允许范围的标记，已截断，不会显示到界面")
         }
 
         // 空响应与 DSH 同样归为可重试失败：流正常结束却一个字都没有，多半是服务端瞬时问题
@@ -1547,7 +1583,7 @@ class DsmlFilter(private val label: String) {
             tripped = true
             val visible = pending.substring(0, hit)
             pending.setLength(0)
-            FileLog.log("dsml", label + " 命中非法标记，已截断（截断前 " + visible.length + " 字符）")
+            FileLog.log("dsml", label + " 命中不在允许范围的标记，已截断（截断前 " + visible.length + " 字符）")
             return visible
         }
         var keep = 0

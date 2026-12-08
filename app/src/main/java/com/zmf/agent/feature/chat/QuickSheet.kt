@@ -50,7 +50,7 @@ data class QuickProvider(val id: String, val name: String, val models: List<Stri
  * 模型 / 推理等级二级窗的全部数据与回调。
  *
  * 打包为一个对象而非七个参数：这两页所需数据相互关联（当前选中项及选中后的行为），
- * 拆成七个参数会使 Composer 的签名过长，且每次新增一项需修改三层。
+ * 拆分为七个参数会使 Composer 的签名过长，且每次新增一项需修改三层。
  */
 data class QuickSheetState(
     val providers: List<QuickProvider> = emptyList(),

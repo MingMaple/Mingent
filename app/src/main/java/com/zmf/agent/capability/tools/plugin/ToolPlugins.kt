@@ -18,6 +18,8 @@ import com.zmf.agent.capability.tools.browser.browser_snapshot.BrowserSnapshotTo
 import com.zmf.agent.capability.tools.browser.browser_type.BrowserTypeTool
 import com.zmf.agent.capability.tools.browser.browser_wait.BrowserWaitTool
 import com.zmf.agent.capability.tools.capture.screenshot.ScreenshotTool
+import com.zmf.agent.capability.tools.context.context_clear.ContextClearTool
+import com.zmf.agent.capability.tools.context.context_compact.ContextCompactTool
 import com.zmf.agent.capability.tools.context.context_recall.ContextRecallTool
 import com.zmf.agent.capability.tools.context.context_status.ContextStatusTool
 import com.zmf.agent.capability.tools.file.apply_patch.ApplyPatchTool
@@ -106,6 +108,14 @@ object ToolPlugins {
         ToolPlugin(BrowserTypeTool(), group = "browser", requires = setOf(WebControl::class)),
         ToolPlugin(BrowserWaitTool(), group = "browser", requires = setOf(WebControl::class)),
         ToolPlugin(ContextStatusTool(), group = "context"),
+        // 不带 prompt：清空不是「该推荐的动作」，只在系统提示段给出授权行时才该被想起
+        ToolPlugin(ContextClearTool(), group = "context"),
+        ToolPlugin(
+            ContextCompactTool(),
+            group = "context",
+            prompt = "上下文水位偏高、或一次大任务告一段落时，用 context_compact 压缩并写胶囊；" +
+                "capsule 必须自己写清目标、已完成与下一步，工具不代写。压缩后按胶囊继续，不要复述历史。"
+        ),
         ToolPlugin(
             ContextRecallTool(),
             group = "context",

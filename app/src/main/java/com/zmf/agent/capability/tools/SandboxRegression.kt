@@ -551,7 +551,7 @@ object SandboxRegression {
         val token = first.token
 
         // ② 用户消息里没有码：仍然拒绝
-        val noCode = deleteAt(ChatMessage(role = "user", content = "删了吧"))
+        val noCode = deleteAt(ChatMessage(role = "user", content = "删除"))
         out += Case("用户消息无授权码时拦截", riskOf(noCode), HighRiskGate.Risk.CONFIRM)
 
         if (token == null) {

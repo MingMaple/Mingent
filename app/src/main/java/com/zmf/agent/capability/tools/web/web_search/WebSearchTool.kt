@@ -80,7 +80,7 @@ class WebSearchTool : Tool {
         if (queries.isEmpty()) return ToolResult.Error("[E_INVALID] queries 里没有有效检索词：请给出非空的检索词")
         if (queries.size > MAX_QUERIES) {
             return ToolResult.Error(
-                "[E_TOO_LARGE] queries 最多 " + MAX_QUERIES + " 个，这次给了 " + queries.size + " 个；请拆成几次调用"
+                "[E_TOO_LARGE] queries 最多 " + MAX_QUERIES + " 个，这次给了 " + queries.size + " 个；请拆分为几次调用"
             )
         }
         val maxResults = args.optInt("max_results", DEFAULT_MAX_RESULTS).coerceIn(1, MAX_RESULTS)

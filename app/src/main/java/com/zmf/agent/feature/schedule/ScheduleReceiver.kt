@@ -3,6 +3,7 @@ package com.zmf.agent.feature.schedule
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import com.zmf.agent.core.log.FileLog
 
 /**
  * 闹钟到点后的入口。
@@ -18,10 +19,15 @@ class ScheduleReceiver : BroadcastReceiver() {
         if (intent.action != ACTION_FIRE) return
         val taskId = intent.getStringExtra(EXTRA_TASK_ID).orEmpty()
         if (taskId.isEmpty()) return
+        // 先记一行：这一行证明广播确实送达。日志里只剩这一行而没有后续，
+        // 说明进程在转发后被杀；整行缺失则说明闹钟没送达或被系统清掉。
+        FileLog.init(context.applicationContext)
+        FileLog.log(TAG, "收到触发广播：" + taskId)
         ScheduleRunner.fire(context, taskId)
     }
 
     companion object {
+        private const val TAG = "schedule"
         /** 自定义 action：与系统闹钟广播区分，仅本应用的 PendingIntent 会携带。 */
         const val ACTION_FIRE = "com.zmf.agent.feature.schedule.FIRE"
 

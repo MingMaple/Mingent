@@ -129,7 +129,7 @@ class TtsPlaybackService : Service() {
 
     override fun onDestroy() {
         instance = null
-        // 通知随服务一并撤下，避免朗读结束后残留一条无效的控制条
+        // 通知随服务一并撤下，避免朗读结束后残留一条不可用的控制条
         stopForeground(STOP_FOREGROUND_REMOVE)
         // 任何退出路径（正常读完、用户停止、系统回收）都必须撤锁
         releaseWakeLock()

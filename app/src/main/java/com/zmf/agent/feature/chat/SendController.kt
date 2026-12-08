@@ -110,6 +110,10 @@ enum class TurnPhase { IDLE, RUNNING, ABORTING }
 class SendController(
     private val appContext: Context,
     private val messagesOf: (String) -> SnapshotStateList<ChatMessage>,
+    /** 全会话条数（含未载入）。 */
+    private val totalOf: (String) -> Int,
+    /** 取 `[from, to)` 的正文；null = 补读失败。 */
+    private val materialize: (String, Int, Int) -> List<ChatMessage>?,
     /** 一轮开始/收尾：回合账目按会话记（用户 2026-11-15：每条会话各跑一个回合）。 */
     private val beginTurn: (String) -> Unit,
     private val endTurn: (String) -> Unit,
@@ -343,7 +347,7 @@ class SendController(
     fun chainPendingFor(sessionId: String): Boolean = chainSessions.contains(sessionId)
 
     /**
-     * 发送按钮回调（旧入口，留给还没把「发送」与「停止」拆成两个键的界面）。
+     * 发送按钮回调（旧入口，留给还没把「发送」与「停止」拆分为两个键的界面）。
      *
      * 语义已改为「发送一条消息」：空闲时直接发送，正在生成回复时按 [busyMode] 排队或插话。
      * 停止有独立的 [stop]：把发送键当停止键用，会让「排队/插话」这两个设置形同虚设。
@@ -1038,7 +1042,7 @@ class SendController(
             // 用户消息在起跑前就已追加（见上方 userMessageIndex），因此起点就是它。
             var turnStart = userMessageIndex ?: turnMessages.size
             try {
-                // ⚠️ 防御性清理：Session 的 messages 可能残留修复前累积的 base64（导致 OOM），
+                // 防御性清理：Session 的 messages 可能残留修复前累积的 base64（导致 OOM），
                 // 也可能被并发回调写入。每次 startTurn 开头清一次，确保从干净状态起步。
                 for ((idx, m) in turnMessages.withIndex()) {
                     if (m.imageDataUrls.isNotEmpty()) {
@@ -1079,7 +1083,7 @@ class SendController(
                         )
                     }
                 }
-                // ⚠️ 关键：base64 是请求期临时数据，绝不写回 Session 的 turnMessages 对象——
+                // 关键：base64 是请求期临时数据，绝不写回 Session 的 turnMessages 对象——
                 // 否则历史每轮积累下来，组装请求 JSONObject 时会 OOM（实测 288MB 分配失败）。
                 // 所有编码结果收进 imageDataUrlByPath（图片路径 → dataUrl），
                 // 由 AgentLoop 在组装 request 视图时按路径临时给消息克隆挂上去，用完 GC 回收。
@@ -1208,11 +1212,16 @@ class SendController(
                     )
                 }
                 // 每个回合一个新循环实例：共用会把计时与缓存指纹等账目互相覆盖
-                // 朗读提示在本回合首请求前判定一次并写入本轮 opener（随消息持久化、位置随历史固定）；
-                // 判定此刻才落盘，回合没跑起来就不消耗恢复语
-                val ttsNotice = context.ttsPromptInjection(turnSessionId, userMessageIndex != null)
-                if (ttsNotice != null && userMessageIndex != null) {
-                    turnMessages[userMessageIndex] = turnMessages[userMessageIndex].copy(ttsNotice = ttsNotice)
+                // 朗读口径：只在切换时写入一次，挂在**本轮 opener** 上随历史携带（此后每轮零成本）。
+                // 判定与落状态在 TtsPromptInjection.resolve，定时任务走同一个入口。
+                if (userMessageIndex != null) {
+                    val tts = context.ttsPromptInjection(turnSessionId, userMessageIndex)
+                    if (tts.text != null) {
+                        turnMessages[userMessageIndex] = turnMessages[userMessageIndex].copy(
+                            ttsNotice = tts.text,
+                            ttsNoticeKind = tts.kind
+                        )
+                    }
                 }
                 val rounds = newLoop().run(
                     messages = turnMessages,
@@ -1310,7 +1319,8 @@ class SendController(
                     runCatching { BrowserAutomation.release() }
                     // 第八批：收尾前先同步落定本回合正文。快照必须在此刻的主线程取（Compose 状态不得在 IO 读），
                     // 写盘在 IO 执行并等待完成；必须早于 SessionBusy.release——释放后定时回合可能插进来写同一会话。
-                    session.persistTurnFinalSync(turnSessionId, messagesOf(turnSessionId).toList())
+                    val full = materialize(turnSessionId, 0, totalOf(turnSessionId))
+                    if (full != null) session.persistTurnFinalSync(turnSessionId, full)
                     // 一轮（或被停止）结束后落盘：本会话必落一次，
                     // 再把其余在跑的会话与当前显示的会话一并折回
                     session.persistSessionNow(turnSessionId)

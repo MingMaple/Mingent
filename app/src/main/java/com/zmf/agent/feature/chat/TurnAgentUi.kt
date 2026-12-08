@@ -31,7 +31,7 @@ class TurnAgentUi(
     /**
      * 自动重试全部用尽后的终态失败：写入消息流内的错误节点（落盘可重放）。
      *
-     * 与 [onRequestFailed] 分开：那个是输入条上方的临时提示（如非法标记告警），
+     * 与 [onRequestFailed] 分开：那个是输入条上方的临时提示（如无法识别的标记告警），
      * 只有这一条才会变成会话里持久的「本轮运行失败」。
      */
     private val onTurnFailed: (String, String) -> Unit,

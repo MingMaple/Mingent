@@ -16,7 +16,7 @@ import kotlin.math.abs
 /**
  * 横向行滑动到边界后，将剩余的横向位移就地消费，不交由外层抽屉或轨迹页处理。
  *
- * 不使用 nestedScroll 拦截该位移的原因（实测无效）：
+ * 不使用 nestedScroll 拦截该位移的原因（实测不生效）：
  * horizontalScroll 到达边界时既不继续消费，也不将该段余量交给 onPostScroll，
  * 因此 onPostScroll 无法接收，继续推动即会拉出抽屉。
  * 上述现象指「手指仍在屏幕上」的阶段，由下文 Main 阶段的拦截处理。

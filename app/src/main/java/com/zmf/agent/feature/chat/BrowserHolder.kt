@@ -383,7 +383,7 @@ internal object BrowserHolder {
     /**
      * 设置标签的助手只读状态。
      *
-     * [tabId] 为标签 id 的字符串形式（端口层以字符串传递）；非法 id 静默忽略，不抛异常。
+     * [tabId] 为标签 id 的字符串形式（端口层以字符串传递）；无法识别的 id 静默忽略，不抛异常。
      */
     fun setAgentReadOnly(tabId: String, on: Boolean) {
         val id = tabId.toLongOrNull() ?: return

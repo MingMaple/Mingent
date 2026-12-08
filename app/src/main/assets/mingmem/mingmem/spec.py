@@ -20,7 +20,7 @@ PROTOCOL = "mmp/1"
 
 # 错误分类（kind）是**稳定 API**：调用方只认这些字符串，不解析中文文本。
 ERROR_KINDS = {
-    "usage":       {"exit": 2, "retryable": False, "meaning": "参数拼错/缺参数/非法枚举（argparse 层）"},
+    "usage":       {"exit": 2, "retryable": False, "meaning": "参数拼错/缺参数/不支持的枚举值（argparse 层）"},
     "invalid":     {"exit": 2, "retryable": False, "meaning": "参数合法但被业务规则拒绝（空正文、来源不足等）"},
     "config":      {"exit": 2, "retryable": False, "meaning": "数据根/配置缺失或冲突，需要调用方先 init 或 --force"},
     "not_found":   {"exit": 2, "retryable": False, "meaning": "id/文件不存在（可能已被真删或 id 拼错）"},

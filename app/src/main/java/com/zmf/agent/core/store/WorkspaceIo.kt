@@ -230,7 +230,7 @@ class SafWorkspaceIo internal constructor(
         return cursor
     }
 
-    /** 相对路径拆成「父目录 + 名字」；上级目录不存在返回 null。 */
+    /** 相对路径拆分为「父目录 + 名字」；上级目录不存在返回 null。 */
     private fun locate(rel: String): Pair<TreeRoot, String>? {
         val clean = cleanRel(rel)
         if (clean.isEmpty()) return null

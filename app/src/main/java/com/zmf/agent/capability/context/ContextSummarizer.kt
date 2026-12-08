@@ -76,7 +76,15 @@ object ContextSummarizer {
         previous: String,
         prefix: List<ChatMessage>,
         tools: List<ToolSpec> = emptyList(),
-        maxTokens: Int = maxOutputTokens()
+        maxTokens: Int = maxOutputTokens(),
+        /**
+         * 用量回调：摘要也是一次真实请求，必须入账。
+         *
+         * 参数为（输入总量、缓存命中、输出）。只上报原始数字，口径（记会话哪个字段、
+         * 进不进命中率分母）由调用方决定——摘要请求复用主前缀，命中量很高，
+         * 混进主对话的命中率分母会把曲线抬高，因此调用方只记总量、不记命中/未命中。
+         */
+        onUsage: (promptTokens: Int, cachedTokens: Int, completionTokens: Int) -> Unit = { _, _, _ -> }
     ): String? {
         if (prefix.isEmpty()) return null
         if (model.isBlank()) {
@@ -119,13 +127,16 @@ object ContextSummarizer {
                     .collect { event ->
                         when (event) {
                             is LlmEvent.ContentDelta -> output += event.text
-                            is LlmEvent.Finished -> FileLog.log(
-                                TAG,
-                                "摘要用量：输入=" + event.promptTokens + " 缓存命中=" + event.cachedTokens +
-                                    "（" + (if (event.promptTokens > 0) {
-                                        (event.cachedTokens * 100.0 / event.promptTokens).toInt()
-                                    } else 0) + "%）输出=" + event.completionTokens
-                            )
+                            is LlmEvent.Finished -> {
+                                FileLog.log(
+                                    TAG,
+                                    "摘要用量：输入=" + event.promptTokens + " 缓存命中=" + event.cachedTokens +
+                                        "（" + (if (event.promptTokens > 0) {
+                                            (event.cachedTokens * 100.0 / event.promptTokens).toInt()
+                                        } else 0) + "%）输出=" + event.completionTokens
+                                )
+                                onUsage(event.promptTokens, event.cachedTokens, event.completionTokens)
+                            }
 
                             is LlmEvent.Failed -> {
                                 failure = if (event.code > 0) {

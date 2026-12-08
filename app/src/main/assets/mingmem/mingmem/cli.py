@@ -42,7 +42,7 @@ def clamp_limit(value, default=DEFAULT_LIMIT):
               "，已按 " + str(MAX_LIMIT) + " 执行", file=sys.stderr)
         return MAX_LIMIT
     if n < 1:
-        print("警告：--limit " + str(n) + " 无效，已按 " + str(default) + " 执行", file=sys.stderr)
+        print("警告：--limit " + str(n) + " 不在允许范围，已按 " + str(default) + " 执行", file=sys.stderr)
         return default
     return n
 

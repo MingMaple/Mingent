@@ -26,6 +26,7 @@ import java.io.RandomAccessFile
  * @param chars 区间内的正文字符数合计，用于判断这次动作涉及多少原文
  * @param preview 定位用原文：取区间末条消息正文的前 200 字
  * @param ref 锚点消息在会话文件里的下标（`mno`）；无锚点为 -1
+ * @param note 一句话说明；清空与恢复靠它区分场景（「预期未命中」等），其余事件为空串
  */
 data class ContextFlowEvent(
     val seq: Long,
@@ -38,7 +39,8 @@ data class ContextFlowEvent(
     val to: Int = 0,
     val chars: Int = 0,
     val preview: String = "",
-    val ref: Int = -1
+    val ref: Int = -1,
+    val note: String = ""
 )
 
 /**
@@ -57,19 +59,24 @@ data class ContextFlowDraft(
     val to: Int = 0,
     val chars: Int = 0,
     val preview: String = "",
-    val ref: Int = -1
+    val ref: Int = -1,
+    /** 一句话说明；空串不写入键（与其余可选字段同规则）。 */
+    val note: String = ""
 )
 
 /**
  * 上下文产物的落盘层：`appdata/context/` 下的四类文件。
  *
  * ```text
- * context/events/<会话 id>.jsonl        一行一事件，本阶段唯一写入的一类
+ * context/events/<会话 id>.jsonl        一行一事件
  * context/events/<会话 id>.1.jsonl      轮转出的上一代（只保留一代，见 [MAX_GENERATIONS]）
  * context/capsule/<会话 id>.md          压缩胶囊，阶段 2 写入；本阶段只提供删除
- * context/handover/<会话 id>.md         清空前的交接件，阶段 3 写入；本阶段只提供删除
- * context/archive/<会话 id>/<时间戳>.jsonl  全文归档，阶段 3 写入；本阶段只提供删除
+ * context/handover/<会话 id>.md         清空前的交接件，清空写入并**保留**
  * ```
+ *
+ * 三类文件的删除口径不同，必须分开：
+ * 删除会话时四类全删（含交接件）；清空上下文时只删流水与胶囊，交接件保留——
+ * 它是清空之后唯一的「过去」，删掉就再也找不回这次清空前的结论。
  *
  * 为什么把「路径、行解析、轮转判定」从 [android.content.Context] 里拆出来：这些是纯文件逻辑，
  * 抽出后可直接用临时目录做 JVM 单测（轮转要写两万条，用真实阈值跑一遍太慢）。
@@ -86,6 +93,8 @@ object ContextArchiveStore {
     internal const val EVENTS_DIR = "events"
     internal const val CAPSULE_DIR = "capsule"
     internal const val HANDOVER_DIR = "handover"
+
+    /** 旧胶囊的归档目录（按会话分子目录）。与已撤除的「清空前全文副本」无关，两者曾共用这个名字。 */
     internal const val ARCHIVE_DIR = "archive"
 
     /** 单会话流水的条数上限：先到者轮转。 */
@@ -96,6 +105,9 @@ object ContextArchiveStore {
 
     /** 除活文件外保留几代：1 代，即 `events/` 下最多 2 份文件。 */
     private const val MAX_GENERATIONS = 1
+
+    /** 交接件上一份的备份后缀：`<会话 id>.md.bak`。 */
+    internal const val HANDOVER_BAK_SUFFIX = ".bak"
 
     /** 预览的字数上限：与论文 §5.3 一致，再长对定位没有帮助。 */
     internal const val PREVIEW_CHARS = 200
@@ -233,10 +245,166 @@ object ContextArchiveStore {
         return events
     }
 
+    // ================= 胶囊 =================
+
+    /**
+     * 写一份胶囊：只留最新一份，旧份挪进 `archive/<会话 id>/<时间戳>.md`。
+     *
+     * 先写 `.tmp` 再改名：磁盘满或进程被杀时不会留下半份，上一份可用胶囊仍然完好。
+     * 写失败只记日志并返回 false——胶囊是交接件，写不成也不该拦住本轮对话。
+     *
+     * 正文由 `CapsuleWriter.render` 拼好；本层只负责落盘与归档，不解释内容。
+     */
+    fun writeCapsule(
+        context: Context,
+        sessionId: String,
+        content: String,
+        at: Long = System.currentTimeMillis()
+    ): Boolean = writeCapsuleTo(rootDir(context), sessionId, content, at)
+
+    /** [File] 版本，供单测驱动临时目录。 */
+    @Synchronized
+    internal fun writeCapsuleTo(root: File, sessionId: String, content: String, at: Long): Boolean {
+        if (sessionId.isBlank() || content.isEmpty()) return false
+        val dir = File(root, CAPSULE_DIR)
+        val file = File(dir, sessionId + ".md")
+        val tmp = File(dir, sessionId + ".md.tmp")
+        return try {
+            if (!dir.exists()) dir.mkdirs()
+            // 上一轮中断留下的半份（.tmp）先清掉，避免它被当作「待完成的写入」
+            if (tmp.isFile) deleteFile(tmp)
+            tmp.writeText(content, Charsets.UTF_8)
+            if (file.isFile) archiveCapsule(root, sessionId, file, at)
+            if (!tmp.renameTo(file)) {
+                // 个别卷上 rename 不覆盖已存在目标：删掉目标再试一次，仍失败即放弃
+                deleteFile(file)
+                if (!tmp.renameTo(file)) {
+                    deleteFile(tmp)
+                    FileLog.log(TAG, "胶囊改名失败，已撤回半份：" + sessionId)
+                    return false
+                }
+            }
+            generation++
+            true
+        } catch (e: Exception) {
+            deleteFile(tmp)
+            FileLog.log(TAG, "写入胶囊失败（" + sessionId + "）：" + describe(e))
+            false
+        }
+    }
+
+    /** 旧胶囊进 `archive/<会话 id>/`：时间戳重名时顺延 1 毫秒，宁可多一份也不覆盖。 */
+    private fun archiveCapsule(root: File, sessionId: String, file: File, at: Long) {
+        try {
+            val dir = File(File(root, ARCHIVE_DIR), sessionId)
+            if (!dir.exists()) dir.mkdirs()
+            var stamp = at
+            var target = File(dir, stamp.toString() + ".md")
+            while (target.exists()) {
+                stamp++
+                target = File(dir, stamp.toString() + ".md")
+            }
+            file.copyTo(target, overwrite = false)
+        } catch (e: Exception) {
+            FileLog.log(TAG, "胶囊旧份归档失败（" + sessionId + "）：" + describe(e))
+        }
+    }
+
+    /** 胶囊文件（只读定位；不存在返回 null）。 */
+    fun capsuleFile(context: Context, sessionId: String): File? {
+        if (sessionId.isBlank()) return null
+        val file = File(File(rootDir(context), CAPSULE_DIR), sessionId + ".md")
+        return if (file.isFile) file else null
+    }
+
+    // ================= 交接件与归档副本 =================
+
+    /**
+     * 写一份交接件：`context/handover/<会话 id>.md`。
+     *
+     * 与胶囊同款的落地方式（先写 `.tmp` 再改名），差别只有一处：改名之前把上一份复制成
+     * `<会话 id>.md.bak`。交接件是破坏性动作的唯一凭据，写坏一份不该连上一份一起丢。
+     *
+     * 失败只记日志并返回 false——调用方据此中止清空（清空的前置条件就是本函数返回 true）。
+     */
+    fun writeHandover(context: Context, sessionId: String, content: String): Boolean =
+        writeHandoverTo(rootDir(context), sessionId, content)
+
+    /** [File] 版本，供单测驱动临时目录。 */
+    @Synchronized
+    internal fun writeHandoverTo(root: File, sessionId: String, content: String): Boolean {
+        if (sessionId.isBlank() || content.isBlank()) return false
+        val dir = File(root, HANDOVER_DIR)
+        val file = File(dir, sessionId + ".md")
+        val tmp = File(dir, sessionId + ".md.tmp")
+        return try {
+            if (!dir.exists()) dir.mkdirs()
+            // 上一轮中断留下的半份先清掉，避免它被当成「待完成的写入」
+            if (tmp.isFile) deleteFile(tmp)
+            tmp.writeText(content, Charsets.UTF_8)
+            if (file.isFile) {
+                file.copyTo(File(dir, sessionId + ".md" + HANDOVER_BAK_SUFFIX), overwrite = true)
+            }
+            if (!tmp.renameTo(file)) {
+                deleteFile(file)
+                if (!tmp.renameTo(file)) {
+                    deleteFile(tmp)
+                    FileLog.log(TAG, "交接件改名失败，已撤回半份：" + sessionId)
+                    return false
+                }
+            }
+            generation++
+            true
+        } catch (e: Exception) {
+            deleteFile(tmp)
+            FileLog.log(TAG, "写入交接件失败（" + sessionId + "）：" + describe(e))
+            false
+        }
+    }
+
+    /** 交接件（只读定位；不存在返回 null）。清空完成后的提示条按它跳预览。 */
+    fun handoverFile(context: Context, sessionId: String): File? {
+        if (sessionId.isBlank()) return null
+        val file = File(File(rootDir(context), HANDOVER_DIR), sessionId + ".md")
+        return if (file.isFile) file else null
+    }
+
+    /**
+     * 清空上下文时清除「供助手检索的内容」：流水两代 + 胶囊。
+     *
+     * 与 [clear] 的区别只在交接件：清空保留交接件（它是清空后唯一的凭据），
+     * 删除会话才连交接件一起删。两处若合并成一个方法，早晚会有一边删错。
+     *
+     * 失败返回 false：清空流程据此中止，正文与字段保持原样——宁可这次不清，
+     * 也不要留下「流水已清、摘要没换」的半截状态。
+     */
+    fun clearRetrievalProducts(context: Context, sessionId: String): Boolean =
+        clearRetrievalProductsIn(rootDir(context), sessionId)
+
+    /** [File] 版本，供单测驱动临时目录。 */
+    @Synchronized
+    internal fun clearRetrievalProductsIn(root: File, sessionId: String): Boolean {
+        if (sessionId.isBlank()) return false
+        return try {
+            val eventsDir = File(root, EVENTS_DIR)
+            for (name in generationNames(sessionId)) {
+                deleteFile(File(eventsDir, name))
+            }
+            statsCache.remove(File(eventsDir, sessionId + ".jsonl").absolutePath)
+            deleteFile(File(File(root, CAPSULE_DIR), sessionId + ".md"))
+            // 代际自增：检索层据此丢弃内存里的旧条目，否则清完仍能命中已删的流水
+            generation++
+            true
+        } catch (e: Exception) {
+            FileLog.log(TAG, "清除检索产物失败（" + sessionId + "）：" + describe(e))
+            false
+        }
+    }
+
     // ================= 删除 =================
 
     /**
-     * 删除该会话的四类上下文产物：流水两代、胶囊、交接件、归档目录。
+     * 删除该会话的三类上下文产物：流水两代、胶囊、交接件。
      *
      * 幂等：文件不存在直接跳过；失败只记日志。`SessionRecords.purge` 与界面删除路径都必须调用它，
      * 漏一处即「会话已删、流水仍可检索」，这也是检索端把「会话不存在」判成
@@ -250,18 +418,14 @@ object ContextArchiveStore {
     @Synchronized
     internal fun clearIn(root: File, sessionId: String) {
         if (sessionId.isBlank()) return
+        if (!clearRetrievalProductsIn(root, sessionId)) return
         try {
-            val eventsDir = File(root, EVENTS_DIR)
-            for (name in generationNames(sessionId)) {
-                deleteFile(File(eventsDir, name))
-            }
-            statsCache.remove(File(eventsDir, sessionId + ".jsonl").absolutePath)
-            deleteFile(File(File(root, CAPSULE_DIR), sessionId + ".md"))
             deleteFile(File(File(root, HANDOVER_DIR), sessionId + ".md"))
+            // 旧胶囊归档按会话成目录，删会话时一并清掉；它不含正文副本
             deleteTree(File(File(root, ARCHIVE_DIR), sessionId), 0)
             generation++
         } catch (e: Exception) {
-            FileLog.log(TAG, "清除上下文产物失败（" + sessionId + "）：" + describe(e))
+            FileLog.log(TAG, "清除交接件失败（" + sessionId + "）：" + describe(e))
         }
     }
 
@@ -324,7 +488,8 @@ object ContextArchiveStore {
             to = obj.optInt("to", 0),
             chars = obj.optInt("chars", 0),
             preview = obj.optString("preview", ""),
-            ref = obj.optInt("ref", -1)
+            ref = obj.optInt("ref", -1),
+            note = obj.optString("note", "")
         )
     }
 
@@ -345,6 +510,7 @@ object ContextArchiveStore {
         obj.put("chars", draft.chars)
         if (draft.preview.isNotEmpty()) obj.put("preview", draft.preview)
         if (draft.ref >= 0) obj.put("ref", draft.ref)
+        if (draft.note.isNotEmpty()) obj.put("note", draft.note)
         return obj.toString()
     }
 
@@ -376,10 +542,10 @@ object ContextArchiveStore {
     }
 
     /**
-     * 备份导入的落点解析：合法返回目标文件，非法返回 null（由调用方计入跳过）。
+     * 备份导入的落点解析：通过校验返回目标文件，否则返回 null（由调用方计入跳过）。
      *
      * 只接受 `<子目录>/<白名单文件名>` 两段，子目录必须是三类之一，扩展名与该类匹配。
-     * 这是「带 `/` 即非法」在 `data/context/` 段的唯一放宽点，比 `data/sessions/` 多一层
+     * 这是「带 `/` 即拒绝」在 `data/context/` 段的唯一放宽点，比 `data/sessions/` 多一层
      * 子目录校验，不得再放宽成任意路径。
      */
     internal fun importTarget(root: File, relative: String): File? {

@@ -174,7 +174,9 @@ private fun SlashTemplate.matches(filter: String): Boolean =
 
 private val SLASH_TEMPLATES = listOf(
     SlashTemplate("/plan", "进入计划模式，可跟一句指令；/plan off 退出", "/plan "),
-    SlashTemplate("/goal", "设定跨轮长期目标；/goal pause|resume|edit|clear 控制", "/goal ")
+    SlashTemplate("/goal", "设定跨轮长期目标；/goal pause|resume|edit|clear 控制", "/goal "),
+    // 只授权、不执行：清空由助手在授权期内自己发起，落在回合结束
+    SlashTemplate("/clear", "授权助手清空本会话上下文（5 分钟一次性，回合结束后执行）", "/clear")
 )
 
 private val ATTACH_COMMANDS = listOf(

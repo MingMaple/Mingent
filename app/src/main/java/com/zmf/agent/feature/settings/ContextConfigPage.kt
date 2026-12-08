@@ -109,6 +109,9 @@ fun ContextConfigPage(
     val onSurface = MaterialTheme.colorScheme.onSurface
     // 总开关：关闭后下方整片置灰且不可点击
     val enabled = policy.enabled
+    // 机械式（比例／条数／步边界）是否还在生效：父开关打开、且没切到「由模型自主压缩」。
+    // 子开关打开时下面整片配置置灰并失效，但**值保留**——关掉子开关即原样恢复。
+    val mechanical = policy.mechanicalGates
 
     // 「立即压缩」一行有三态：空闲 → 压缩中… → 已更新摘要 / 压缩失败（3 秒后复原）
     var compressing by remember { mutableStateOf(false) }
@@ -173,6 +176,24 @@ fun ContextConfigPage(
                 onChange = { onApply(policy.copy(enabled = it)) }
             )
 
+            // 子开关：「启用压缩」正下方、同款开关行。两条实现二选一——
+            // 关＝下面这一整套机械判据（比例／条数／步边界）生效；开＝整片置灰且失效，
+            // 改由助手按水位提示自己压缩。父开关关闭时它恒为关且不可点，但**不改记忆值**：
+            // checked 取「父开且子开」，写盘只写用户自己点的那一下。
+            ContextToggleRow(
+                label = "由模型自主压缩",
+                checked = enabled && policy.agentDriven,
+                enabled = enabled,
+                onChange = { onApply(policy.copy(agentDriven = it)) }
+            )
+            Text(
+                text = "开启后由模型自行决定压缩时机，下面的配置不再生效",
+                modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 4.dp),
+                fontSize = 11.sp,
+                lineHeight = 15.sp,
+                color = onSurface.copy(alpha = 0.35f)
+            )
+
             // 触发比例：0.1 ~ 0.95，滑杆不绘制刻度点（steps = 0 为连续滑动），
             // 0.05 的步进由 onChange 中的 snapRatio 吸附，0.40 等位点可精确落位；
             // 显示值始终取自策略当前值，不做硬编码
@@ -182,14 +203,14 @@ fun ContextConfigPage(
                 value = policy.triggerRatio.coerceIn(0.1f, 0.95f),
                 range = 0.1f..0.95f,
                 hint = triggerHint(policy.triggerRatio, snapshot.window),
-                enabled = enabled,
+                enabled = mechanical,
                 onChange = { onApply(policy.copy(triggerRatio = snapRatio(it))) }
             )
 
             ContextToggleRow(
                 label = "按条数触发",
                 checked = policy.triggerByCount,
-                enabled = enabled,
+                enabled = mechanical,
                 onChange = { onApply(policy.copy(triggerByCount = it)) }
             )
 
@@ -200,7 +221,7 @@ fun ContextConfigPage(
                 value = policy.triggerCount.toFloat().coerceIn(1f, 20f),
                 range = 1f..20f,
                 // 不按条数触发时该项无实际作用，一并置灰
-                enabled = enabled && policy.triggerByCount,
+                enabled = mechanical && policy.triggerByCount,
                 onChange = {
                     onApply(policy.copy(triggerCount = it.roundToInt().coerceIn(1, 20)))
                 }
@@ -212,7 +233,7 @@ fun ContextConfigPage(
                 valueText = policy.fallbackKeepRounds.toString() + " 轮",
                 value = policy.fallbackKeepRounds.toFloat().coerceIn(2f, 20f),
                 range = 2f..20f,
-                enabled = enabled,
+                enabled = mechanical,
                 onChange = {
                     onApply(policy.copy(fallbackKeepRounds = it.roundToInt().coerceIn(2, 20)))
                 }
@@ -243,7 +264,7 @@ fun ContextConfigPage(
                 ),
                 range = ContextPolicy.MIN_RETAIN_RATIO..ContextPolicy.MAX_RETAIN_RATIO,
                 // 填写绝对 token 时比例不生效，置灰并说明已被覆盖
-                enabled = enabled && typedLimit <= 0,
+                enabled = mechanical && typedLimit <= 0,
                 onChange = {
                     onApply(policy.copy(retainRatio = (it * 100f).roundToInt() / 100f))
                 }
@@ -253,7 +274,7 @@ fun ContextConfigPage(
                 draft = limitDraft,
                 tokens = policy.retainTokens,
                 budgetText = retainBudgetText(typedBudget),
-                enabled = enabled,
+                enabled = mechanical,
                 onDraftChange = { limitDraft = it },
                 onCommit = {
                     // 直接读取页面当前草稿：失焦事件可能携带旧闭包中捕获的值，据此计算会把上一个数字写回
@@ -292,7 +313,7 @@ fun ContextConfigPage(
             ContextRadioRow(
                 label = "跟随当前模型",
                 selected = policy.summaryModel == SUMMARY_MODEL_FOLLOW,
-                enabled = enabled,
+                enabled = mechanical,
                 onClick = { onApply(policy.copy(summaryModel = SUMMARY_MODEL_FOLLOW)) }
             )
             // 只列「已配置 Key」的提供商：列一个没 Key 的模型等于给用户一个必然失败的选项。
@@ -336,7 +357,7 @@ fun ContextConfigPage(
                 label = "切换模型",
                 valueText = selectedOption?.label.orEmpty(),
                 expanded = modelsExpanded,
-                enabled = enabled && summaryOptions.isNotEmpty(),
+                enabled = mechanical && summaryOptions.isNotEmpty(),
                 onClick = { modelsExpanded = !modelsExpanded }
             )
             if (modelsExpanded) {
@@ -346,7 +367,7 @@ fun ContextConfigPage(
                         selected = policy.summaryModel == option.value ||
                             policy.summaryModel.indexOf(SUMMARY_MODEL_SEPARATOR) < 0 &&
                             option.legacyMatch,
-                        enabled = enabled,
+                        enabled = mechanical,
                         onClick = {
                             onApply(policy.copy(summaryModel = option.value))
                             // 选择后即收起：该操作意图已完成，保留列表只会占用纵向空间
@@ -393,7 +414,7 @@ fun ContextConfigPage(
                 label = "清除摘要",
                 valueText = "",
                 valueColor = onSurface.copy(alpha = 0.55f),
-                enabled = enabled && summary.isNotEmpty() && !compressing,
+                enabled = enabled && !policy.agentDriven && summary.isNotEmpty() && !compressing,
                 onClick = { onClearSummary() }
             )
 
@@ -405,7 +426,12 @@ fun ContextConfigPage(
                 "已折叠 " + snapshot.coveredMessages + " / " + snapshot.totalMessages + " 条"
             )
             ContextStatusLine(
-                "上条摘要：" + if (snapshot.hasSummary) summaryTime(snapshot.lastSummaryAt) else "—"
+                "上条摘要：" +
+                    if (snapshot.hasSummary && snapshot.lastSummaryAt > 0L) {
+                        summaryTime(snapshot.lastSummaryAt)
+                    } else {
+                        "—"
+                    }
             )
 
             // 事件列表置于最底部：它作为近期操作的旁证，不宜插入可调项之间
@@ -421,6 +447,7 @@ fun ContextConfigPage(
             )
         }
     }
+
 }
 
 /** 分段小标题：跟统计页一样只有一行淡色小字，不做卡片。 */
@@ -759,7 +786,16 @@ private fun eventDescription(event: ContextEvent): String = when (event.kind) {
         "压缩失败 · 已退回最近 " + event.keptRounds + " 轮"
     }
     ContextEventKind.FALLBACK -> "兜底：只发最近 " + event.keptRounds + " 轮原文"
-    ContextEventKind.CLEAR -> "清除摘要"
+    // CLEAR 一型三用（清摘要／清空上下文／恢复）：靠 note 前缀分辨。
+    // 不复用「清除摘要」这一句：两者后果差一个量级，混着显示会让人以为只清了摘要。
+    ContextEventKind.CLEAR -> when {
+        event.note.startsWith("清空上下文") -> if (event.ok) {
+            "清空上下文 · 覆盖 " + event.foldedMessages + " 条（正文保留）"
+        } else {
+            "清空未执行 · 上下文保持原样"
+        }
+        else -> "清除摘要"
+    }
 }
 
 /** 事件时间：同一年内只给「MM-dd HH:mm」，年份对排查无意义还占宽度。 */

@@ -236,7 +236,7 @@ internal fun ChatComposer(
         (value.text.isNotBlank() || hasAttachment || queue.isNotEmpty()) && !sendBlocked
     // 运行中与中止中都算「本回合还在」，停止键／中止中的槽位据此常驻
     val streaming = turnPhase != TurnPhase.IDLE
-    // 被编辑的消息已删除或发送后，描边随之消失，不会残留无效编辑态
+    // 被编辑的消息已删除或发送后，描边随之消失，不会残留编辑态
     val editingId = editingQueueId?.takeIf { id -> queue.any { it.id == id } }
 
     // 收起面板仅有三个入口：标签（上文的 clickable）、父层的 ComposerScrim、此处返回键。
@@ -1023,7 +1023,7 @@ private fun QueueAction(onClick: () -> Unit, glyph: @Composable (Color) -> Unit)
     }
 }
 
-/** 权限芯片：「⚠ 仅可查看」，点击后弹出三档选择器。 */
+/** 权限芯片：「仅可查看」，点击后弹出三档选择器。 */
 @Composable
 private fun PermissionChip(label: String, onClick: () -> Unit) {
     val onSurface = MaterialTheme.colorScheme.onSurface

@@ -129,7 +129,7 @@ internal object SessionMatcher {
 
     private val WHITESPACE = Regex("\\s+")
 
-    /** 把检索词拆成若干组：同一空白词的各部分之间为「与」关系。 */
+    /** 把检索词拆分为若干组：同一空白词的各部分之间为「与」关系。 */
     fun splitTerms(query: String): List<List<String>> =
         query.trim().split(WHITESPACE)
             .filter { it.isNotEmpty() }
