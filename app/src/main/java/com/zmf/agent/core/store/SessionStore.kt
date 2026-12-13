@@ -424,6 +424,9 @@ object SessionStore {
      */
     private const val LEGACY_ERROR_MAX_CHARS = 2000
 
+    /** 批量落盘达到这个条数才值得先读一次索引做免解压判定（单条写盘读索引反而更慢）。 */
+    private const val BULK_SAVE_SCAN_MIN = 4
+
     private const val KEY_SESSIONS = "sessions"
     private const val KEY_ID = "id"
     private const val KEY_TITLE = "title"
@@ -600,6 +603,15 @@ object SessionStore {
     private class FoldCache(val fold: SessionLog.Fold, val len: Long, val mtime: Long)
 
     private val cache = ConcurrentHashMap<String, FoldCache>()
+
+    /**
+     * 本次进程内已删除的会话 id。
+     *
+     * 删除与在飞写入是两条独立路径：界面刚点删除、队列里还有一拍旧快照时，
+     * 没有这道墓碑就会把文件重新写出来（用户看到「删了又回来」）。
+     * id 全局唯一，进程重启后不会复用，所以只需进程内有效。
+     */
+    private val tombstones = ConcurrentHashMap.newKeySet<String>()
 
     private fun sessionsDir(context: Context): File = AppPaths.sessionsDir(context)
 
@@ -785,7 +797,41 @@ object SessionStore {
             legacySave(context, sessions)
             return
         }
-        for (session in sessions) upsert(context, session, allowTruncate = false)
+        // 批量落盘（persistAll）时，列表里绝大多数会话只是索引摘要：内存没有正文。
+        // 它们若磁盘上已有消息，upsert 的第一步 SessionLog.diffEvents 必然得到 null
+        // （「忽略疑似过期快照」），连 meta 都不会写——却要先整份解压该会话文件才能得出这个结论。
+        // 真机 130 条会话因此要在首屏后的第一次切会话时白解压约 370–500ms，产生大量临时对象触发 GC，
+        // 连带把抽屉关闭动画拖到掉帧（2026-12-10 实测：关闭动效内最长帧 355ms）。
+        // 用索引里已登记的条数与文件长度做一次免解压判定：命中的条目本次跳过，结果与原路径逐字节一致。
+        val skipDiskNotEmpty = if (sessions.size >= BULK_SAVE_SCAN_MIN) {
+            diskNotEmptySessionIds(context)
+        } else {
+            emptySet()
+        }
+        for (session in sessions) {
+            if (session.messages.isEmpty() && session.id in skipDiskNotEmpty) continue
+            upsert(context, session, allowTruncate = false)
+        }
+    }
+
+    /**
+     * 免解压地找出「磁盘上已有消息、内存里这份摘要没有正文」的会话 id。
+     *
+     * 只认索引里登记的条数与文件长度都对得上的条目；索引缺失、过期或长度不符时一律不返回，
+     * 调用方退回原来的「解压后判定」，正确性不依赖索引是否新鲜。
+     */
+    private fun diskNotEmptySessionIds(context: Context): Set<String> {
+        val entries = runCatching { SessionIndex.readRaw(context) }.getOrNull() ?: return emptySet()
+        if (entries.isEmpty()) return emptySet()
+        val dir = AppPaths.sessionsDir(context)
+        val out = HashSet<String>(entries.size)
+        for (entry in entries) {
+            val session = entry.session
+            if (session.msgCount <= 0) continue
+            val file = File(dir, session.id + ".jsonl")
+            if (file.isFile && file.length() == entry.len) out.add(session.id)
+        }
+        return out
     }
 
     /** 与 [save] 同义（D1.3-H 语义 2）：事件流下每会话独立追加，不存在「后写覆盖先写」。 */
@@ -814,7 +860,75 @@ object SessionStore {
     }
 
     /**
+     * 窗口写盘：只追加窗口内磁盘还没有的尾部，不补读更早的正文。
+     *
+     * [windowStart] 是 [session].messages 首条的绝对序号。返回 false 表示窗口与磁盘对不上
+     * （起点越界、旧快照等），调用方必须回退「补读全量后再写」——绝不允许按窗口截断。
+     *
+     * 存在理由：分页之后内存里只有尾部一页，旧实现每次检查点都 `materialize(0,total)`
+     * 把整份历史从盘上解压一遍，一轮几十次，是长会话里最大的一笔无谓 IO。
+     */
+    @Synchronized
+    fun saveWindow(context: Context, session: ChatSession, windowStart: Int): Boolean {
+        if (!jsonlMode(context)) {
+            legacyReplace(context, session)
+            return true
+        }
+        return upsert(context, session, allowTruncate = false, windowStart = windowStart)
+    }
+
+    /**
+     * 只写消息的窗口追加（后台回合的过程检查点）。
+     *
+     * 与 [saveWindow] 的唯一差别是不写会话字段：后台手里那份会话是开跑前的快照，
+     * 用它补 meta 会把本轮刚记的用量退回旧值。
+     */
+    @Synchronized
+    fun saveMessages(
+        context: Context,
+        id: String,
+        messages: List<ChatMessage>,
+        windowStart: Int = 0
+    ): Boolean {
+        if (!jsonlMode(context)) return false
+        val fold = foldOf(context, id) ?: return false
+        val disk = sessionFromFold(fold) ?: return false
+        return upsert(
+            context,
+            disk.copy(messages = messages),
+            allowTruncate = false,
+            windowStart = windowStart,
+            messagesOnly = true
+        )
+    }
+
+    /**
+     * 只改会话字段（用量回填、更新时间、标题）：以磁盘正文为准，不产生任何消息差异。
+     *
+     * 用于「花了钱但没有产出」与后台回合的结算：这些字段必须叠加在磁盘现值上，
+     * 不能拿调用方手里的旧快照整份覆盖。
+     */
+    @Synchronized
+    fun updateSession(context: Context, id: String, transform: (ChatSession) -> ChatSession): Boolean {
+        if (!jsonlMode(context)) {
+            val target = load(context).firstOrNull { it.id == id } ?: return false
+            val next = transform(target)
+            if (next == target) return true
+            legacyReplace(context, next)
+            return true
+        }
+        val fold = foldOf(context, id) ?: return false
+        val disk = sessionFromFold(fold) ?: return false
+        val next = transform(disk)
+        if (next == disk) return true
+        return upsert(context, next, allowTruncate = false)
+    }
+
+    /**
      * P32：只改 turnOpen 标记（回合开局 / 收尾各一次）。meta-only patch，不碰消息。
+     *
+     * 聊天与定时任务共用：后台回合同样在开跑前置 true、收尾置 false，
+     * 进程被杀后启动修复才能把「上一轮没跑完」认出来。
      */
     @Synchronized
     fun setTurnOpen(context: Context, id: String, open: Boolean) {
@@ -824,19 +938,7 @@ object SessionStore {
             if (merged != all) legacySave(context, merged)
             return
         }
-        val file = sessionFile(context, id)
-        val fold = foldOf(context, id) ?: return
-        val disk = sessionFromFold(fold) ?: return
-        if (disk.turnOpen == open) return
-        val events = listOf(
-            SessionLog.metaEvent(0, System.currentTimeMillis(), JSONObject().put(KEY_TURN_OPEN, open))
-        )
-        if (SessionLog.appendEvents(file, fold, events)) {
-            cache[id] = FoldCache(fold, file.length(), file.lastModified())
-            refreshIndex(context, id)
-        } else {
-            cache.remove(id)
-        }
+        updateSession(context, id) { it.copy(turnOpen = open) }
     }
 
     /**
@@ -856,23 +958,7 @@ object SessionStore {
             if (merged != all) legacySave(context, merged)
             return
         }
-        val file = sessionFile(context, id)
-        val fold = foldOf(context, id) ?: return
-        val disk = sessionFromFold(fold) ?: return
-        if (disk.ttsPromptState == state && disk.ttsPromptAt == at) return
-        val events = listOf(
-            SessionLog.metaEvent(
-                0,
-                System.currentTimeMillis(),
-                JSONObject().put(KEY_TTS_PROMPT_STATE, state).put(KEY_TTS_PROMPT_AT, at)
-            )
-        )
-        if (SessionLog.appendEvents(file, fold, events)) {
-            cache[id] = FoldCache(fold, file.length(), file.lastModified())
-            refreshIndex(context, id)
-        } else {
-            cache.remove(id)
-        }
+        updateSession(context, id) { it.copy(ttsPromptState = state, ttsPromptAt = at) }
     }
 
     /**
@@ -886,6 +972,8 @@ object SessionStore {
             legacyRemoveSession(context, id)
             return
         }
+        // 先立墓碑再删文件：在飞的写入即使晚到一拍，也不会把文件重新写出来
+        tombstones.add(id)
         cache.remove(id)
         // 侧车索引先走：它只是派生数据，正文删了它还在就是孤儿
         SessionPaging.deleteIndexForSession(AppPaths.sessionsDir(context), id)
@@ -935,10 +1023,7 @@ object SessionStore {
     fun addUsage(context: Context, sessionId: String, usage: SessionUsageDelta): Boolean {
         if (!jsonlMode(context)) return legacyAddUsage(context, sessionId, usage)
         if (usage.isEmpty) return false
-        val fold = foldOf(context, sessionId) ?: return false
-        val disk = sessionFromFold(fold) ?: return false
-        upsert(context, disk.foldUsage(usage), allowTruncate = false)
-        return true
+        return updateSession(context, sessionId) { it.foldUsage(usage) }
     }
 
     // ---- D1：内部写路径 ----
@@ -948,50 +1033,94 @@ object SessionStore {
      *
      * [allowTruncate] = false 时磁盘更长的尾部保留（内存尾部记「忽略疑似过期快照」）；
      * = true 时写 `trunc(keep=L)` 补偿事件再追加新尾部（回滚路径）。
+     * [windowStart] 是 [session].messages 首条的绝对序号（窗口写盘）；与磁盘对不上返回 false，
+     * 由调用方回退「补读全量」路径。 [messagesOnly] 为 true 时只写消息、不写会话字段。
+     *
+     * 返回 false 只表示「这条路径写不了」（窗口错位、新会话无法只写消息），
+     * 「没有差异、无需写」与写入成功都返回 true。
      */
-    private fun upsert(context: Context, session: ChatSession, allowTruncate: Boolean) {
+    private fun upsert(
+        context: Context,
+        session: ChatSession,
+        allowTruncate: Boolean,
+        windowStart: Int = 0,
+        messagesOnly: Boolean = false
+    ): Boolean {
         val file = sessionFile(context, session.id)
+        if (session.id in tombstones) {
+            FileLog.log(TAG, "会话已删除，放弃写入：" + session.id)
+            return true
+        }
         val fold = foldOf(context, session.id)
         if (fold == null) {
+            if (messagesOnly) return false
             // 新会话（或旧文件已损坏移除）：整份写入
             if (SessionLog.writeFull(file, session)) {
                 val fresh = SessionLog.read(file)
                 if (fresh != null) cache[session.id] = FoldCache(fresh, file.length(), file.lastModified())
                 refreshIndex(context, session.id)
-            } else {
-                FileLog.log(TAG, "会话整份写入失败：" + session.id)
+                return true
             }
-            return
+            FileLog.log(TAG, "会话整份写入失败：" + session.id)
+            return false
         }
-        val disk = sessionFromFold(fold) ?: return
+        val disk = sessionFromFold(fold) ?: return false
         val at = System.currentTimeMillis()
+        val diskTail: List<ChatMessage> = if (windowStart > 0) {
+            if (windowStart > disk.messages.size) {
+                FileLog.log(
+                    TAG,
+                    "窗口起点超出磁盘条数（会话 " + session.id + "：" + windowStart +
+                        " > " + disk.messages.size + "），放弃本次写入"
+                )
+                return false
+            }
+            disk.messages.subList(windowStart, disk.messages.size)
+        } else {
+            disk.messages
+        }
         // 1) 消息差异先算：save（不允许截断）收到比磁盘短的列表说明这是后台写入之前的旧快照。
         // 此时整份忽略，连 meta 也不写——否则 msgCount 与累计用量会退回旧值，
         // 与磁盘新增的消息不一致（定时任务在 App 前台时丢消息的成因之一）。
-        val diff = SessionLog.diffEvents(disk.messages, session.messages, allowTruncate)
+        val diff = SessionLog.diffEvents(diskTail, session.messages, allowTruncate, windowStart)
         if (diff == null) {
             FileLog.log(
                 TAG,
                 "忽略疑似过期快照（会话 " + session.id + "：内存 " + session.messages.size +
                     " 条，磁盘 " + disk.messages.size + " 条）"
             )
-            return
+            return true
         }
         val events = ArrayList<JSONObject>()
         // 2) meta patch：只写变化键
-        val newFields = sessionFieldsToJson(session)
-        val patch = metaPatch(fold.fields, newFields)
-        if (patch.length() > 0) events.add(SessionLog.metaEvent(0, at, patch))
-        events.addAll(diff)
-        if (events.isEmpty()) return
-        if (SessionLog.appendEvents(file, fold, events)) {
-            cache[session.id] = FoldCache(fold, file.length(), file.lastModified())
-            refreshIndex(context, session.id)
-        } else {
-            // 写盘失败：缓存作废，下次读盘重新折叠（折回磁盘真实状态）
-            cache.remove(session.id)
-            FileLog.log(TAG, "会话事件追加失败，缓存作废：" + session.id)
+        if (!messagesOnly) {
+            val patch = metaPatch(fold.fields, sessionFieldsToJson(session))
+            if (patch.length() > 0) events.add(SessionLog.metaEvent(0, at, patch))
         }
+        events.addAll(diff)
+        if (events.isEmpty()) return true
+        return appendEventsIndexed(context, session.id, file, fold, events)
+    }
+
+    /** 事件追加成功后的收尾：换缓存、写透侧车帧索引、合并全局索引。 */
+    private fun appendEventsIndexed(
+        context: Context,
+        id: String,
+        file: File,
+        fold: SessionLog.Fold,
+        events: List<JSONObject>
+    ): Boolean {
+        val result = SessionLog.appendEvents(file, fold, events)
+        if (result == null) {
+            // 写盘失败：缓存作废，下次读盘重新折叠（折回磁盘真实状态）
+            cache.remove(id)
+            FileLog.log(TAG, "会话事件追加失败，缓存作废：" + id)
+            return false
+        }
+        cache[id] = FoldCache(fold, file.length(), file.lastModified())
+        SessionPaging.recordAppend(file, result)
+        refreshIndex(context, id)
+        return true
     }
 
     /** 把刚写过的一条会话合并进索引（内存条目读改写，不触发重建）。 */
@@ -1153,6 +1282,8 @@ object SessionStore {
     @Synchronized
     fun onSessionsImported(context: Context) {
         cache.clear()
+        tombstones.clear()
+        SessionPaging.forgetAll()
         SessionIndex.invalidate(context)
         val marker = File(sessionsDir(context), SessionLog.MIGRATED_MARKER)
         if (!marker.isFile) SessionLog.migrateIfNeeded(context)
@@ -1165,6 +1296,8 @@ object SessionStore {
     @Synchronized
     fun reimportLegacySessions(context: Context) {
         cache.clear()
+        tombstones.clear()
+        SessionPaging.forgetAll()
         SessionIndex.invalidate(context)
         File(sessionsDir(context), SessionLog.MIGRATED_MARKER).delete()
         SessionLog.migrateIfNeeded(context, overwrite = true)

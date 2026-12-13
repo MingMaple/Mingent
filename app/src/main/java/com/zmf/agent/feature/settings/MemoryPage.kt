@@ -6,11 +6,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -24,7 +22,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -46,7 +43,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import com.zmf.agent.uikit.common.stableStatusBarPadding
+import com.zmf.agent.uikit.components.salt.SettingsTitleBar
 import com.zmf.agent.uikit.theme.Motion
 import com.zmf.agent.capability.memory.MemoryHit
 import com.zmf.agent.capability.memory.MemoryState
@@ -62,6 +59,8 @@ import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlin.math.roundToInt
+import com.zmf.agent.uikit.glass.GlassScaffold
+import com.zmf.agent.uikit.glass.GlassScrollColumn
 
 /** 导出路径的默认值：系统下载目录。PRoot 里 `/sdcard` 指向真实存储，用户可直接改这一行。 */
 private const val DEFAULT_EXPORT_PATH = "/sdcard/Download"
@@ -111,36 +110,10 @@ fun MemoryPage(
     var exportPath by remember { mutableStateOf(DEFAULT_EXPORT_PATH) }
     val onSurface = MaterialTheme.colorScheme.onSurface
 
-    Surface(
-        // 铺满且不透明；最外层拦截点击，避免事件穿透到下方的页面
-        modifier = Modifier
-            .fillMaxSize()
-            .blockTapsOnly(),
-        color = MaterialTheme.colorScheme.background
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .stableStatusBarPadding()
-                .navigationBarsPadding()
-                .verticalScroll(rememberScrollState())
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "←",
-                    modifier = Modifier
-                        // 圆形按压：返回按钮为孤立字形，方形波纹会露出直角
-                        .saltRowClickable(RoundedCornerShape(50)) { onBack() }
-                        .padding(horizontal = 12.dp, vertical = 14.dp),
-                    fontSize = 20.sp,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-                Text(
-                    text = "长期记忆",
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
+    GlassScaffold(
+        modifier = Modifier.blockTapsOnly(),
+        header = {
+            SettingsTitleBar(title = "长期记忆", onBack = onBack) {
                 // 「处理中…」放在标题行最右：
                 // 独立成行时，其出现与消失会使下方四张卡整体上移。
                 // 放入标题行后行高不变，界面完全不动；标题行 17sp，可容纳 13sp 的提示。
@@ -154,6 +127,10 @@ fun MemoryPage(
                     )
                 }
             }
+        }
+    ) {
+        GlassScrollColumn {
+            Spacer(Modifier.height(6.dp))
             if (state.error.isNotEmpty()) {
                 // 内核原文含命令名与退出码，只放进详情弹窗；此处给可执行的说明
                 Text(
@@ -236,12 +213,6 @@ private fun OverviewCard(state: MemoryState, doctorOpen: Boolean, onToggleDoctor
         MemoryRow(label = "事件行数", value = status?.eventsLines?.toString() ?: "—")
         MemoryRow(label = "节点", value = status?.nodes?.toString() ?: "—")
         MemoryRow(label = "归档", value = status?.archived?.toString() ?: "—")
-        HorizontalDivider(
-            // 只在线上方留 4dp：线**下面**不留白，否则「体检」行上方会出现一条既不可点、
-            // 也没有涟漪的空白（波纹未覆盖该区域，视觉上呈断裂状）
-            modifier = Modifier.padding(top = 4.dp),
-            color = onSurface.copy(alpha = 0.06f)
-        )
         // 箭头与展开动效和「上下文配置 → 提示词 → 预览」那一行完全对齐：
         // 箭头弹簧翻转 180°、内容走 expandVertically + fadeIn/shrinkVertically + fadeOut，
         // 行内距也是 top 10 / bottom 10，折叠时行底直接贴卡片下缘，波纹被下圆弧裁成半圆。
@@ -254,7 +225,7 @@ private fun OverviewCard(state: MemoryState, doctorOpen: Boolean, onToggleDoctor
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                // 末行（分割线以下唯一的一行）：波纹通栏矩形，下圆弧由卡片裁。
+                // 末行（本卡唯一带波纹的行）：波纹通栏矩形，下圆弧由卡片裁。
                 .saltCardRow { onToggleDoctor() }
                 .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically

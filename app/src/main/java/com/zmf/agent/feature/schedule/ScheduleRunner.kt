@@ -23,6 +23,7 @@ import com.zmf.agent.core.store.SessionUsageDelta
 import com.zmf.agent.core.store.foldUsage
 import com.zmf.agent.core.store.ChatSession
 import com.zmf.agent.core.store.SessionBusy
+import com.zmf.agent.core.store.SessionLog
 import com.zmf.agent.core.store.SessionStore
 import com.zmf.agent.core.store.StorageStore
 import com.zmf.agent.core.store.WorkSpaceStore
@@ -432,12 +433,15 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
             // 朗读口径：与聊天页同一个入口（TtsPromptInjection.resolve），判在追加**之前**——
             // 提示要随这条提问一起落盘，否则状态记成「已注入」而正文里没有，旧实现曾在此出错。
             val tts = TtsPromptInjection.resolve(app, session.id, session.messages.size)
-            appendPrompt(app, session, task, tts.text, tts.kind)
+            val opener = appendPrompt(app, session, task, tts.text, tts.kind)
+            // 与普通回合同口径：开局置 turnOpen，进程被杀后启动修复能认出「这一轮没跑完」并补收尾。
+            // 定时任务此前从不置这个标记，运行中被杀就是整轮静默消失。
+            SessionStore.setTurnOpen(app, session.id, true)
             // 与普通任务同口径：提问落盘即记一轮（失败也记，和聊天页一样）
             UsageLedger.recordRound(app)
             ChatBridge.notifySessionsChanged()
             for (attempt in 1..MAX_ATTEMPTS) {
-                val outcome = runCatching { runRound(app, session, task, tts) }.getOrElse {
+                val outcome = runCatching { runRound(app, session, task, tts, opener) }.getOrElse {
                     RoundResult("", "执行异常：" + (it.message ?: it.javaClass.simpleName))
                 }
                 content = outcome.content
@@ -466,7 +470,7 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
                     usage,
                     produced,
                     added,
-                    userText = task.prompt
+                    windowStart = session.messages.size
                 )
                 // 轮次已在提问落盘时记过；这里只补本轮的步数（与聊天页 commitSteps 同口径）
                 UsageLedger.addSteps(app, usage.steps)
@@ -476,6 +480,8 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
                 Notifier.notifySchedule(app, "定时任务失败：" + task.title, failureText(reason), session.id)
             }
         } finally {
+            // 与聊天页同序：先收尾回合标记，再释放占用（释放后界面/下一次定时可能立刻写同一会话）
+            runCatching { SessionStore.setTurnOpen(app, session.id, false) }
             SessionBusy.release(session.id)
         }
         FileLog.log(
@@ -498,9 +504,10 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
         app: Context,
         session: ChatSession,
         task: ScheduleTask,
-        tts: TtsPromptInjection.Decision
+        tts: TtsPromptInjection.Decision,
+        opener: ChatMessage
     ): RoundResult =
-        runTurn(app, session, task.prompt, task.workspaceId, tts)
+        runTurn(app, session, null, task.workspaceId, tts, opener)
 
     /**
      * 后台回合的公共执行体：定时任务与 peer 投递共用，避免两处各写一份 AgentLoop 调用。
@@ -511,9 +518,10 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
     private suspend fun runTurn(
         app: Context,
         session: ChatSession,
-        userText: String,
+        userText: String?,
         workspaceId: String?,
-        tts: TtsPromptInjection.Decision
+        tts: TtsPromptInjection.Decision,
+        opener: ChatMessage? = null
     ): RoundResult {
         // 权限取目标会话的快照，缺失时退回全局默认：任务在后台执行，用户无法当场切档
         val permission = permissionLevelOfWire(session.permissionPreset) ?: PermissionStore.load(app)
@@ -588,12 +596,30 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
         val thinking = effort != SessionPreference.EFFORT_OFF
         val rounds = loop.run(
             messages = messages,
-            // messages 是本轮开始前的快照，不含刚落盘的提问：这里由循环追加，避免同句出现两次。
-            // programmatic = true：无人值守的执行不把任务文本当作高危授权。
+            // 提问已由 appendPrompt 落盘：这里交出同一条消息对象，循环不再自造副本——
+            // 副本的 createdAt/origin 与盘上那条不同，检查点差分就会把它当成新消息重复追加。
+            // peer 投递仍走自造副本（opener 为空），与改动前一致。
+            opener = opener,
             userText = userText,
+            // messages 是本轮开始前的快照（不含提问）：循环把 opener 接在末尾
             userTextProgrammatic = true,
             thinking = thinking,
             thinkingEffort = if (thinking) effort else null,
+            // 与聊天页同一条落盘线路：三个屏障各写一次，进程被杀时只丢正在生成的那一条。
+            // 只写消息、不写会话字段（手里的会话是开跑前快照，补 meta 会把本轮用量退回旧值）。
+            // 仅定时任务（有已落盘的 opener）启用：peer 的提问由内存自造，落盘口径另有一套。
+            onCheckpoint = if (opener == null) null else {
+                {
+                    runCatching {
+                        SessionStore.saveMessages(
+                            app,
+                            session.id,
+                            SessionLog.durableMessages(messages.drop(turnStart)),
+                            windowStart = turnStart
+                        )
+                    }
+                }
+            },
             toolContext = ToolContext(
                 context = app,
                 permission = permission,
@@ -1116,8 +1142,7 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
                             outcome.content,
                             outcome.usage,
                             outcome.produced,
-                            added = emptyList(),
-                            userText = ""
+                            added = emptyList()
                         )
                         UsageLedger.addSteps(app, outcome.usage.steps)
                         ChatBridge.notifySessionsChanged()
@@ -1181,7 +1206,7 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
         task: ScheduleTask,
         ttsNotice: String?,
         ttsNoticeKind: String
-    ) {
+    ): ChatMessage {
         val prompt = ChatMessage(
             role = "user",
             content = task.prompt,
@@ -1190,7 +1215,7 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
             ttsNotice = ttsNotice.orEmpty(),
             ttsNoticeKind = if (ttsNotice.isNullOrEmpty()) "" else ttsNoticeKind
         )
-        if (SessionStore.appendMessages(app, session.id, listOf(prompt))) return
+        if (SessionStore.appendMessages(app, session.id, listOf(prompt))) return prompt
         // 开跑前目标会话被删除：把提问写进新会话，后续答复才有地方落
         val all = SessionStore.load(app)
         val revived = session.copy(
@@ -1200,18 +1225,21 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
         )
         SessionStore.save(app, listOf(revived) + all.filterNot { it.id == revived.id })
         FileLog.log(TAG, "目标会话已不存在，提问写入新会话：" + revived.id)
+        return prompt
     }
 
     /**
-     * 把本轮过程消息与最终答复一并追加进会话。
+     * 把本轮过程消息与最终答复一并写进会话。
      *
      * 过程消息（思考、工具调用与结果）按普通对话同一格式落盘，界面复用现有分组逻辑折叠展示；
      * 只剔除未填字的 assistant 占位。定时的运行逻辑与普通对话一致，差别仅在唤醒方式，
      * 因此过程内容不应在后台丢失。
      *
-     * 用量与产物写在最终答复上：会话级「Token 统计」与两处用量面板都按消息读取。
+     * 走**窗口差分**而不是盲追加：三个屏障已经在运行中写过一部分过程消息，
+     * 收尾若再整批 append 就会把同一批消息写第二遍。窗口起点是 [windowStart]（开跑前条数），
+     * 差分后只剩「盘上还没有的尾部」与用量回填那条 `msg.upd`。
      *
-     * [userText] 是已在 [appendPrompt] 落盘的提问：本轮新增消息的首条就是它，这里跳过以免重复写入。
+     * 用量与产物写在最终答复上：会话级「Token 统计」与两处用量面板都按消息读取。
      */
     private fun appendReply(
         app: Context,
@@ -1221,7 +1249,7 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
         usage: TurnUsage,
         produced: List<ProducedArtifact>,
         added: List<ChatMessage>,
-        userText: String
+        windowStart: Int = -1
     ) {
         val now = System.currentTimeMillis()
         // 最终答复取本轮最后一条有正文的 assistant（与 TurnOutcome.reply 同判据）；
@@ -1252,29 +1280,39 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
                 usageModel = usage.model
             )
         }
-        val batch = ArrayList<ChatMessage>(added.size + 1)
-        var promptSkipped = false
-        for ((index, message) in added.withIndex()) {
-            if (index == answerIndex) {
-                batch.add(reply)
-            } else if (!promptSkipped && message.role == "user" && message.content == userText) {
-                // 提问已在 appendPrompt 落盘：本轮新增里的同一条只是 AgentLoop 追加进请求视图的副本
-                promptSkipped = true
-            } else if (!isBlankPlaceholder(message)) {
-                batch.add(message)
-            }
-        }
-        if (answerIndex < 0) batch.add(reply)
         // 会话累计：用量、步数、时间账一并写入，洞察页的会话卡片才有数
         val delta = usageDelta(usage, includeSteps = true)
+        if (windowStart < 0) {
+            // peer 投递：轨迹已由 appendTrace 先写过，这里只补最终答复（盲追加，口径不动）
+            if (SessionStore.appendMessages(app, session.id, listOf(reply), delta)) return
+            val all = SessionStore.load(app)
+            SessionStore.save(
+                app,
+                listOf(
+                    session.copy(
+                        title = session.title.ifEmpty { fallbackTitle },
+                        messages = session.messages + reply,
+                        updatedAt = now
+                    ).foldUsage(delta)
+                ) + all
+            )
+            return
+        }
+        // 目标窗口：本轮新增的全部消息，位置与盘上一致（首条是已落盘的提问）。
+        // 答复那条换成本轮产物与用量；未填字的占位按落盘口径剔除。
+        val target = ArrayList<ChatMessage>(added.size + 1)
+        for ((index, message) in added.withIndex()) {
+            if (index == answerIndex) target.add(reply) else target.add(message)
+        }
+        if (answerIndex < 0) target.add(reply)
+        val durable = SessionLog.durableMessages(target)
         // 仅修改目标会话：整表读改写会与界面争夺快照，覆盖刚追加的问答
-        if (SessionStore.appendMessages(app, session.id, batch, delta)) {
-            // 补充后台生成的标题（用户手动设置的标题 appendMessages 不会修改）
-            val stored = SessionStore.load(app).firstOrNull { it.id == session.id }
-            if (stored != null && stored.title.isBlank()) {
-                SessionStore.saveMerged(
-                    app,
-                    listOf(stored.copy(title = fallbackTitle))
+        if (SessionStore.saveMessages(app, session.id, durable, windowStart)) {
+            SessionStore.updateSession(app, session.id) { disk ->
+                disk.foldUsage(delta).copy(
+                    updatedAt = now,
+                    // 补充后台生成的标题（用户手动设置的标题不会被覆盖）
+                    title = if (disk.title.isBlank()) fallbackTitle else disk.title
                 )
             }
             return
@@ -1286,19 +1324,12 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
             listOf(
                 session.copy(
                     title = session.title.ifEmpty { fallbackTitle },
-                    messages = session.messages + batch,
+                    messages = session.messages + durable,
                     updatedAt = now
                 ).foldUsage(delta)
             ) + all
         )
     }
-
-    /** 流式先建后填的 assistant 占位：无正文、无思考、无工具调用，落盘时剔除（与聊天页检查点同口径）。 */
-    private fun isBlankPlaceholder(message: ChatMessage): Boolean =
-        message.role == "assistant" &&
-            message.content.isBlank() &&
-            message.reasoningContent.isNullOrBlank() &&
-            message.toolCalls.isEmpty()
 
     // ---- 小工具 ----
 

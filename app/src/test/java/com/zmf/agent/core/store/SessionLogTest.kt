@@ -72,7 +72,7 @@ class SessionLogTest {
             SessionLog.msgEvent(0, 0L, 2, SessionStore.messageToJson(ChatMessage(role = "user", content = "问三", createdAt = 5L))),
             SessionLog.msgEvent(0, 0L, 3, SessionStore.messageToJson(ChatMessage(role = "assistant", content = "答三", createdAt = 6L)))
         )
-        assertTrue(SessionLog.appendEvents(file, fold, events))
+        assertTrue(SessionLog.appendEvents(file, fold, events) != null)
         val reread = SessionLog.read(file)!!
         assertEquals(
             listOf("问一", "答一", "问三", "答三"),
@@ -88,7 +88,7 @@ class SessionLogTest {
                 file,
                 reread,
                 listOf(SessionLog.updEvent(0, 0L, 3, SessionStore.messageToJson(updated)))
-            )
+            ) != null
         )
         val final = SessionLog.read(file)!!
         assertEquals(4, final.chatMessages.size)
@@ -114,7 +114,7 @@ class SessionLogTest {
                     SessionLog.metaEvent(0, 0L, JSONObject().put("title", "改过的标题")),
                     SessionLog.msgEvent(0, 0L, 0, SessionStore.messageToJson(ChatMessage(role = "user", content = "A", createdAt = 20L)))
                 )
-            )
+            ) != null
         )
         val frame1End = file.length()
         // 第二批事件带断号（fold.seq+1 之外）：写入时重编号，需要手工构造断号帧——
@@ -181,7 +181,7 @@ class SessionLogTest {
                 file,
                 fold1,
                 listOf(SessionLog.metaEvent(0, 0L, JSONObject().put("pinned", true)))
-            )
+            ) != null
         )
         val fold2 = SessionLog.read(file)!!
         assertEquals(nextSeq, fold2.seq)

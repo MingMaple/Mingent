@@ -10,14 +10,11 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -33,7 +30,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -42,9 +38,11 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.zmf.agent.infra.system.AndroidPermissions
 import com.zmf.agent.infra.system.ShizukuBridge
-import com.zmf.agent.uikit.common.saltRowClickable
 import com.zmf.agent.uikit.common.NoticeCenter
-import com.zmf.agent.uikit.common.stableStatusBarPadding
+import com.zmf.agent.uikit.components.salt.SettingsTitleBar
+import com.zmf.agent.uikit.glass.GlassScaffold
+import com.zmf.agent.uikit.glass.GlassScrollColumn
+import androidx.compose.foundation.layout.Spacer
 
 /**
  * 「权限管理」页（设置下的二级页）：将手机端实际制约功能的几项权限集中为一张清单。
@@ -109,36 +107,14 @@ fun PermissionPage(onBack: () -> Unit) {
         else -> ""
     }
 
-    Surface(
-        // 页面铺满且不透明；最外层拦截点击，避免事件穿透到下方的设置页
-        modifier = Modifier
-            .fillMaxSize()
-            .blockTapsOnly(),
-        color = MaterialTheme.colorScheme.background
+    GlassScaffold(
+        modifier = Modifier.blockTapsOnly(),
+        header = {
+            SettingsTitleBar(title = "权限管理", onBack = onBack)
+        }
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .stableStatusBarPadding()
-                .navigationBarsPadding()
-                .verticalScroll(rememberScrollState())
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "←",
-                    modifier = Modifier
-                        .saltRowClickable(RoundedCornerShape(50)) { onBack() }
-                        .padding(horizontal = 12.dp, vertical = 14.dp),
-                    fontSize = 20.sp,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-                Text(
-                    text = "权限管理",
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-            }
+        GlassScrollColumn {
+            Spacer(Modifier.height(6.dp))
 
             // 存储：运行时权限 + 整盘访问
             PermissionCard {

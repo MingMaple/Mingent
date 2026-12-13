@@ -230,6 +230,17 @@ internal class ChatUiState(context: Context, private val sessionIdOf: () -> Stri
     val wasAtBottom: MutableState<Boolean> = mutableStateOf(true)
 
     /**
+     * 贴底手势锁：用户往回翻过历史就不再自动吸底，直到他自己滑回末尾。
+     *
+     * 必须放在这里（共享状态）而不是消息列表的本地 remember：玻璃带的带内模糊副本会把
+     * 消息列表整份再组合一次，两份实例各自 remember 的锁会互不相认——副本那份看到的
+     * 始终是「未锁」，于是用户上翻时它的吸底协程把列表拽回底部，手势与吸底来回对抗，
+     * 表现为「列表根本滑不动」（2026-12-10 真机：手势偏移 2105→1529→2105）。
+     * 列表状态本体（LazyListState）本来就是共享单例，锁跟着它走才能保证判定只有一份。
+     */
+    val bottomLocked: MutableState<Boolean> = mutableStateOf(false)
+
+    /**
      * 系统分享的待发内容；null 表示还没导入完成（此时由 [sharePreparing] 标记「正在导入」）。
      *
      * 与 [shareVisible] 分开存储：面板退场期间内容仍需保留，退场结束才清空。

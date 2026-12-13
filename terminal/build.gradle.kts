@@ -11,6 +11,7 @@ plugins {
 android {
     namespace = "com.ai.assistance.operit.terminal"
     compileSdk = 37
+    compileSdkMinor = 1
     ndkVersion = "29.0.14206865"
 
     defaultConfig {

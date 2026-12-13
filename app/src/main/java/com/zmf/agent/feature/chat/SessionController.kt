@@ -176,6 +176,20 @@ class SessionController(
     /** 整表重载是否在跑：回前台、切会话、通知返回可能连着触发，重复跑等于重复解压全部会话。 */
     private var reloadInFlight = false
 
+    /**
+     * 正文换入的最早时刻（uptime 毫秒；0 = 不等待）。
+     *
+     * 从抽屉里点会话时，界面要先播完抽屉关闭动效；正文窗口一换，Compose 必须在新一帧里
+     * 重组整列消息（真机 50 条约 180ms），正好落在动效中段，观感就是「动效从 1 直接跳到 50」。
+     * 界面层在点击时把「动效结束的时刻」交给这里，读盘完成后先等到达该时刻再换入正文。
+     */
+    private var contentSwapNotBefore = 0L
+
+    /** 界面层告知：正文换入需等到 [deadlineUptime] 之后（抽屉关闭动效结束）。 */
+    fun deferContentSwapUntil(deadlineUptime: Long) {
+        contentSwapNotBefore = deadlineUptime
+    }
+
     /** 每条会话正在进行的模型标题任务；同一会话开始新任务前先取消旧的（对应 DSH 的 supersede）。 */
     private val titleJobs = HashMap<String, Job>()
 
@@ -443,19 +457,29 @@ class SessionController(
             syncCurrentFromDisk()
             return
         }
+        // 草稿回写必须发生在换会话之前：它按「当前会话」取目标文件
         draftPort?.flush()
-        persistCurrent()
+        val previousId = currentSessionId
         var target = sessions.firstOrNull { it.id == id }
         if (target == null) {
             reloadSessionsFromDisk()
             target = sessions.firstOrNull { it.id == id }
         }
-        if (target == null) return
+        if (target == null) {
+            persistCurrent()
+            return
+        }
         if (target.id == currentSessionId) {
+            persistCurrent()
             syncCurrentFromDisk()
             return
         }
+        // 先换选中态并立刻发起目标会话的读盘（抽屉里的选中阴影随即跟上），
+        // 旧会话落盘排在其后：那一步只解压/写盘，抢在目标读盘之前只会把首屏正文往后推
+        // （2026-12-10 真机打点：persistCurrent 排在 open 前时，正文要等旧会话整份读完才开始读）。
         open(target)
+        for (other in turnSessions() - previousId) persistSession(other, null)
+        persistSession(previousId, null)
         persistAll()
         FileLog.log("session", "切到会话 " + target.id + "（" + messages.size + " 条消息）")
     }
@@ -514,6 +538,14 @@ class SessionController(
                 }
                 val page = loaded.first
                 noteRoundTotal(target.id, loaded.second)
+                // 让抽屉关闭动效先跑完：换入正文会在同一帧里重组整列消息，落在动效中段就是「跳帧」。
+                // 只清自己读到的那个截止时刻：连点两条会话时，后一条刚设的闸门不能被前一条顺手抹掉。
+                val deadline = contentSwapNotBefore
+                val wait = deadline - android.os.SystemClock.uptimeMillis()
+                if (wait > 0) {
+                    if (contentSwapNotBefore == deadline) contentSwapNotBefore = 0L
+                    kotlinx.coroutines.delay(wait)
+                }
                 // 读取期间回合开跑或已折入正文时让位：内存里那份才是唯一真相
                 if (!list.isEmpty() || isTurnRunning(target.id)) return@launch
                 if (page != null && page.messages.isNotEmpty()) {
@@ -562,8 +594,17 @@ class SessionController(
         // 先把内存里的消息写回当前会话：紧接着要从会话记录里取它的标题与工作区
         persistCurrent()
         val base = sessions.firstOrNull { it.id == currentSessionId } ?: return
-        val snapshot = messages.toList()
-        val boundary = (atIndex ?: snapshot.size).coerceIn(0, snapshot.size)
+        val window = messages.toList()
+        val start = startOrdinalOf(base.id)
+        // 分页之后内存里只有尾部窗口：直接拿窗口去分叉会丢掉更早的历史，
+        // 列表里的「分叉会话」必须带全量。窗口起点为 0 时窗口本身就是全量，不必补读。
+        val snapshot = if (start == 0) window else materialize(base.id, 0, totalOf(base.id)) ?: run {
+            reportError("读取历史失败，暂时无法分叉")
+            return
+        }
+        // atIndex 是**窗口内**下标（消息气泡尾巴的分支按钮按渲染列表计），换算成绝对序号
+        val boundary = if (atIndex == null) snapshot.size
+        else (start + atIndex).coerceIn(0, snapshot.size)
         val fresh = SessionStore.forked(base, snapshot.subList(0, boundary).toList())
         sessions = listOf(fresh) + sessions
         open(fresh)
@@ -571,7 +612,7 @@ class SessionController(
         persistAll()
         FileLog.log(
             "session",
-            "分叉会话 " + base.id + " → " + fresh.id + "（" + messages.size + " 条消息，boundary=" + boundary + "）"
+            "分叉会话 " + base.id + " → " + fresh.id + "（带入 " + boundary + " / " + snapshot.size + " 条，窗口起点 " + start + "）"
         )
     }
 
@@ -1147,22 +1188,30 @@ class SessionController(
             FileLog.log("session", "后台回合占用中，跳过界面落盘：" + id)
             return
         }
-        // 主线程只做一次列表快照（读 Compose 状态必须在主线程）；补读盘上头部是解压操作，
-        // 放到 IO——切会话时这里每次都会跑，留在主线程就是那几百毫秒的掉帧。
+        // 主线程只做一次窗口快照（读 Compose 状态必须在主线程）；写盘在 IO。
         val window = messagesOf(id).toList()
         val start = startOrdinalOf(id)
         val total = totalOf(id)
-        // D1：正文回写以本会话为单位直接落盘。普通路径一律**不截断**（save）：磁盘更长时
-        // 保留后台写入的尾部，与「界面与后台不互相覆盖」的口径一致；截断只由 persistAfterCut 发起。
-        // 实际写盘在 IO；事件为空时 upsert 不产生任何写入
+        val snapshot = override ?: window
         persistScope.launch {
-            val snapshot = override ?: materializeFrom(id, window, start, total, 0, total) ?: run {
+            val record = withContext(Dispatchers.Main) { recordForWrite(id, snapshot, start) }
+                ?: return@launch
+            // 窗口写盘：只追加磁盘还没有的尾部，不补读更早的正文。
+            // 旧实现每次检查点都 materialize(0,total) 整份解压历史，长会话一轮几十次。
+            if (SessionStore.saveWindow(appContext, record, start)) return@launch
+            // 窗口起点与磁盘对不上：只有整窗（起点 0）时才允许退回补读全量的原路径；
+            // 起点 > 0 说明盘上正文比窗口还短（外部截断），不猜、不写，等下次读盘修复。
+            if (start > 0) {
+                FileLog.log("session", "会话落盘中止：窗口起点 " + start + " 超出磁盘（" + id + "）")
+                return@launch
+            }
+            val full = materializeFrom(id, window, start, total, 0, total) ?: run {
                 FileLog.log("session", "会话落盘中止：补读全量正文失败（" + id + "）")
                 return@launch
             }
-            val record = withContext(Dispatchers.Main) { recordWithSnapshot(id, snapshot) }
+            val fullRecord = withContext(Dispatchers.Main) { recordWithSnapshot(id, full) }
                 ?: return@launch
-            runCatching { SessionStore.save(appContext, listOf(durableRecord(record))) }
+            runCatching { SessionStore.save(appContext, listOf(durableRecord(fullRecord))) }
                 .onFailure { FileLog.log("session", "会话落盘失败：" + (it.message ?: it.javaClass.simpleName)) }
         }
     }
@@ -1170,18 +1219,23 @@ class SessionController(
     /**
      * 回合收尾同步落盘（第八批）：在释放 [SessionBusy] 之前把本回合正文写进盘一次。
      *
-     * [snapshot] 必须由调用方在**主线程**取好（Compose 的 `SnapshotStateList` 不得在 IO 线程读）；
+     * [window] 必须由调用方在**主线程**取好（Compose 的 `SnapshotStateList` 不得在 IO 线程读）；
      * 写盘整段在 IO 执行并等待完成。失败只记一条日志，不打断收尾、不影响占用释放。
      * 返回写下的消息条数（跳过时为 0），供收尾日志与压测取样。
+     *
+     * 窗口写盘：只追加磁盘还没有的尾部，不补读历史——旧的「先 materialize 全量再写」在长会话里
+     * 每轮要整份解压一次，是收尾卡顿的主要来源之一。
      */
-    internal suspend fun persistTurnFinalSync(id: String, snapshot: List<ChatMessage>): Int {
+    internal suspend fun persistTurnFinalSync(id: String, window: List<ChatMessage>): Int {
         if (persistenceBlocked() || id.isEmpty()) return 0
-        val record = recordWithSnapshot(id, snapshot) ?: return 0
+        val start = startOrdinalOf(id)
+        val durable = SessionLog.durableMessages(window)
+        val record = recordForWrite(id, durable, start) ?: return 0
         val started = System.nanoTime()
         var written = false
         withContext(Dispatchers.IO) {
-            runCatching { SessionStore.save(appContext, listOf(durableRecord(record))) }
-                .onSuccess { written = true }
+            runCatching { SessionStore.saveWindow(appContext, record, start) }
+                .onSuccess { written = it }
                 .onFailure {
                     FileLog.log(
                         "session",
@@ -1192,9 +1246,40 @@ class SessionController(
         }
         if (!written) return 0
         val elapsed = (System.nanoTime() - started) / 1_000_000
-        FileLog.log("session", "收尾同步落盘：" + id + " " + snapshot.size + " 条 " + elapsed + " ms", sessionId = id)
-        return snapshot.size
+        FileLog.log("session", "收尾同步落盘：" + id + " " + durable.size + " 条 " + elapsed + " ms", sessionId = id)
+        return durable.size
     }
+
+    /**
+     * 窗口写盘用的会话记录：正文交给窗口，列表里那条只推进 `updatedAt`，**不缩小**它的正文。
+     *
+     * 记录里的 `messages` 在别处还被当作「这条会话已知的正文」使用（合并回前台、打开会话兜底），
+     * 用尾部窗口顶掉它会让这些路径误判「内存更短＝磁盘更长」。真正要写的窗口只随返回值走。
+     */
+    private fun recordWithWindow(id: String, window: List<ChatMessage>): ChatSession? {
+        val base = sessions.firstOrNull { it.id == id } ?: ChatSession(
+            id = id,
+            title = "",
+            messages = window,
+            updatedAt = System.currentTimeMillis(),
+            workspaceId = if (id == currentSessionId) currentWorkspaceId else null,
+            storageId = storageIdFor(if (id == currentSessionId) currentWorkspaceId else null)
+        )
+        val latest = window.lastOrNull()?.createdAt
+        val recordLatest = base.messages.lastOrNull()?.createdAt
+        val advanced = window.size > base.messages.size ||
+            (latest != null && recordLatest != null && latest > recordLatest)
+        val updatedAt = if (advanced && latest != null) maxOf(base.updatedAt, latest) else base.updatedAt
+        if (updatedAt != base.updatedAt) {
+            sessions = sessions.map { if (it.id == id) it.copy(updatedAt = updatedAt) else it }
+                .sortedByDescending { it.updatedAt }
+        }
+        return base.copy(messages = window, updatedAt = updatedAt)
+    }
+
+    /** 取写盘用的记录：整窗走 [recordWithSnapshot]（正文即全量），窗口走 [recordWithWindow]。 */
+    private fun recordForWrite(id: String, window: List<ChatMessage>, start: Int): ChatSession? =
+        if (start == 0) recordWithSnapshot(id, window) else recordWithWindow(id, window)
 
     /**
      * 用内存快照替换会话记录里的正文（列表里没有该会话时补占位），并把列表按 updatedAt 重排。
@@ -1269,18 +1354,26 @@ class SessionController(
         // 检查点属于「正在生成的那一轮」：并行时用户可能已经在看别的会话，不能拿当前会话的正文去写
         val active = sessionId
         if (active.isEmpty()) return
-        // 检查点要写整份正文：窗口只含尾部时必须先补读，失败则本次不写（不写半份）
-        val full = materialize(active, 0, totalOf(active)) ?: run {
-            FileLog.log("session", "检查点写盘中止：补读全量正文失败（" + active + "）")
-            return
+        // 窗口写盘：不再补读全量，只把盘上还没有的尾部追加进去（见 SessionStore.saveWindow）
+        val window = messagesOf(active).toList()
+        val durable = SessionLog.durableMessages(window)
+        val start = startOrdinalOf(active)
+        val record = recordForWrite(active, durable, start) ?: return
+        if (!SessionStore.saveWindow(appContext, record, start)) {
+            if (start > 0) {
+                FileLog.log("session", "检查点写盘中止：窗口起点 " + start + " 超出磁盘（" + active + "）")
+                return
+            }
+            // 整窗却对不上磁盘（新会话尚未建文件等）：退回补读全量后写
+            val full = materialize(active, 0, totalOf(active)) ?: run {
+                FileLog.log("session", "检查点写盘中止：补读全量正文失败（" + active + "）")
+                return
+            }
+            val fullRecord = recordWithSnapshot(active, SessionLog.durableMessages(full)) ?: return
+            runCatching { SessionStore.save(appContext, listOf(durableRecord(fullRecord))) }
+                .onFailure { FileLog.log("session", "检查点写盘失败：" + (it.message ?: it.javaClass.simpleName)) }
         }
-        val durable = checkpointMessages(full)
-        // 快照只属于这条会话：先写它，再把其余在跑的会话与当前会话各落一次
-        persistSession(active, durable)
         persistCurrent()
-        // 检查点仍在屏障处立即排队写盘：本条会话的逐会话写盘本来就异步，
-        // 这里只是把其余会话折回后交给 persistAll，由 persistScope（IO）完成磁盘写入，不占主线程
-        persistAll()
         FileLog.log(
             "session",
             "检查点写盘（" + reason + "）：" + durable.size + " 条 / 内存 " + messagesOf(active).size + " 条",
@@ -1298,20 +1391,6 @@ class SessionController(
         draftPort?.flush()
         if (messages.isEmpty()) return
         runCatching { persistCheckpoint(reason) }
-    }
-
-    /** 供落盘用的消息快照：去掉尾部「还没填字的 assistant 占位」。 */
-    private fun checkpointMessages(list: List<ChatMessage>): List<ChatMessage> {
-        var end = list.size
-        while (end > 0) {
-            val message = list[end - 1]
-            if (message.role == "assistant" && message.content.isBlank() && message.toolCalls.isEmpty()) {
-                end--
-            } else {
-                break
-            }
-        }
-        return if (end == list.size) list.toList() else list.subList(0, end).toList()
     }
 
     /**

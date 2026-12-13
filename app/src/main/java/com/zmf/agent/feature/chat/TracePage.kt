@@ -28,7 +28,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -91,6 +90,8 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 import com.zmf.agent.uikit.markdown.copyCode
 import com.zmf.agent.uikit.components.CopyActionButton
+import com.zmf.agent.uikit.glass.GlassScaffold
+import com.zmf.agent.uikit.glass.LocalGlassContentTopInset
 
 /**
  * 「轨迹」页：把当前会话的消息还原成一条按时间先后排的扁平时间线。
@@ -164,19 +165,17 @@ fun TracePage(
         if (target >= 0) listState.animateScrollToItem(target)
     }
 
-    Surface(
+    GlassScaffold(
         // 与工作区页同一套浮层约定：铺满且不透明，最外层消费点击以防穿透
         modifier = Modifier
             .fillMaxSize()
             .blockTapsOnly(),
-        color = MaterialTheme.colorScheme.background
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .stableStatusBarPadding()
-                .navigationBarsPadding()
-        ) {
+        header = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .stableStatusBarPadding()
+            ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
@@ -215,40 +214,48 @@ fun TracePage(
                 )
             }
 
-            if (rounds.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "这一轮还没有记录",
-                        fontSize = 15.sp,
-                        color = onSurface.copy(alpha = 0.35f)
-                    )
-                }
-            } else {
-                // 概览固定在时间线上方：框住哪几块，下面就滚到哪，没框的行灰掉
+            // 概览与标题行同在置顶槽内，因此压在玻璃上、不随时间线滚动：
+            // 框住哪几块，下面时间线就滚到哪，没框的行灰掉
+            if (rounds.isNotEmpty()) {
                 TraceOverview(
                     events = events,
                     selection = selection,
                     onSelect = { selection = it }
                 )
-
-                LazyColumn(
+            }
+            }
+        }
+    ) {
+        if (rounds.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "这一轮还没有记录",
+                    fontSize = 15.sp,
+                    color = onSurface.copy(alpha = 0.35f)
+                )
+            }
+        } else {
+            LazyColumn(
                     state = listState,
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
+                    // 上内距让过玻璃带：时间线从带下开始，向上滚动时从带下穿过
                     contentPadding = PaddingValues(
                         start = 16.dp,
                         end = 16.dp,
-                        top = 0.dp,
+                        top = LocalGlassContentTopInset.current,
                         bottom = 28.dp
                     ),
-                    // 到达顶部 / 底部后继续滑动不会使整块内容位移：长表回弹易被误认为滚动位置错误
-                    overscrollEffect = null
+                    // 越界交由全局 Cupertino 效果（AgentTheme 下发）：到边界后继续拖动由
+                    // 时间线自己的橡皮筋接住并弹回，越界量上报为已消费、不会外泄给外层。
+                    // （2026-12-10 前曾显式禁用，彼时的理由「回弹易被误认为滚动位置错误」
+                    // 建立在平台 stretch 的观感上；改平移式橡皮筋后随全局体系解除。）
                 ) {
                     items(
                         entries,
@@ -295,7 +302,6 @@ fun TracePage(
                     }
                 }
             }
-        }
     }
 
     // 图片查看器是本页的第二个根节点：SaltFullPane 的 panel 槽是 Box，后画的压在最上层。
@@ -844,6 +850,11 @@ private fun DetailCard(
             // 卡片自身滚到底即停：再带动整页会让用户误以为外层页面也在滚动。
             // 光把 over-scroll 工厂关掉还不够：那只是去掉回弹光晕，滚到边界之后的位移照样会
             // 冒给外层列表。交给 BoundedScrollColumn：装得下时不挂拦截、超出时才认领边界余量。
+            //
+            // 第三十八批复核：这一行**保留**，不是历史遗留。展开卡是限高滚动区（240dp）而不是
+            // 整页滚动容器：位移一旦在这里生效，卡内正文会被推出卡片自身的边界（Surface 不裁剪），
+            // 文字直接压到卡片描边与外层列表上；而且它与 [EatRemainingScroll]「到边界即停」
+            // 的语义互相抵消。全页级别的越界效果仍由 AgentTheme 下发，不受此影响。
             CompositionLocalProvider(LocalOverscrollFactory provides null) {
                 BoundedScrollColumn(maxHeight = cap) {
                     // 用户消息带图：先画一排缩略图（与主页同边长、同圆角），点击进同一个查看器。

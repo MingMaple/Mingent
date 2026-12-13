@@ -23,6 +23,14 @@ import com.zmf.agent.uikit.common.noticeName
 import com.zmf.agent.uikit.common.NoticeTone
 
 /**
+ * 从抽屉点会话后，正文换入要等抽屉关闭动效跑完。
+ *
+ * 抽屉用通用弹簧关闭（阻尼 0.86 / 刚度 420），约 300ms 内位移落到行程的 0.5% 以内，
+ * 视觉上已经收干净；再晚就会让用户干等。
+ */
+private const val DRAWER_CLOSE_SWAP_MS = 300L
+
+/**
  * 左侧抽屉内容：工作区、会话列表、主题与入口（主页、终端、设置、悬浮小窗）。
  * 会话搜索与归档筛选都在抽屉内完成，不再跳转二级页。
  *
@@ -72,7 +80,12 @@ internal fun ChatDrawerPane(
                     onPickSession = { id ->
                         drawerOpen = false
                         page = null
-                        viewModel.switchSession(id)
+                        // 选中态立即切换；正文等抽屉关闭动效跑完再换入——换入会在同一帧里
+                        // 重组整列消息（真机 50 条约 150–200ms），落在动效中段就是「1 直接跳到 50」。
+                        viewModel.switchSessionDeferred(
+                            id,
+                            android.os.SystemClock.uptimeMillis() + DRAWER_CLOSE_SWAP_MS
+                        )
                     },
                     onCreateSession = { workspaceId ->
                         if (workspaceId != viewModel.currentWorkspaceId) viewModel.switchWorkspace(workspaceId)

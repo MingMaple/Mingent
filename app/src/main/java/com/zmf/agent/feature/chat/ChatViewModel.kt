@@ -1517,6 +1517,17 @@ class ChatViewModel(context: Context) {
     /** 切换会话；id 与当前会话相同时也走一遍「盘上是否更长」的同步。 */
     fun switchSession(id: String) = sessionStore.switchSession(id)
 
+    /**
+     * 从抽屉切换会话：选中态立即切换，正文窗口等到 [swapNotBeforeUptime] 之后再换入。
+     *
+     * 换入正文会在同一帧里重组整列消息（真机 50 条约 180ms），正赶上抽屉关闭动效就是掉帧；
+     * 界面据此把「动效结束时刻」传下来，读到的一页先留在协程里等动效跑完。
+     */
+    fun switchSessionDeferred(id: String, swapNotBeforeUptime: Long) {
+        sessionStore.deferContentSwapUntil(swapNotBeforeUptime)
+        sessionStore.switchSession(id)
+    }
+
     /** 分叉会话：把当前历史复制成一条新会话，父会话原样不动。 */
     fun forkSession(atIndex: Int? = null) = sessionStore.forkSession(atIndex)
 

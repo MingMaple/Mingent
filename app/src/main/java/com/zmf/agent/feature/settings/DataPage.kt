@@ -4,16 +4,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -30,7 +25,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -38,12 +32,13 @@ import com.zmf.agent.infra.terminal.TerminalEnv
 import com.zmf.agent.capability.tools.file.support.TrashStore
 import com.zmf.agent.uikit.common.saltCardRow
 import com.zmf.agent.uikit.common.blockTapsOnly
-import com.zmf.agent.uikit.common.saltRowClickable
-import com.zmf.agent.uikit.common.stableStatusBarPadding
+import com.zmf.agent.uikit.components.salt.SettingsTitleBar
 import com.zmf.agent.uikit.theme.Palette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import com.zmf.agent.uikit.glass.GlassScaffold
+import com.zmf.agent.uikit.glass.GlassScrollColumn
 
 /**
  * 「数据」页（二级）：导入导出、附件占用与清理、日志、归档会话。
@@ -97,36 +92,13 @@ fun DataSettingsPage(
         }
     }
 
-    Surface(
-        // 铺满且不透明；最外层拦截点击，避免穿透到下层页面
-        modifier = Modifier
-            .fillMaxSize()
-            .blockTapsOnly(),
-        color = MaterialTheme.colorScheme.background
+    GlassScaffold(
+        modifier = Modifier.blockTapsOnly(),
+        header = {
+            SettingsTitleBar(title = "数据", onBack = onBack)
+        }
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .stableStatusBarPadding()
-                .navigationBarsPadding()
-                .verticalScroll(rememberScrollState())
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "←",
-                    modifier = Modifier
-                        .saltRowClickable(RoundedCornerShape(50)) { onBack() }
-                        .padding(horizontal = 12.dp, vertical = 14.dp),
-                    fontSize = 20.sp,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-                Text(
-                    text = "数据",
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-            }
+        GlassScrollColumn {
             Spacer(Modifier.height(6.dp))
             Column(
                 modifier = Modifier
@@ -136,12 +108,9 @@ fun DataSettingsPage(
             ) {
                 DataCard {
                     DataRow(title = "导出用户数据", enabled = backupStatus == null, onClick = onExport)
-                    DataDivider()
                     DataRow(title = "导入用户数据", enabled = backupStatus == null, onClick = onImport)
-                    DataDivider()
                     DataRow(title = "附件占用", value = attachmentUsage ?: "统计中…")
                     if (showOrphanCleanup) {
-                        DataDivider()
                         DataRow(
                             title = "清理未引用附件",
                             enabled = backupStatus == null,
@@ -158,7 +127,6 @@ fun DataSettingsPage(
                             false -> "异常"
                         }
                     )
-                    DataDivider()
                     DataRow(
                         title = "重装 Ubuntu 环境",
                         enabled = backupStatus == null,
@@ -168,13 +136,11 @@ fun DataSettingsPage(
                 DataCard {
                     // 行序按使用频率排列：日志用于排查、回收站用于找回，归档会话最少进入
                     DataRow(title = "日志", onClick = onLogs)
-                    DataDivider()
                     DataRow(
                         title = "回收站",
                         value = trashSummary ?: "统计中…",
                         onClick = onTrash
                     )
-                    DataDivider()
                     DataRow(
                         title = "已归档会话",
                         value = archivedCount.toString() + " 个",
@@ -239,13 +205,6 @@ private fun DataCard(content: @Composable () -> Unit) {
             content()
         }
     }
-}
-
-@Composable
-private fun DataDivider() {
-    HorizontalDivider(
-        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
-    )
 }
 
 /** 一行入口；onClick 为 null 时为只读信息行。 */

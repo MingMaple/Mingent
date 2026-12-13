@@ -45,6 +45,8 @@ import com.zmf.agent.core.store.WorkspaceIo
 import com.zmf.agent.uikit.common.NoticeCenter
 import com.zmf.agent.uikit.common.TopIconButton
 import com.zmf.agent.uikit.common.blockTapsOnly
+import com.zmf.agent.uikit.glass.GlassScaffold
+import com.zmf.agent.uikit.glass.LocalGlassContentTopInset
 import com.zmf.agent.uikit.icons.DshIcons
 import com.zmf.agent.uikit.theme.UiColors
 import kotlinx.coroutines.Dispatchers
@@ -96,61 +98,73 @@ internal fun PreviewPage(
             .blockTapsOnly(),
         color = MaterialTheme.colorScheme.background
     ) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            val version = PreviewTabs.versionOf(active?.path)
-            // 版本进键：文件被改写后重新取一次来源，正文随之重读
-            val source = remember(active?.path, version, io.displayRoot, io.isSaf) {
-                active?.let { previewSourceOf(io, it.path) }
-            }
-            // 本次进入页面后改过的文件：只留一行说明，不打断阅读
-            var refreshed by remember { mutableStateOf(emptySet<String>()) }
-            // PDF 的页码：按标签记，交叉淡化期间上一份正文仍能读到自己那一份
-            val pdfPages = remember { mutableStateMapOf<String, Pair<Int, Int>>() }
-            LaunchedEffect(active?.path, source?.version) {
-                val path = active?.path ?: return@LaunchedEffect
-                if (PreviewTabs.observe(path, source?.version ?: 0L)) refreshed = refreshed + path
-            }
+        val version = PreviewTabs.versionOf(active?.path)
+        // 版本进键：文件被改写后重新取一次来源，正文随之重读
+        val source = remember(active?.path, version, io.displayRoot, io.isSaf) {
+            active?.let { previewSourceOf(io, it.path) }
+        }
+        // 本次进入页面后改过的文件：只留一行说明，不打断阅读
+        var refreshed by remember { mutableStateOf(emptySet<String>()) }
+        // PDF 的页码：按标签记，交叉淡化期间上一份正文仍能读到自己那一份
+        val pdfPages = remember { mutableStateMapOf<String, Pair<Int, Int>>() }
+        LaunchedEffect(active?.path, source?.version) {
+            val path = active?.path ?: return@LaunchedEffect
+            if (PreviewTabs.observe(path, source?.version ?: 0L)) refreshed = refreshed + path
+        }
 
-            // 顶栏占正文空间：正文高度已预先确定，收起顶栏后不会重排
-            HideableHeader(visible = headerVisible) {
-                TabHeaderRow(
-                    items = tabs.map { TabStripItem(key = it.path, label = FileKinds.nameOf(it.path)) },
-                    selectedKey = active?.path,
-                    onSelect = { path -> PreviewTabs.activate(path) },
-                    onClose = { path -> PreviewTabs.close(path) },
-                    onBack = onBack
-                ) {
-                    // 分享固定在最右上角：md、pdf、docx、图片、打不开的格式一律同一位置，
-                    // 各页正文布局可以不同，这个入口不许动；文件已不存在时不给这个入口
-                    if (source != null && source.exists) {
-                        TopIconButton(
-                            icon = DshIcons.Share,
-                            contentDescription = "分享",
-                            onClick = {
-                                // 缓存副本可能是几十兆，放到后台线程，避免点击时卡住界面
-                                scope.launch {
-                                    when (shareExternally(context, source)) {
-                                        ShareResult.SHARED -> Unit
-                                        ShareResult.NO_RECEIVER ->
-                                            NoticeCenter.info("系统内没有可接收该文件的应用")
-                                        ShareResult.FAILED ->
-                                            NoticeCenter.info("无法准备分享所需的文件副本，请稍后重试")
+        // 与设置页同一套骨架：顶栏画在玻璃带上、正文铺满整页从带下开始。
+        // 顶栏仍是可收起的那个（[HideableHeader]）：它的实测高就是带高，收起时带高随之归零。
+        GlassScaffold(
+            modifier = Modifier.fillMaxSize(),
+            header = {
+                // 自带底色关掉：带区要透出后面的玻璃面，否则玻璃被这层不透明底色盖掉
+                HideableHeader(visible = headerVisible, opaque = false) {
+                    TabHeaderRow(
+                        items = tabs.map { TabStripItem(key = it.path, label = FileKinds.nameOf(it.path)) },
+                        selectedKey = active?.path,
+                        onSelect = { path -> PreviewTabs.activate(path) },
+                        onClose = { path -> PreviewTabs.close(path) },
+                        onBack = onBack
+                    ) {
+                        // 分享固定在最右上角：md、pdf、docx、图片、打不开的格式一律同一位置，
+                        // 各页正文布局可以不同，这个入口不许动；文件已不存在时不给这个入口
+                        if (source != null && source.exists) {
+                            TopIconButton(
+                                icon = DshIcons.Share,
+                                contentDescription = "分享",
+                                onClick = {
+                                    // 缓存副本可能是几十兆，放到后台线程，避免点击时卡住界面
+                                    scope.launch {
+                                        when (shareExternally(context, source)) {
+                                            ShareResult.SHARED -> Unit
+                                            ShareResult.NO_RECEIVER ->
+                                                NoticeCenter.info("系统内没有可接收该文件的应用")
+                                            ShareResult.FAILED ->
+                                                NoticeCenter.info("无法准备分享所需的文件副本，请稍后重试")
+                                        }
                                     }
                                 }
-                            }
-                        )
+                            )
+                        }
                     }
                 }
             }
-
+        ) {
             if (active == null) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(top = LocalGlassContentTopInset.current),
+                    contentAlignment = Alignment.Center
+                ) {
                     Text(text = "没有打开的预览", fontSize = 14.sp, color = UiColors.subText)
                 }
             } else {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
+                        // 顶距让过玻璃带；手势只覆盖带下正文，与顶栏占位时一致
+                        .padding(top = LocalGlassContentTopInset.current)
                         // 顶栏显隐与轻触唤出共用一次手势：只读位移、不消费事件，正文照常滚动与点击
                         .pointerInput(swipeThreshold, tapSlop) {
                             awaitEachGesture {

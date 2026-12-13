@@ -109,6 +109,15 @@ object ContextArchiveStore {
     /** 交接件上一份的备份后缀：`<会话 id>.md.bak`。 */
     internal const val HANDOVER_BAK_SUFFIX = ".bak"
 
+    /**
+     * 旧胶囊归档保留几代：3 代。
+     *
+     * 口径与 `dsh-handover` 1.1.5 的「锚点备份保留 3 代」对齐：胶囊是压缩后的锚点，
+     * 留 3 代即可回看「最近三次压缩各自留下了什么」，再往前的内容已可由流水重建。
+     * 只裁归档份，活文件与正文上限不受影响。
+     */
+    internal const val MAX_CAPSULE_GENERATIONS = 3
+
     /** 预览的字数上限：与论文 §5.3 一致，再长对定位没有帮助。 */
     internal const val PREVIEW_CHARS = 200
 
@@ -293,7 +302,12 @@ object ContextArchiveStore {
         }
     }
 
-    /** 旧胶囊进 `archive/<会话 id>/`：时间戳重名时顺延 1 毫秒，宁可多一份也不覆盖。 */
+    /**
+     * 旧胶囊进 `archive/<会话 id>/`：时间戳重名时顺延 1 毫秒，宁可多一份也不覆盖。
+     *
+     * 归档后按 [MAX_CAPSULE_GENERATIONS] 裁掉更早的份：只在「这一次确实归档成功」之后裁，
+     * 复制失败时不动既有归档，避免一次失败连带删掉历史。
+     */
     private fun archiveCapsule(root: File, sessionId: String, file: File, at: Long) {
         try {
             val dir = File(File(root, ARCHIVE_DIR), sessionId)
@@ -305,9 +319,24 @@ object ContextArchiveStore {
                 target = File(dir, stamp.toString() + ".md")
             }
             file.copyTo(target, overwrite = false)
+            pruneCapsuleArchive(dir)
         } catch (e: Exception) {
             FileLog.log(TAG, "胶囊旧份归档失败（" + sessionId + "）：" + describe(e))
         }
+    }
+
+    /**
+     * 只留最新的 [MAX_CAPSULE_GENERATIONS] 份归档，更早的删掉。
+     *
+     * 文件名是归档时刻的毫秒时间戳（重名时顺延），按名字里的数值降序即为「新→旧」。
+     * 只认 `.md`：本目录只存胶囊归档，`.jsonl` 即便同名格式也不属于这里，删它属于越界操作。
+     */
+    private fun pruneCapsuleArchive(dir: File) {
+        val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".md") && FILE_NAME_REGEX.matches(f.name) } ?: return
+        val ordered = files.sortedByDescending { it.name.substringBefore('.').toLongOrNull() ?: 0L }
+        if (ordered.size <= MAX_CAPSULE_GENERATIONS) return
+        for (old in ordered.drop(MAX_CAPSULE_GENERATIONS)) deleteFile(old)
+        FileLog.log(TAG, "胶囊归档只保留 " + MAX_CAPSULE_GENERATIONS + " 代，已裁掉 " + (ordered.size - MAX_CAPSULE_GENERATIONS) + " 份")
     }
 
     /** 胶囊文件（只读定位；不存在返回 null）。 */

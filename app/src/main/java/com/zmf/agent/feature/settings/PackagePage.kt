@@ -7,6 +7,7 @@ import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -21,7 +22,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -35,13 +35,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -68,8 +68,8 @@ import com.zmf.agent.core.store.SkillEntry
 import com.zmf.agent.core.store.SkillStore
 import com.zmf.agent.capability.tools.ToolRegistry
 import com.zmf.agent.uikit.common.saltRowClickable
-import com.zmf.agent.uikit.common.stableStatusBarPadding
 import com.zmf.agent.uikit.components.salt.SaltSwitch
+import com.zmf.agent.uikit.components.salt.SettingsTitleBar
 import com.zmf.agent.uikit.layout.LocalUiWindow
 import com.zmf.agent.uikit.theme.Motion
 import com.zmf.agent.uikit.theme.Palette
@@ -80,6 +80,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.zmf.agent.uikit.common.saltFieldColors
 import com.zmf.agent.uikit.common.NoticeCenter
+import com.zmf.agent.uikit.glass.GlassScaffold
+import com.zmf.agent.uikit.glass.LocalGlassContentTopInset
+import com.zmf.agent.uikit.scroll.RubberBandOverscrollFactory
 
 /**
  * 「包管理」页：Skill 与插件（MCP 服务）两个 tab，左右滑动切换。
@@ -109,49 +112,43 @@ fun PackagePage(
         currentOnFirstPage(pagerState.currentPage == 0)
     }
 
-    Surface(
-        // 铺满且不透明；最外层拦截点击，避免事件穿透到下方的设置页
-        modifier = Modifier
-            .fillMaxSize()
-            .blockTapsOnly(),
-        color = MaterialTheme.colorScheme.background
+    GlassScaffold(
+        modifier = Modifier.blockTapsOnly(),
+        header = {
+            SettingsTitleBar(title = "包管理", onBack = onBack)
+        }
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .stableStatusBarPadding()
-                .navigationBarsPadding()
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "←",
-                    modifier = Modifier
-                        .saltRowClickable(RoundedCornerShape(50)) { onBack() }
-                        .padding(horizontal = 12.dp, vertical = 14.dp),
-                    fontSize = 20.sp,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-                Text(
-                    text = "包管理",
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-            }
+        Column(Modifier.fillMaxSize().padding(top = LocalGlassContentTopInset.current)) {
 
             PackageTabBar(pagerState = pagerState, scope = scope)
 
-            HorizontalPager(
-                state = pagerState,
-                // 两页都留着：切回来不用重新读盘扫 Skill 目录
-                beyondViewportPageCount = 1,
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-            ) { page ->
-                when (page) {
-                    0 -> SkillTab(onChanged = onChanged)
-                    else -> McpTab(registry = registry, onChanged = onChanged)
+            // 越界效果按容器能力声明，不按页面逐个修补：`HorizontalPager` 自己带页吸附
+            // （foundation 的 `PagerDefaults.flingBehavior` 就是 `snapFlingBehavior`，吸附在 fling 内），
+            // 再叠一层「把 raw 位移画到图层上」的橡皮筋只会让同一段位移有两个作者（D8）。
+            // SaltUI 3.1.0 里越界是每个 scrollable 自己声明的能力（`CupertinoOverscrollEffect`
+            // 还要再分 `CupertinoScrollSource.DRAG/FLING`），不是全局工厂。
+            //
+            // 置空只对 **pager 自身的横向 scrollable** 生效（579 实测教训）：CompositionLocal
+            // 包住 pager 会连两页签内容一起置空——SkillTab / McpTab 的纵向列表越界效果随之
+            // 消失（579 上包管理页双向越界 0px，DM 矩阵判 FAIL 的 A2 即此）。因此页内容层
+            // 显式把工厂恢复回来，纵向越界照常；pager 本体仍无越界。
+            CompositionLocalProvider(LocalOverscrollFactory provides null) {
+                HorizontalPager(
+                    state = pagerState,
+                    // 两页都留着：切回来不用重新读盘扫 Skill 目录
+                    beyondViewportPageCount = 1,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                ) { page ->
+                    CompositionLocalProvider(
+                        LocalOverscrollFactory provides RubberBandOverscrollFactory
+                    ) {
+                        when (page) {
+                            0 -> SkillTab(onChanged = onChanged)
+                            else -> McpTab(registry = registry, onChanged = onChanged)
+                        }
+                    }
                 }
             }
         }
@@ -311,7 +308,7 @@ private fun McpTab(registry: ToolRegistry, onChanged: () -> Unit) {
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column {
-                        servers.forEachIndexed { index, server ->
+                        servers.forEach { server ->
                             McpRow(
                                 server = server,
                                 status = statuses.firstOrNull { it.server.name == server.name },
@@ -330,11 +327,6 @@ private fun McpTab(registry: ToolRegistry, onChanged: () -> Unit) {
                                 },
                                 onDelete = { pendingDelete = server }
                             )
-                            if (index != servers.lastIndex) {
-                                HorizontalDivider(
-                                    color = onSurface.copy(alpha = 0.06f)
-                                )
-                            }
                         }
                     }
                 }
@@ -757,7 +749,7 @@ private fun SkillTab(onChanged: () -> Unit) {
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column {
-                        skills.forEachIndexed { index, entry ->
+                        skills.forEach { entry ->
                             SkillRow(
                                 entry = entry,
                                 onEdit = { openEditor(entry) },
@@ -775,11 +767,6 @@ private fun SkillTab(onChanged: () -> Unit) {
                                     }
                                 }
                             )
-                            if (index != skills.lastIndex) {
-                                HorizontalDivider(
-                                    color = onSurface.copy(alpha = 0.06f)
-                                )
-                            }
                         }
                     }
                 }

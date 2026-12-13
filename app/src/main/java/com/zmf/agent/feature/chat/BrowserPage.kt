@@ -236,6 +236,11 @@ fun BrowserPage(onBack: () -> Unit) {
 
             val onSurface = MaterialTheme.colorScheme.onSurface
             val shareable = active?.url?.isNotBlank() == true
+            // 浏览页**不做**玻璃：网页是 WebView（View 层），画不进 Compose 图层，没有可录制的
+            // 模糊副本；只剩「页面底色 × α 渐变」一种画法，那就是洗色层，违背本项目「雾感只来自
+            // 模糊 × α、没有洗色层」的口径（第三十六批椒盐连续帧规格）。所以顶栏继续自带底色、
+            // 不占位整体平移，网页仍是 100vh，尺寸与排版一行都不变。
+            //
             // 顶栏一行：返回、网页标签条、刷新、转发。选中标签即当前页面标题，不再单起标题行。
             // 视觉上悬浮：收起时向上滑出屏幕、展开时滑回。占位由网页一侧的位移与高度提交完成
             // （见上方两个 LaunchedEffect），顶栏自身不占正文空间。

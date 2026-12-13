@@ -1319,8 +1319,8 @@ class SendController(
                     runCatching { BrowserAutomation.release() }
                     // 第八批：收尾前先同步落定本回合正文。快照必须在此刻的主线程取（Compose 状态不得在 IO 读），
                     // 写盘在 IO 执行并等待完成；必须早于 SessionBusy.release——释放后定时回合可能插进来写同一会话。
-                    val full = materialize(turnSessionId, 0, totalOf(turnSessionId))
-                    if (full != null) session.persistTurnFinalSync(turnSessionId, full)
+                    // 窗口写盘：只追加盘上还没有的尾部，不再整体物化历史（长会话每轮省一次全文解压）。
+                    session.persistTurnFinalSync(turnSessionId, turnMessages.toList())
                     // 一轮（或被停止）结束后落盘：本会话必落一次，
                     // 再把其余在跑的会话与当前显示的会话一并折回
                     session.persistSessionNow(turnSessionId)

@@ -213,8 +213,16 @@ fun MarkdownText(
         // 宽度仍按父级给的范围走，代码块才能照常横滑。
         val childConstraints = constraints.copy(minHeight = 0, maxHeight = Constraints.Infinity)
         val placeables = (0 until blockCount).map { measurables[it].measure(childConstraints) }
-        val width = if (constraints.hasBoundedWidth) constraints.maxWidth
-        else placeables.maxOfOrNull { it.width } ?: constraints.minWidth
+        // 宽度贴合最宽的一块，而不是一律占满父级上限：
+        // 折叠路径原先恒定取 constraints.maxWidth，用户气泡因此无论内容长短都撑满整行
+        // （「你好」与三行长文一样宽），横屏时右侧空出一大片。改成贴合内容后，
+        // 短句保持小气泡，长句与代码块仍由父级 widthIn 的上限封顶。
+        val blocksWidth = placeables.maxOfOrNull { it.width } ?: 0
+        val width = if (constraints.hasBoundedWidth) {
+            blocksWidth.coerceIn(constraints.minWidth, constraints.maxWidth)
+        } else {
+            blocksWidth
+        }
         val total = placeables.sumOf { it.height } + gapPx * (blockCount - 1).coerceAtLeast(0)
         val foldable = total > foldAtPx
         // 折叠态只放到整块为止：一块放不下一行也不切，宁可只留一块

@@ -53,9 +53,18 @@ import com.zmf.agent.uikit.markdown.FileLinkRouter
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import java.io.File
+import com.zmf.agent.uikit.glass.LocalGlassContentTopInset
 
-/** 距顶自动预取的条目阈值：首个可见条目进入窗口顶部这么多条以内即自动补一页。 */
-private const val EARLIER_PREFETCH_TOP_ITEMS = 8
+/**
+ * 「加载更早」只由点击驱动，不做自动补页。
+ *
+ * 此前这里有一个「首个可见条目进入窗口顶部 8 条以内即自动 loadEarlier」的预取阈值。
+ * 它把 DSH「距顶 ≤ 2 个视口才预取」的预取门槛换成了「8 个条目」，实际效果是：
+ * 长会话每屏只放得下三四条，滚到离顶还有两屏时就已经自动补页，
+ * 折叠行在屏幕上只闪一下就变成「正在加载」，用户既看不到提示也来不及点，
+ * 与「较远内容收束成一行可点击提示、点击后加载一部分」的原机制相反。
+ * 现在恢复为纯点击：滚动到顶部看到那一行，点它才补一页。
+ */
 
 /**
  * 消息流与其上的两层浮层：面板遮罩、分叉时的「瞬灭」盖板。
@@ -168,6 +177,8 @@ internal fun ColumnScope.ChatMessageList(
 
     val density = LocalDensity.current
     val window = LocalUiWindow.current
+    // 顶部玻璃带的高度：消息从这里往下排，向上滚动时从带下穿过（带内仍是同一条列表）
+    val glassTopInset = LocalGlassContentTopInset.current
     val bottomTolerancePx = with(density) { 200.dp.toPx() }.toInt()
     // 列表底部内容内距：视口下沿与「最后一条真正贴底时的下沿」相差这一块，
     // 贴底计算与 contentPadding 必须共用同一份取值，否则底部会固定留出可上滑的空区。
@@ -264,7 +275,9 @@ internal fun ColumnScope.ChatMessageList(
     // 只用 200dp 容差判「贴底」是不够的：上翻 349px 仍被判为贴底，流式回复一变高，
     // settle 就把列表拽回底部（2026-11-28 真机：settle 执行 animateScrollBy(397)）。
     // 容差留给键盘动画，吸附是否允许另由这道手势锁决定。
-    var userAwayFromBottom by remember(viewModel.currentSessionId) { mutableStateOf(false) }
+    // 贴底手势锁放在 ui（共享状态）里：玻璃带把本列表整份再组合一次（带内模糊副本），
+    // 本地 remember 的锁会各持一份、互不相认，上翻时被副本的吸底协程拽回底部（2026-12-10）。
+    var userAwayFromBottom by ui.bottomLocked
     // 回到末尾的判定要严：末条下沿落在视口内且距底不超过一个条目高。
     val returnToBottomPx = with(density) { 24.dp.toPx() }.toInt()
     // 诊断（保留）：手势抬起的时刻。吸底日志带出「距手势结束多少毫秒」，
@@ -281,7 +294,11 @@ internal fun ColumnScope.ChatMessageList(
                 tail.offset + tail.size - info.viewportEndOffset else Int.MAX_VALUE
             Triple(listState.isScrollInProgress, listState.lastScrolledBackward, tailGap)
         }.collect { (scrolling, backward, tailGap) ->
-            if (scrolling && backward) userAwayFromBottom = true
+            // 置锁只看方向：backward=true 说明上一次滚动是往列表开头去（用户在翻历史），
+            // 手势结束的那一帧 scrolling 已落回 false、backward 仍是 true——
+            // 若按「scrolling && backward」判定，结束帧两个分支都不中，锁保持未置位，
+            // 紧随其后的吸底协程就把列表拽回底部（2026-12-10 真机：上翻 576px 被吸回）。
+            if (backward) userAwayFromBottom = true
             else if (!scrolling && tailGap <= returnToBottomPx) userAwayFromBottom = false
             if (scrolling) {
                 // 手势开始也要记：只有「开始过」才说明事件真的到达了列表。
@@ -482,19 +499,7 @@ internal fun ColumnScope.ChatMessageList(
         }
     }
 
-    // 距顶自动预取（DSH use-chat-viewport 同口径：距顶 ≤ 2 个视口高才自动请求）：
-    // LazyColumn 拿不到全列表的像素高度，用「上方剩余条目数」近似——首个可见条目
-    // 已靠到折叠行附近（≤ 8 个条目）时视为进入预取带，自动补一页。
-    // 手动点击与自动预取共用 loadEarlier 的 LOADING/BUSY 守卫，快速滚动不会重入；
-    // 前插由稳定 key 保位，锚定补偿只属于点击路径，这里不做二次滚动。
-    LaunchedEffect(viewModel.currentSessionId) {
-        snapshotFlow { listState.firstVisibleItemIndex }
-            .collect { index ->
-                if (viewModel.canLoadEarlier && index in 1..EARLIER_PREFETCH_TOP_ITEMS) {
-                    viewModel.loadEarlier()
-                }
-            }
-    }
+    // 距顶自动预取已移除：补页只由用户点击折叠行触发（见文件头对 [EARLIER_PREFETCH_TOP_ITEMS] 的说明）。
 
     // 键盘动画期间逐帧跟随底部：视口每减少 Δ，列表同步滚动 Δ，最后一条消息在屏幕上保持不动。
     // 效果为「输入框与列表同步运动」。仅在原本贴底时跟随，翻阅历史时不打断。
@@ -594,9 +599,19 @@ internal fun ColumnScope.ChatMessageList(
                             .alpha(if (anchoredInitialPosition || items.isEmpty()) 1f else 0f),
                         // 横屏高度紧凑时只收纵向内距：左右保持 16dp，气泡宽度不受影响
                         contentPadding = if (window.compactChrome) {
-                            PaddingValues(horizontal = 16.dp, vertical = listBottomInset)
+                            PaddingValues(
+                                start = 16.dp,
+                                top = listBottomInset + glassTopInset,
+                                end = 16.dp,
+                                bottom = listBottomInset
+                            )
                         } else {
-                            PaddingValues(listBottomInset)
+                            PaddingValues(
+                                start = listBottomInset,
+                                top = listBottomInset + glassTopInset,
+                                end = listBottomInset,
+                                bottom = listBottomInset
+                            )
                         },
                         // 内容不足一屏时贴底（Bottom）：新消息应从底部向上增长，而非悬于半空。
                         // 内容超过一屏后 Bottom 对齐无法生效，滚动行为与原先的 spacedBy 完全一致。
@@ -643,9 +658,18 @@ internal fun ColumnScope.ChatMessageList(
                         ) { position ->
                             when (val item = items[position]) {
                                 is ChatItem.LoadEarlier -> LoadEarlierRow(
-                                    // 到顶后折叠行常驻为末态（`earlierEndSession`），这一行不可再点
-                                    state = if (viewModel.canLoadEarlier) viewModel.earlierState
-                                    else EarlierState.END,
+                                    // 折叠行的五态见 EarlierState。这里不直接照搬状态值：
+                                    // BUSY 是「点的时候本会话正在生成」留下的禁用态，而生成结束时
+                                    // 没有任何地方把它复位，那一行会永久停在「正在处理」且不可点——
+                                    // 补页机制就此失效（用户点了没反应、也看不出为什么）。
+                                    // 因此按「此刻是否真的在生成」派生：生成一结束自动回到可点的「加载更早」。
+                                    // 读 isStreaming 同时建立订阅，结束那一帧本行即重组。
+                                    state = when {
+                                        !viewModel.canLoadEarlier -> EarlierState.END
+                                        viewModel.earlierState == EarlierState.BUSY &&
+                                            !viewModel.isStreaming -> EarlierState.IDLE
+                                        else -> viewModel.earlierState
+                                    },
                                     onClick = {
                                         // 锚定：记下「此刻第一可见项」的**绝对序号**，插入后按序号找回那一条。
                                         // 不能按「插入的消息条数」补下标：一页消息进来会重新分组成若干回合，

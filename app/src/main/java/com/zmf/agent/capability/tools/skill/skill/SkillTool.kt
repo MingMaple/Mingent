@@ -13,7 +13,7 @@ import org.json.JSONObject
 /**
  * skill 工具：按名字加载一个 Skill 的完整正文。
  *
- * 设计目的：系统提示词中只放入 available_skills 目录（名称与一句话描述），
+ * 设计目的：系统提示词中只放入「可用 Skill」目录（名称、用途与适用场景），
  * 即使 Skill 数量较多也不会占满上下文；模型实际使用某个 Skill 时再调用该工具取回正文。
  * 不传 name 时列出全部可用 Skill，便于模型发现可用的能力。
  *
@@ -25,14 +25,14 @@ class SkillTool : Tool {
 
     override val description =
         "按名称加载一个 Skill 的完整说明，name 省略时列出全部可用 Skill。" +
-            "只读；目录里的一句话用途足够判断时直接选用，不要逐个加载。" +
-            "name 取自系统提示词里的 available_skills；只读档可用。"
+            "只读；目录里的一行用途足够判断时直接选用，不要逐个加载。" +
+            "name 取自系统提示词里的「可用 Skill」目录；只读档可用。"
 
     override val parametersJson = """
         {
           "type": "object",
           "properties": {
-            "name": {"type": "string", "description": "要加载的 Skill 名称，取自系统提示词里的 available_skills；省略或留空时列出全部可用 Skill，无默认名称"}
+            "name": {"type": "string", "description": "要加载的 Skill 名称，取自系统提示词里的「可用 Skill」目录；省略或留空时列出全部可用 Skill，无默认名称"}
           },
           "required": []
         }
@@ -94,8 +94,8 @@ class SkillTool : Tool {
         return ToolResult.Ok(
             "<skill_content name=\"" + entry.name + "\">\n" +
                 "<skill_resources>\n" +
-                "Base directory for this skill: " + entry.dir.absolutePath + "\n" +
-                "Resolve relative paths mentioned by this skill against the base directory before using them.\n" +
+                "该 Skill 的资源基准目录：" + entry.dir.absolutePath + "\n" +
+                "正文里的相对路径一律先按该目录解析再使用。\n" +
                 "</skill_resources>\n\n" +
                 "<skill_instructions>\n" + body.trim() + "\n</skill_instructions>\n" +
                 "</skill_content>"

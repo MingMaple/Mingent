@@ -14,13 +14,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -39,7 +35,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -56,11 +51,13 @@ import com.zmf.agent.uikit.common.ChevronSize
 import com.zmf.agent.uikit.common.blockTapsOnly
 import com.zmf.agent.uikit.common.saltCardRow
 import com.zmf.agent.uikit.common.saltRowClickable
-import com.zmf.agent.uikit.common.stableStatusBarPadding
 import com.zmf.agent.uikit.components.salt.SaltSwitch
+import com.zmf.agent.uikit.components.salt.SettingsTitleBar
 import com.zmf.agent.uikit.theme.Motion
 import com.zmf.agent.uikit.theme.Palette
 import kotlin.math.roundToInt
+import com.zmf.agent.uikit.glass.GlassScaffold
+import com.zmf.agent.uikit.glass.GlassScrollColumn
 
 /** 音色折叠条的固定高度：条上显示当前音色，点开才铺开列表。 */
 private val VoiceBarHeight = 52.dp
@@ -132,36 +129,13 @@ fun TtsSettingsPage(onBack: () -> Unit) {
         if (!on) TtsRuntime.stop()
     }
 
-    Surface(
-        // 铺满且不透明；最外层拦截点击，避免事件穿透到设置首页
-        modifier = Modifier
-            .fillMaxSize()
-            .blockTapsOnly(),
-        color = MaterialTheme.colorScheme.background
+    GlassScaffold(
+        modifier = Modifier.blockTapsOnly(),
+        header = {
+            SettingsTitleBar(title = "语音朗读", onBack = onBack)
+        }
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .stableStatusBarPadding()
-                .navigationBarsPadding()
-                .verticalScroll(rememberScrollState())
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "←",
-                    modifier = Modifier
-                        .saltRowClickable(RoundedCornerShape(50)) { onBack() }
-                        .padding(horizontal = 12.dp, vertical = 14.dp),
-                    fontSize = 20.sp,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-                Text(
-                    text = "语音朗读",
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-            }
+        GlassScrollColumn {
             Spacer(Modifier.height(6.dp))
             Column(
                 modifier = Modifier
@@ -191,7 +165,6 @@ fun TtsSettingsPage(onBack: () -> Unit) {
                             onCheckedChange = onMasterChange
                         )
                     }
-                    TtsDivider()
                     // 「按朗读改写回复」紧接总开关：它改变的是助手怎么写，不是怎么读，
                     // 因此不放在语速与自动朗读那一组朗读参数里。
                     // 总开关关闭时一并禁用（灰显、不可点）：两个子开关的取值只随总开关走，
@@ -222,7 +195,6 @@ fun TtsSettingsPage(onBack: () -> Unit) {
                             enabled = speakEnabled
                         )
                     }
-                    TtsDivider()
                     RateRow(
                         rate = rate,
                         onChange = { value ->
@@ -232,7 +204,6 @@ fun TtsSettingsPage(onBack: () -> Unit) {
                             TtsPrefs.saveRate(context, snapped)
                         }
                     )
-                    TtsDivider()
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -272,7 +243,6 @@ fun TtsSettingsPage(onBack: () -> Unit) {
                             }
                         }
                     )
-                    TtsDivider()
                     // 音色清单固定：在线取端点清单、内置取本机语音数据，刷新没有意义。
                     // 手机内置引擎在本机只提供一把嗓子（多语言条目听到的音色相同），
                     // 因此不提供选择，只保留试听。
@@ -326,7 +296,6 @@ fun TtsSettingsPage(onBack: () -> Unit) {
                             )
                         }
                     }
-                    TtsDivider()
                     // 试听排在音色列表之后：先选定音色再试听，试听对象与选中项一致
                     TtsActionRow(
                         title = "试听",
@@ -407,14 +376,6 @@ private fun TtsCard(content: @Composable () -> Unit) {
             content()
         }
     }
-}
-
-/** 卡片内通栏分割线。 */
-@Composable
-private fun TtsDivider() {
-    HorizontalDivider(
-        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
-    )
 }
 
 /**
@@ -531,7 +492,6 @@ private fun VoicePicker(
             exit = shrinkVertically(Motion.spring()) + fadeOut(Motion.fadeOut())
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
-                TtsDivider()
                 options.forEach { voice ->
                     VoiceRow(label = voiceLabel(voice)) { onPick(voice) }
                 }

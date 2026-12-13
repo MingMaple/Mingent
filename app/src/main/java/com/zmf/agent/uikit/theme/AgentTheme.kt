@@ -1,5 +1,6 @@
 package com.zmf.agent.uikit.theme
 
+import androidx.compose.foundation.LocalOverscrollFactory
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.text.selection.LocalTextSelectionColors
 import androidx.compose.foundation.text.selection.TextSelectionColors
@@ -15,6 +16,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import com.moriafly.salt.ui.SaltColors
 import com.zmf.agent.core.prefs.FontSizeStore
+import com.zmf.agent.uikit.scroll.RubberBandOverscrollFactory
 import com.moriafly.salt.ui.SaltConfigs
 import com.moriafly.salt.ui.SaltDynamicColors
 import com.moriafly.salt.ui.SaltTheme
@@ -217,10 +219,18 @@ fun AgentTheme(
     // 选中文字：手柄与底色均使用强调语义，不跟随 primary 的蓝色，因此无需在每个输入框重复设置。
     val selectionHandle = accentFg
     val selectionBackground = Palette.Accent.copy(alpha = 0.30f)
-
+    // 越界滚动（2026-12-11 重建）：全局下发自研平移式橡皮筋（见 uikit/scroll/RubberBandOverscroll.kt）。
+    //
+    // 上一轮「全局下发 SaltUI Cupertino」确实不可行，但原因不是「派发被包装弄坏」：
+    // foundation 1.13.0 的 ScrollingLogic 用
+    // `canScrollForward || canScrollBackward || overscrollEffect.isInProgress` 决定是否把位移
+    // 交给越界效果，而 SaltUI 3.1.0 的 CupertinoOverscrollEffect.isInProgress() 硬编码 false，
+    // 于是内容不足一屏、两头都滚不动的容器永远收不到越界位移。自研实现在「指针按住」期间
+    // 报 isInProgress，短内容页因此也能越界；参数取自 SaltUI 同一组字节码常量，手感与椒盐音乐一致。
     CompositionLocalProvider(
         LocalDensity provides scaledDensity,
-        LocalAccentFg provides accentFg
+        LocalAccentFg provides accentFg,
+        LocalOverscrollFactory provides RubberBandOverscrollFactory,
     ) {
         SaltTheme(
             configs = SaltConfigs.default(isDarkTheme = darkTheme),

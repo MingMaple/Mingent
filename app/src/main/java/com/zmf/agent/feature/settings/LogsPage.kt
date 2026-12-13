@@ -7,11 +7,11 @@ import android.os.Build
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -40,7 +40,7 @@ import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.uikit.common.saltCardRow
 import com.zmf.agent.uikit.common.blockTapsOnly
 import com.zmf.agent.uikit.common.saltRowClickable
-import com.zmf.agent.uikit.common.stableStatusBarPadding
+import com.zmf.agent.uikit.components.salt.SettingsTitleBar
 import com.zmf.agent.uikit.gesture.blockHorizontalAtEdge
 import com.zmf.agent.uikit.theme.Palette
 import kotlinx.coroutines.Dispatchers
@@ -48,6 +48,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.zmf.agent.uikit.common.saltFieldColors
 import com.zmf.agent.uikit.common.NoticeCenter
+import com.zmf.agent.uikit.glass.GlassScaffold
+import com.zmf.agent.uikit.glass.LocalGlassContentTopInset
 
 /** 列表最多展示的行数，与 FileLog.readLines 的默认上限一致。 */
 private const val MAX_LINES = 2000
@@ -89,70 +91,57 @@ fun LogsPage(onBack: () -> Unit) {
         }
     }
 
-    Surface(
-        // 同其它二级页：铺满不透明、拦截点击，避免穿透到下层聊天界面
-        modifier = Modifier
-            .fillMaxSize()
-            .blockTapsOnly(),
-        color = MaterialTheme.colorScheme.background
+    GlassScaffold(
+        modifier = Modifier.blockTapsOnly(),
+        header = {
+            SettingsTitleBar(title = "日志", onBack = onBack)
+        }
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .stableStatusBarPadding()
-                .navigationBarsPadding()
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "←",
-                    modifier = Modifier
-                        .saltRowClickable(RoundedCornerShape(50)) { onBack() }
-                        .padding(horizontal = 12.dp, vertical = 14.dp),
-                    fontSize = 20.sp,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-                Text(
-                    text = "日志",
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-            }
+        Column(Modifier.fillMaxSize()) {
 
             // 窄屏放不下一行 chip，横向滚动可避免换行将搜索框挤下移。
             // 到左边界后继续向右推必须就地截住：否则这段位移会交给抽屉，表现为「滑到最左再滑就唤出抽屉」
             val filterScroll = rememberScrollState()
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    // 拦截器必须先于 horizontalScroll 挂载（位于外层），同一节点上仅外层能收到边界余量
-                    .blockHorizontalAtEdge(filterScroll)
-                    .horizontalScroll(filterScroll)
-                    .padding(horizontal = 16.dp, vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                // 顶距放在列表内侧：筛选条与搜索框随内容一起滚，日志行才能滑到玻璃带下被虚化带过
+                contentPadding = PaddingValues(top = LocalGlassContentTopInset.current)
             ) {
-                LOG_FILTERS.forEach { name ->
-                    LogChip(
-                        text = name,
-                        selected = filter == name,
-                        onClick = { filter = name }
+                item(key = "filters") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            // 拦截器必须先于 horizontalScroll 挂载（位于外层），同一节点上仅外层能收到边界余量
+                            .blockHorizontalAtEdge(filterScroll)
+                            .horizontalScroll(filterScroll)
+                            .padding(horizontal = 16.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        LOG_FILTERS.forEach { name ->
+                            LogChip(
+                                text = name,
+                                selected = filter == name,
+                                onClick = { filter = name }
+                            )
+                        }
+                    }
+                }
+
+                item(key = "search") {
+                    OutlinedTextField(
+                        colors = saltFieldColors(),
+                        value = query,
+                        onValueChange = { query = it },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
+                        placeholder = { Text("搜索日志内容…", fontSize = 12.sp) },
+                        singleLine = true
                     )
                 }
-            }
 
-            OutlinedTextField(
-                colors = saltFieldColors(),
-                value = query,
-                onValueChange = { query = it },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
-                textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
-                placeholder = { Text("搜索日志内容…", fontSize = 12.sp) },
-                singleLine = true
-            )
-
-            LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f)) {
                 if (shown.isEmpty()) {
                     item {
                         Text(

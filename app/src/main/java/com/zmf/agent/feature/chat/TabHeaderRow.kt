@@ -3,6 +3,7 @@ package com.zmf.agent.feature.chat
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
@@ -20,6 +21,7 @@ import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import com.zmf.agent.uikit.common.TopIconButton
+import com.zmf.agent.uikit.glass.GlassBandOverlay
 import kotlin.math.roundToInt
 
 /**
@@ -52,18 +54,23 @@ internal fun TabHeaderRow(
         TopIconButton(glyph = "←", onClick = onBack)
         // 标签条按当前枚数均分返回键与动作区之间的宽度：两枚时各自收窄，尽量一屏看全；
         // 单枚上限 190dp，枚数再多则落到 96dp 下限后转为横向滑动。
-        BoxWithConstraints(modifier = Modifier.weight(1f)) {
-            val count = items.size.coerceAtLeast(1)
-            val even = (maxWidth - 12.dp - 8.dp * (count - 1)) / count
-            TabStrip(
-                items = items,
-                selectedKey = selectedKey,
-                onSelect = onSelect,
-                onClose = onClose,
-                modifier = Modifier.fillMaxWidth(),
-                horizontalPadding = 6.dp,
-                maxItemWidth = even.coerceIn(96.dp, 190.dp)
-            )
+        Box(modifier = Modifier.weight(1f)) {
+            // 标签条处再叠一层与所在区域同参数的玻璃（同一 σ、同一 α 渐变、同一 DstIn 叠法），
+            // 与顶栏玻璃蒙版相乘，标签处遮蔽更深。不接玻璃的页面（没有内容层）自动不画。
+            GlassBandOverlay(modifier = Modifier.matchParentSize())
+            BoxWithConstraints {
+                val count = items.size.coerceAtLeast(1)
+                val even = (maxWidth - 12.dp - 8.dp * (count - 1)) / count
+                TabStrip(
+                    items = items,
+                    selectedKey = selectedKey,
+                    onSelect = onSelect,
+                    onClose = onClose,
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalPadding = 6.dp,
+                    maxItemWidth = even.coerceIn(96.dp, 190.dp)
+                )
+            }
         }
         actions()
     }
@@ -77,6 +84,9 @@ internal fun TabHeaderRow(
  * - [reserveSpace] = false（浏览页）：顶栏尺寸不变、整块向上平移出屏，网页始终按原尺寸排版。
  *   网页以视口高度（100vh）布局，只要视图高度变一点就会重排：内容下移、顶部露出空白带、
  *   底部输入框被顶出屏幕——所以这里绝不能占位。代价是展开时压住网页顶部一条，与 via 一致。
+ *
+ * @param opaque 是否用页面底色铺一层。接了玻璃的页面（预览、浏览）传 false：带区要透出后面的
+ *   玻璃面/网页，自己再铺一层底色就把玻璃盖掉了。
  */
 @Composable
 internal fun HideableHeader(
@@ -87,6 +97,7 @@ internal fun HideableHeader(
     progress: Float = -1f,
     /** 顶栏实际高度（px）：浏览页据此在网页上方留出等高的空位（占位立即变化、动画只走视觉）。 */
     onHeight: (Int) -> Unit = {},
+    opaque: Boolean = true,
     content: @Composable () -> Unit
 ) {
     val inner by animateFloatAsState(
@@ -98,7 +109,11 @@ internal fun HideableHeader(
     Layout(
         modifier = modifier.clipToBounds(),
         content = {
-            Surface(color = MaterialTheme.colorScheme.background) { content() }
+            if (opaque) {
+                Surface(color = MaterialTheme.colorScheme.background) { content() }
+            } else {
+                content()
+            }
         }
     ) { measurables, constraints ->
         val placeables = measurables.map {

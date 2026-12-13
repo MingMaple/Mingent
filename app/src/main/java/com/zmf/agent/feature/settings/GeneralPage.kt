@@ -11,16 +11,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -39,10 +34,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zmf.agent.uikit.common.saltCardRow
 import com.zmf.agent.uikit.common.blockTapsOnly
-import com.zmf.agent.uikit.common.saltRowClickable
-import com.zmf.agent.uikit.common.stableStatusBarPadding
+import com.zmf.agent.uikit.components.salt.SettingsTitleBar
 import com.zmf.agent.uikit.theme.Motion
 import com.zmf.agent.core.prefs.GeneralPrefs
+import com.zmf.agent.uikit.glass.GlassScaffold
+import com.zmf.agent.uikit.glass.GlassScrollColumn
 
 /**
  * 设置行的固定容器高 52dp：行高 24sp，上下余量由居中分配，字号变化时不改变容器高度。
@@ -78,7 +74,6 @@ fun GeneralSettingsPage(
                 value = "管理",
                 onClick = onPermission
             )
-            GeneralDivider()
             FontSizeStepperRow(
                 baseFontSp = baseFontSp,
                 onBaseFontSpChange = onBaseFontSpChange
@@ -117,36 +112,11 @@ private fun GeneralScaffold(
     onBack: () -> Unit,
     content: @Composable () -> Unit
 ) {
-    Surface(
-        // 铺满且不透明；最外层拦截点击，避免事件穿透到下方的设置首页
-        modifier = Modifier
-            .fillMaxSize()
-            .blockTapsOnly(),
-        color = MaterialTheme.colorScheme.background
+    GlassScaffold(
+        modifier = Modifier.blockTapsOnly(),
+        header = { SettingsTitleBar(title = title, onBack = onBack) }
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .stableStatusBarPadding()
-                .navigationBarsPadding()
-                .verticalScroll(rememberScrollState())
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "←",
-                    modifier = Modifier
-                        .saltRowClickable(RoundedCornerShape(50)) { onBack() }
-                        .padding(horizontal = 12.dp, vertical = 14.dp),
-                    fontSize = 20.sp,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-                Text(
-                    text = title,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-            }
+        GlassScrollColumn {
             Spacer(Modifier.height(6.dp))
             Column(
                 modifier = Modifier
@@ -175,14 +145,6 @@ private fun GeneralCard(content: @Composable () -> Unit) {
             content()
         }
     }
-}
-
-/** 卡片内通栏分隔线。 */
-@Composable
-private fun GeneralDivider() {
-    HorizontalDivider(
-        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
-    )
 }
 
 /** 跳页的行：标题 + 可选右侧值 + 「›」。 */
@@ -284,10 +246,7 @@ private fun GeneralExpander(visible: Boolean, content: @Composable () -> Unit) {
         enter = expandVertically(animationSpec = Motion.spring()) + fadeIn(Motion.fadeIn()),
         exit = shrinkVertically(animationSpec = Motion.spring()) + fadeOut(Motion.fadeOut())
     ) {
-        Column {
-            GeneralDivider()
-            content()
-        }
+        content()
     }
 }
 

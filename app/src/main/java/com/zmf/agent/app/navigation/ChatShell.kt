@@ -17,18 +17,24 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.zmf.agent.capability.subagent.SubAgentRegistry
 import com.zmf.agent.core.model.TextMode
 import com.zmf.agent.core.prefs.ThemeMode
 import com.zmf.agent.feature.chat.AppPage
+import com.zmf.agent.feature.chat.BrowserState
 import com.zmf.agent.feature.chat.ChatItem
 import com.zmf.agent.feature.chat.ChatUiState
 import com.zmf.agent.feature.chat.ChatViewModel
 import com.zmf.agent.uikit.components.salt.SaltDrawer
+import com.zmf.agent.uikit.gesture.XOwner
 import com.zmf.agent.uikit.layout.LocalUiWindow
 import com.zmf.agent.uikit.layout.UiWindowProvider
 import kotlinx.coroutines.CoroutineScope
@@ -67,6 +73,15 @@ internal fun ChatShell(
     var page by ui.page
     var drawerOpen by ui.drawerOpen
     var pagerAtFirstPage by ui.pagerAtFirstPage
+
+    // 抽屉默认是关着的，首帧根本看不见它；但面板里的会话分组树（真机 130 条会话）会在首帧
+    // 一起组合，白占掉冷启动第一帧的时间。推迟到第二帧再组合：首帧只画正文骨架，
+    // 第二帧补上面板（此时用户还没有机会拉开抽屉，不影响可操作性）。
+    var drawerPanelReady by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        withFrameNanos { }
+        drawerPanelReady = true
+    }
 
     // 根底色：窗口为 edgeToEdge，缺少该层时页面滑动的余量会透出系统窗口底色，
     // 二级页透明处也会露出下方重绘内容。
@@ -130,25 +145,49 @@ internal fun ChatShell(
                         }
                     }
                 } else {
+                    // 三页（计划/预览/浏览）不允许右滑拉开抽屉，改为左滑返回；
+                    // 是否允许开抽屉、横滑归谁、左滑落到哪，三者都由外层声明，页面不各写一套。
+                    val swipeBackOnly = page == AppPage.PLAN || page == AppPage.PREVIEW ||
+                        page == AppPage.BROWSER
+                    val swipeBack: (() -> Unit)? = when (page) {
+                        AppPage.PLAN, AppPage.PREVIEW -> ({ page = null })
+                        AppPage.BROWSER -> ({ page = ui.browserExitTarget() })
+                        else -> null
+                    }
                     SaltDrawer(
                         open = drawerOpen,
                         onOpenChange = { drawerOpen = it },
-                        // 面板宽度按窗口收敛：320dp 窗口为 260dp，393dp 及以上为现行的 304dp
+                        // 面板宽度按窗口收敛：320dp 窗口为 216dp，360dp 为 238dp，393dp 及以上收到 268dp 上限
                         panelWidth = window.drawerWidthCover,
-                        // 抽屉在所有一级与二级页均可拉出；计划、浏览、预览三个独立页例外——
-                        // 它们自带横滑内容或整屏正文，右滑不该把抽屉拉出来。包管理的 pager 通过 nestedScroll 衔接抽屉进度。
-                        gestureEnabled = drawerOpen || page == null ||
-                            (page != AppPage.PLAN && page != AppPage.BROWSER && page != AppPage.PREVIEW),
-                        onSwipeLeft = null,
-                        interceptRightSwipe = page == AppPage.PACKAGE && pagerAtFirstPage,
+                        // 抽屉已展开时必须允许横滑（否则只能靠点遮罩关闭）；三页只允许左滑返回
+                        openEnabled = drawerOpen || !swipeBackOnly,
+                        onSwipeLeft = swipeBack,
+                        // 内容区横向占有：pager 不在首页时归 pager；网页自己能横滚时归网页；
+                        // 其余交给仲裁器按「内容区是否派发过横向位移」自行判断，逐页不用标注
+                        xOwner = {
+                            when {
+                                page == AppPage.PACKAGE ->
+                                    if (pagerAtFirstPage) XOwner.FREE else XOwner.CHILD
+                                page == AppPage.BROWSER -> {
+                                    val web = BrowserState.active?.web
+                                    val horizontal = web != null && (
+                                        web.canScrollHorizontally(1) || web.canScrollHorizontally(-1)
+                                        )
+                                    if (horizontal) XOwner.CHILD else XOwner.FREE
+                                }
+                                else -> XOwner.AUTO
+                            }
+                        },
                         panel = {
-                            ChatDrawerPane(
-                                viewModel = viewModel,
-                                ui = ui,
-                                context = context,
-                                themeMode = themeMode,
-                                onThemeModeChange = onThemeModeChange
-                            )
+                            if (drawerPanelReady) {
+                                ChatDrawerPane(
+                                    viewModel = viewModel,
+                                    ui = ui,
+                                    context = context,
+                                    themeMode = themeMode,
+                                    onThemeModeChange = onThemeModeChange
+                                )
+                            }
                         }
                     ) {
                         ChatMainContent(

@@ -31,7 +31,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -56,10 +55,14 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.moriafly.salt.ui.UnstableSaltUiApi
+import com.moriafly.salt.ui.popup.PopupMenu
+import com.moriafly.salt.ui.popup.PopupMenuItem
 import com.zmf.agent.capability.config.ApiConfig
 import com.zmf.agent.infra.llm.ModelOverride
 import com.zmf.agent.infra.llm.ProviderConfig
@@ -71,12 +74,15 @@ import com.zmf.agent.uikit.common.blockTapsOnly
 import com.zmf.agent.uikit.common.saltRowClickable
 import com.zmf.agent.uikit.common.stableStatusBarPadding
 import com.zmf.agent.uikit.components.salt.SaltSwitch
+import com.zmf.agent.uikit.components.salt.SettingsTitleBar
 import com.zmf.agent.uikit.theme.Motion
 import com.zmf.agent.uikit.theme.Palette
 import com.zmf.agent.uikit.common.saltFieldColors
 import com.zmf.agent.uikit.theme.isDarkSurface
 import com.zmf.agent.uikit.theme.UiColors
 import com.zmf.agent.infra.llm.ProviderCatalog
+import com.zmf.agent.uikit.glass.GlassScaffold
+import com.zmf.agent.uikit.glass.GlassScrollColumn
 
 /**
  * 「模型」页（二级）：多提供商目录 + 单个提供商的编辑表单 + 思考强度 + 执行权限 + 余额。
@@ -142,36 +148,13 @@ fun ModelSettingsPage(
         customDraft = null
     }
 
-    Surface(
-        // 铺满且不透明；最外层拦截点击，避免事件穿透到下方的页面
-        modifier = Modifier
-            .fillMaxSize()
-            .blockTapsOnly(),
-        color = MaterialTheme.colorScheme.background
+    GlassScaffold(
+        modifier = Modifier.blockTapsOnly(),
+        header = {
+            SettingsTitleBar(title = "模型", onBack = onBack)
+        }
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .stableStatusBarPadding()
-                .navigationBarsPadding()
-                .verticalScroll(rememberScrollState())
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "←",
-                    modifier = Modifier
-                        .saltRowClickable(RoundedCornerShape(50)) { onBack() }
-                        .padding(horizontal = 12.dp, vertical = 14.dp),
-                    fontSize = 20.sp,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-                Text(
-                    text = "模型",
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-            }
+        GlassScrollColumn {
             Spacer(Modifier.height(6.dp))
             Column(
                 modifier = Modifier
@@ -237,9 +220,6 @@ fun ModelSettingsPage(
                                         }
                                         addTab = index
                                     }
-                                )
-                                HorizontalDivider(
-                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
                                 )
                                 if (addTab == ADD_TAB_BUILTIN) {
                                     BuiltinProviderBody(
@@ -321,9 +301,6 @@ fun ModelSettingsPage(
                             exit = shrinkVertically(animationSpec = Motion.spring()) + fadeOut(Motion.fadeOut())
                         ) {
                             Column {
-                                HorizontalDivider(
-                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
-                                )
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -374,9 +351,6 @@ fun ModelSettingsPage(
                             exit = shrinkVertically(animationSpec = Motion.spring()) + fadeOut(Motion.fadeOut())
                         ) {
                             Column {
-                                HorizontalDivider(
-                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
-                                )
                                 PermissionLevel.entries.forEach { level ->
                                     PermissionTierRow(
                                         title = permissionTitle(level),
@@ -417,9 +391,6 @@ fun ModelSettingsPage(
                             exit = shrinkVertically(animationSpec = Motion.spring()) + fadeOut(Motion.fadeOut())
                         ) {
                             Column {
-                                HorizontalDivider(
-                                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
-                                )
                                 Column(modifier = Modifier.padding(top = 6.dp, bottom = 8.dp)) {
                                     if (!balanceSupported) {
                                         BalanceText(
@@ -745,6 +716,7 @@ private class ProviderFormState(initial: ProviderConfig) {
  * [state] 由调用方持有——添加面板的「自定义模型 API」页与外层编辑行共用这份实现，
  * 前者需要跨页签保留输入，后者按 provider id 在 [ProviderFormCard] 里 remember。
  */
+@OptIn(UnstableSaltUiApi::class)
 @Composable
 private fun ProviderFormBody(
     initial: ProviderConfig,
@@ -816,13 +788,24 @@ private fun ProviderFormBody(
                 )
                 Text(text = "▾", fontSize = 12.sp, color = onSurface.copy(alpha = 0.35f))
             }
-            DropdownMenu(
+            // 批次 2：Material3 DropdownMenu 换 SaltUI PopupMenu。
+            // 触发行为不变（点行展开、选中即关、点外部关闭）；面板色取 SaltTheme.colors.popup，
+            // 与抽屉菜单同为 SurfaceHigh，行高按 SaltUI 移动端下限 44dp。
+            PopupMenu(
                 expanded = state.protocolMenu,
-                onDismissRequest = { state.protocolMenu = false }
+                onDismissRequest = { state.protocolMenu = false },
+                // 默认 16dp 横向偏移会把菜单推离触发行的左缘；这里只留 4dp 纵向间隙
+                offset = DpOffset(0.dp, 4.dp)
             ) {
                 SUPPORTED_PROTOCOLS.forEach { (value, label) ->
-                    DropdownMenuItem(
-                        text = { Text(label, fontSize = 14.sp) },
+                    PopupMenuItem(
+                        text = {
+                            Text(
+                                text = label,
+                                fontSize = 14.sp,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        },
                         onClick = {
                             state.protocol = value
                             state.protocolMenu = false

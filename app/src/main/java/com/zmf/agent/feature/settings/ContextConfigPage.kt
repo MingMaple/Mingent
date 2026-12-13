@@ -10,21 +10,17 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -53,8 +49,8 @@ import com.zmf.agent.capability.context.ContextSnapshot
 import com.zmf.agent.capability.context.ContextStore
 import com.zmf.agent.infra.llm.ProviderStore
 import com.zmf.agent.uikit.common.saltRowClickable
-import com.zmf.agent.uikit.common.stableStatusBarPadding
 import com.zmf.agent.uikit.components.salt.SaltSwitch
+import com.zmf.agent.uikit.components.salt.SettingsTitleBar
 import com.zmf.agent.uikit.theme.Palette
 import com.zmf.agent.uikit.theme.UiColors
 import kotlinx.coroutines.Dispatchers
@@ -65,6 +61,9 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 import com.zmf.agent.infra.llm.ProviderCatalog
+import com.zmf.agent.uikit.glass.GlassScaffold
+import com.zmf.agent.uikit.glass.GlassScrollColumn
+import androidx.compose.foundation.layout.Spacer
 
 // 摘要模型的「跟随当前模型」档；非空值统一编码成 `providerId|model`，
 // 这样摘要请求能按所选提供商解析 Key 与端点，而不是把模型名硬发到当前端点
@@ -128,37 +127,14 @@ fun ContextConfigPage(
     // 进页面刷新一次：水位、已折叠条数这些要遍历消息才有的值不跟每帧重组一起算
     LaunchedEffect(Unit) { onRefresh() }
 
-    Surface(
-        // 页面铺满且不透明；最外层拦截点击，避免事件穿透到下方的聊天界面
-        modifier = Modifier
-            .fillMaxSize()
-            .blockTapsOnly(),
-        color = MaterialTheme.colorScheme.background
+    GlassScaffold(
+        modifier = Modifier.blockTapsOnly(),
+        header = {
+            SettingsTitleBar(title = "上下文配置", onBack = onBack)
+        }
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .stableStatusBarPadding()
-                .navigationBarsPadding()
-                .verticalScroll(rememberScrollState())
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "←",
-                    modifier = Modifier
-                        // 圆形按压：返回按钮为孤立字形，方形波纹会露出直角
-                        .saltRowClickable(RoundedCornerShape(50)) { onBack() }
-                        .padding(horizontal = 12.dp, vertical = 14.dp),
-                    fontSize = 20.sp,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-                Text(
-                    text = "上下文配置",
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-            }
+        GlassScrollColumn {
+            Spacer(Modifier.height(6.dp))
 
             // 提示词是模型的输入，压缩仅决定历史的取舍方式，因此提示词置于上方
             PromptSection(

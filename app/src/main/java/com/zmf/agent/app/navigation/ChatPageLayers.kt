@@ -39,6 +39,8 @@ import com.zmf.agent.feature.settings.ModelSettingsPage
 import com.zmf.agent.feature.settings.SettingsHomePage
 import com.zmf.agent.feature.settings.TtsSettingsPage
 import com.zmf.agent.capability.prompt.PromptStore
+import com.zmf.agent.uikit.gesture.LocalSwipeBack
+import com.zmf.agent.uikit.gesture.SaltSwipeBack
 import com.zmf.agent.uikit.layout.LocalUiWindow
 import com.zmf.agent.uikit.theme.Motion
 import kotlinx.coroutines.launch
@@ -58,27 +60,47 @@ import com.zmf.agent.uikit.common.NoticeTone
  * 背景由外层铺满，页面内容限制在 640dp 以内：平板竖屏与横屏宽窗口下，
  * 卡片与行长仍保持与手机近似的比例，而不是被拉伸到整屏宽。
  * 背景与页面同属一个动画节点，滑入时整块一起移动，不会露出下层主页。
+ *
+ * 退场方向按**触发源**分两路（见 `SwipeBackTrack.exitedByGesture`，本层只读不自记）：
+ * - 左滑越过阈值松手（手势完成）→ 与手指同向，向左滑出；
+ * - 按钮 / 返回键（页面没被拖过）→ 保持原方向，反向滑出，读起来才是「退回上一层」。
+ * 页面被拖到一半而由按钮 / 返回键退场时，退场动画从当前位移起算、与归位弹簧同向右移，
+ * 不会先跳回原位再退场。非三页的层 [swipeBack] 恒为 false，退场永远走原方向。
  */
 @Composable
-private fun PageSlide(visible: Boolean, content: @Composable () -> Unit) {
+private fun PageSlide(
+    visible: Boolean,
+    /** 本层提供左滑返回（计划 / 预览 / 浏览三页）。静态能力位，不随页面状态变化。 */
+    swipeBack: Boolean = false,
+    /** 本层此刻是否位于最前、应当跟手：预览页被浏览页盖住时为 false，其余与 [swipeBack] 同值。 */
+    followSwipe: Boolean = swipeBack,
+    content: @Composable () -> Unit
+) {
+    // 触发源在提交返回的那一刻由抽屉写好（SaltDrawer.fireLeftSwipe），这里只在重组时读一次
+    val byGesture = swipeBack && LocalSwipeBack.current?.exitedByGesture == true
     AnimatedVisibility(
         visible = visible,
         enter = slideInHorizontally(Motion.spring()) { it },
-        exit = slideOutHorizontally(tween(220)) { it },
+        // 手势退场时页面已带着向左的跟手位移，退场必须同向续完：反向退场会与跟手位移叠加，
+        // 表现为页面先反向回到屏内再滑走（位移通道见 uikit/gesture/SaltSwipeBack.kt）
+        exit = if (byGesture) slideOutHorizontally(tween(220)) { -it }
+        else slideOutHorizontally(tween(220)) { it },
         modifier = Modifier.fillMaxSize()
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(MaterialTheme.colorScheme.background),
-            contentAlignment = Alignment.TopCenter
-        ) {
+        SaltSwipeBack(enabled = followSwipe) {
             Box(
                 modifier = Modifier
-                    .widthIn(max = LocalUiWindow.current.contentMaxWidth)
-                    .fillMaxHeight()
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background),
+                contentAlignment = Alignment.TopCenter
             ) {
-                content()
+                Box(
+                    modifier = Modifier
+                        .widthIn(max = LocalUiWindow.current.contentMaxWidth)
+                        .fillMaxHeight()
+                ) {
+                    content()
+                }
             }
         }
     }
@@ -347,7 +369,7 @@ internal fun ChatPageLayers(
         }
 
         // 计划：由模型通过 write_plan 写入。存在多份时通过标签栏切换查看，全部删除后自动返回主页
-        PageSlide(visible = page == AppPage.PLAN) {
+        PageSlide(visible = page == AppPage.PLAN, swipeBack = true) {
             PlanPage(
                 plans = viewModel.plans,
                 selectedId = viewModel.selectedPlanId,
@@ -372,7 +394,11 @@ internal fun ChatPageLayers(
         // 从预览页点网页链接时本层保持可见（浏览页在其上方），返回即回到原来的阅读位置
         PageSlide(
             visible = page == AppPage.PREVIEW ||
-                (page == AppPage.BROWSER && ui.browserReturnPage.value == AppPage.PREVIEW)
+                (page == AppPage.BROWSER && ui.browserReturnPage.value == AppPage.PREVIEW),
+            // 本层自带左滑返回；仅在本页位于最前时跟手：被浏览器盖住时它不位移，
+            // 返回后也不会带着残留位移
+            swipeBack = true,
+            followSwipe = page == AppPage.PREVIEW
         ) {
             PreviewPage(
                 io = viewModel.currentStorageIo(),
@@ -385,10 +411,16 @@ internal fun ChatPageLayers(
         AnimatedVisibility(
             visible = page == AppPage.BROWSER,
             enter = slideInHorizontally(Motion.spring()) { it },
-            exit = slideOutHorizontally(tween(220)) { it },
+            // 与 PageSlide 同理：方向由触发源决定——手势完成的退场同向（向左），
+            // 按钮 / 返回键的退场保持原方向
+            exit = if (LocalSwipeBack.current?.exitedByGesture == true)
+                slideOutHorizontally(tween(220)) { -it }
+            else slideOutHorizontally(tween(220)) { it },
             modifier = Modifier.fillMaxSize()
         ) {
-            BrowserPage(onBack = { page = ui.browserExitTarget() })
+            SaltSwipeBack {
+                BrowserPage(onBack = { page = ui.browserExitTarget() })
+            }
         }
 
         // 包管理：MCP 服务与 Skill 两个标签页（设置下的二级页）

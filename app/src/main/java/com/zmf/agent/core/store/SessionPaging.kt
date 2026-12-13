@@ -119,6 +119,17 @@ object SessionPaging {
 
     // ================= 索引读取与维护 =================
 
+    /**
+     * 进程内索引：键是正文文件绝对路径，值是最后一次与磁盘对齐过的索引。
+     *
+     * 为什么要它：写路径每次 append 都会把新帧写透（见 [recordAppend]），读路径若还要
+     * 重新解析 `.idx.json` 就白读一次；会话打开时 `readTail` 与 `roundTotal` 又各同步一次。
+     * 命中条件是「文件长度等于索引末长」——正文只追加，长度相同即内容相同。
+     */
+    private val memory = java.util.concurrent.ConcurrentHashMap<String, Index>()
+
+    private fun keyOf(sessionFile: File): String = sessionFile.absolutePath
+
     /** 索引文件路径：与正文同目录、同名换后缀。 */
     fun indexFile(sessionFile: File): File =
         File(sessionFile.parentFile, sessionFile.name.removeSuffix(".jsonl") + ".idx.json")
@@ -129,23 +140,89 @@ object SessionPaging {
      * 索引本身坏了也在这里自愈：读不出就当没有，重建后覆盖。
      */
     fun sync(sessionFile: File): Index? {
-        if (!sessionFile.isFile) return null
+        if (!sessionFile.isFile) {
+            memory.remove(keyOf(sessionFile))
+            return null
+        }
         val len = sessionFile.length()
+        memory[keyOf(sessionFile)]?.let { if (it.fileLen == len) return it }
         val cached = readIndex(sessionFile)
         if (cached != null) {
             val lastOffset = cached.frames.lastOrNull()?.offset ?: -1L
-            if (cached.fileLen == len && cached.lastFrameOffset == lastOffset) return cached
+            if (cached.fileLen == len && cached.lastFrameOffset == lastOffset) {
+                memory[keyOf(sessionFile)] = cached
+                return cached
+            }
             val appendable = cached.frames.isNotEmpty() &&
                 cached.frames.last().end == cached.fileLen &&
                 len > cached.fileLen
             if (appendable) {
                 val grown = tryAppend(sessionFile, cached, len)
-                if (grown != null) return persist(sessionFile, grown)
+                if (grown != null) {
+                    val persisted = persist(sessionFile, grown)
+                    memory[keyOf(sessionFile)] = persisted
+                    return persisted
+                }
                 // 增量不可信（trunc / 帧损坏）：落到下面整份重建
             }
         }
         val rebuilt = buildAll(sessionFile) ?: return null
-        return persist(sessionFile, rebuilt)
+        val persisted = persist(sessionFile, rebuilt)
+        memory[keyOf(sessionFile)] = persisted
+        return persisted
+    }
+
+    /**
+     * 写透：一次 append 成功后把新帧并入索引（内存 + `.idx.json`）。
+     *
+     * 没有可并入的索引（这条会话还没被读过、也没有侧车文件）时什么都不做——
+     * 首读时 [sync] 会建一份，代价只落在第一次，不随写入次数放大。
+     * 含 `trunc` 的追加一律作废索引：截断会让此前帧的累计条数与轮数失真。
+     */
+    fun recordAppend(sessionFile: File, result: SessionLog.AppendResult) {
+        if (result.frames.isEmpty()) return
+        if (result.hasTrunc) {
+            invalidate(sessionFile)
+            return
+        }
+        val key = keyOf(sessionFile)
+        val base = memory[key] ?: readIndex(sessionFile)
+        if (base == null) return
+        val firstOffset = result.frames.first().offset
+        if (base.fileLen != firstOffset) {
+            // 索引落后或超前：不猜，等下一次 [sync] 决定走增量还是整份重建
+            memory.remove(key)
+            return
+        }
+        val frames = ArrayList<FrameInfo>(base.frames.size + result.frames.size)
+        frames.addAll(base.frames)
+        var turns = base.totalTurns
+        for (frame in result.frames) {
+            frames.add(
+                FrameInfo(
+                    offset = frame.offset,
+                    compressedLen = frame.compressedLen,
+                    rawLen = frame.rawLen,
+                    lines = frame.lines,
+                    msgs = frame.msgs,
+                    users = frame.users,
+                    msgsAfter = frame.msgsAfter,
+                    firstMno = frame.firstMno,
+                    lastMno = frame.lastMno,
+                    hasTrunc = frame.hasTrunc,
+                    hasUpd = frame.hasUpd
+                )
+            )
+            turns += frame.users
+        }
+        val next = Index(
+            fileLen = result.fileLen,
+            lastFrameOffset = frames.last().offset,
+            frames = frames,
+            totalMessages = result.totalMessages,
+            totalTurns = turns
+        )
+        memory[key] = persist(sessionFile, next)
     }
 
     /**
@@ -170,6 +247,7 @@ object SessionPaging {
 
     /** 删除索引（删会话时调用）。 */
     fun deleteIndex(sessionFile: File) {
+        memory.remove(keyOf(sessionFile))
         runCatching { indexFile(sessionFile).delete() }
     }
 
@@ -187,7 +265,13 @@ object SessionPaging {
 
     /** 让索引失效（trunc/回滚落盘后调用）；下一次 [sync] 会整份重建。 */
     fun invalidate(sessionFile: File) {
+        memory.remove(keyOf(sessionFile))
         runCatching { indexFile(sessionFile).delete() }
+    }
+
+    /** 丢弃全部进程内索引（备份导入、整目录替换后调用）：磁盘索引文件另行作废。 */
+    fun forgetAll() {
+        memory.clear()
     }
 
     /** 全量重建：逐帧解码、逐行计数。返回 null 表示文件不可读（调用方走全量读）。 */

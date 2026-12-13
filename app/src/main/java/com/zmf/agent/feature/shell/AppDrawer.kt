@@ -112,7 +112,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
-/** 工作区展开后先只显示这么多条会话。 */
+/** 工作区展开后先只显示这么多条会话；「展开其余」每次也只多放这么多条（与 DSH 的水位步长一致）。 */
 private const val SESSION_PREVIEW = 5
 
 /** 搜索结果上限，与 DSH 的 resultLimit 同义；超出时提示缩小范围。 */
@@ -148,7 +148,16 @@ private const val SESSION_MENU_FADE_MS = 100
  * 工作区行使用相同的内容高度与内距，两行等高。
  */
 private val TREE_ROW_PAD = 10.dp
-private val SESSION_INSET = 34.dp
+/**
+ * 树内会话行的左右内距（第三十四批拆分）。
+ *
+ * 面板整体收窄约 29dp 后，靠压紧这两处内距把宽度还给标题：
+ * 左侧 34 → 22（与工作区行仍差约一个文件夹图标的宽度，层级照样读得出来），
+ * 右侧 34 → 30（「⋯」热区 30dp + 右侧 2dp 内距正好占满，不再压到标题字尾）。
+ * 两处合计省下 16dp，抵消面板收窄的一半以上。
+ */
+private val SESSION_INSET_START = 22.dp
+private val SESSION_INSET_END = 30.dp
 private val SESSION_TITLE_LINE = 17.dp
 private val SESSION_TIME_LINE = 13.dp
 private val SESSION_TIME_GAP = 1.dp
@@ -390,7 +399,9 @@ fun AppDrawerContent(
     val expanded = remember {
         mutableStateMapOf<String, Boolean>().apply { putAll(DrawerPrefs.load(context)) }
     }
-    val showAll = remember { mutableStateMapOf<String, Boolean>() }
+    // 每个分组当前放出的会话条数（DSH 的 watermark）：默认 5，点一次「展开其余」加 5，
+    // 不落盘、进程内有效，重启回到 5 条
+    val watermark = remember { mutableStateMapOf<String, Int>() }
     var themeExpanded by remember { mutableStateOf(false) }
     // 「⋯」使用伴随面板而非弹窗（理由见 DrawerMenuPopover）：工作区与会话两个层级一致。
     // anchor 记录该行「⋯」在窗口中的矩形，面板据此贴左下/左上弹出；点击空白处或按返回键收起。
@@ -484,12 +495,19 @@ fun AppDrawerContent(
     }
     var renamingSession by remember { mutableStateOf<ChatSession?>(null) }
     var renamingWorkspace by remember { mutableStateOf<WorkSpace?>(null) }
+    // 回位只在冷启动这一轮有效：用户切到别的会话后不再把旧会话提在第 5 位，
+    // 抽屉恢复自然时间序（下次冷启动重新判断）
+    LaunchedEffect(currentSessionId, bootPending) {
+        if (!bootPending && promotedId != null && currentSessionId != promotedId) {
+            promotedId = null
+        }
+    }
     var deletingWorkspace by remember { mutableStateOf<WorkSpace?>(null) }
 
     Column(
         modifier = Modifier
-            // 宽度由外壳统一决定（覆盖式按窗口比例、常驻式 280dp）；
-            // 此处若再写 widthIn(max = 320.dp)，320dp 窗口会出现「面板 260dp、内容仍按 320dp 排版」的二次错位
+            // 宽度由外壳统一决定（覆盖式按窗口比例、常驻式 244dp）；
+            // 此处若再写 widthIn(max = 320.dp)，320dp 窗口会出现「面板 216dp、内容仍按 320dp 排版」的二次错位
             .fillMaxWidth()
             .fillMaxHeight()
             .stableStatusBarPadding()
@@ -497,13 +515,13 @@ fun AppDrawerContent(
             // 输入法弹起时把抽屉底部让给键盘：横屏矮窗口下抽屉是整屏浮层，
             // 不让位会把搜索框压在键盘下方（实测 915×411 会被完全盖住）
             .imePadding()
-            // 抽屉体水平内距收到 10dp（仅抽屉体，行内图标与操作区间距不变）：
-            // 再低于 10dp 会使会话标题与右侧时间贴边
+            // 抽屉体水平内距 8dp（第三十四批由 10dp 再收一档）：面板本身已收窄，
+            // 这两 dp 直接还给工作区名与会话标题；再低于 8dp 卡片会贴到面板边缘，失去浮起感。
             // 顶部竖屏只保留 4dp、横屏维持 12dp：状态栏高度已由 stableStatusBarPadding 按设备给出，
             // 竖屏再叠 12dp 会让抽屉头部离状态栏过远
             .padding(
-                start = 10.dp,
-                end = 10.dp,
+                start = 8.dp,
+                end = 8.dp,
                 top = if (portrait) 4.dp else 12.dp,
                 bottom = 12.dp
             )
@@ -628,7 +646,8 @@ fun AppDrawerContent(
             // 三行图标统一使用 24 网格线稿（DshIcons），不使用「⌂ ❯ ⚙」这类字符：字重与基线
             // 全部取决于字体，更换设备后可能出现大小不一、与文字未对齐
             DrawerRow(icon = DshIcons.Home, label = "主页", onClick = onHome)
-            DrawerRow(icon = DshIcons.Terminal, label = "终端", value = "Ubuntu 24 · PRoot", onClick = onTerminal)
+            // 「终端」只留名称：说明行写的是发行版与运行方式，与这一行「去哪儿」的语义无关
+            DrawerRow(icon = DshIcons.Terminal, label = "终端", onClick = onTerminal)
             DrawerRow(icon = DshIcons.Gear, label = "设置", onClick = onSettings)
         }
 
@@ -794,7 +813,7 @@ fun AppDrawerContent(
                             sessions = group.sessions,
                             isCurrentWorkspace = space?.id == currentWorkspaceId,
                             expanded = open,
-                            showAll = showAll[key] == true,
+                            watermark = watermark[key] ?: SESSION_PREVIEW,
                             currentSessionId = currentSessionId,
                             menuSessionId = sessionMenu?.id,
                             revealedSessionId = revealedSessionId,
@@ -807,7 +826,14 @@ fun AppDrawerContent(
                                     heldSessionId = null
                                 }
                             },
-                            onShowAllChange = { showAll[key] = it },
+                            // 与 DSH 同步：每次只多放出 SESSION_PREVIEW 条，剩余不足一档时才一次放完
+                            onExpandMore = {
+                                val current = watermark[key] ?: SESSION_PREVIEW
+                                val next = current + SESSION_PREVIEW
+                                watermark[key] =
+                                    if (next >= group.sessions.size) Int.MAX_VALUE else next
+                            },
+                            onCollapse = { watermark[key] = SESSION_PREVIEW },
                             onPickSession = onPickSession,
                             onArchivedSessionOpen = onArchivedSessionOpen,
                             onSessionMenu = { session, anchor ->
@@ -998,8 +1024,9 @@ private fun WorkspaceSection(
     sessions: List<ChatSession>,
     isCurrentWorkspace: Boolean,
     expanded: Boolean,
-    showAll: Boolean,
-    /** 冷启动待回位的会话：若它排在前 5 之外，用第 5 个位置显示它。 */
+    /** 当前放出的会话条数（水位）。默认 [SESSION_PREVIEW]，点一次「展开其余」加一档。 */
+    watermark: Int,
+    /** 冷启动待回位的会话：若它排在水位之外，固定用它占据第 5 个位置。 */
     revealSessionId: String?,
     /** 目标会话行的窗口矩形：由上层据此滚动到它。 */
     onRevealBounds: (Rect) -> Unit,
@@ -1011,7 +1038,8 @@ private fun WorkspaceSection(
     /** 手指在该行上按下或抬起：抬起后由上层计时收起。 */
     onSessionHold: (String, Boolean) -> Unit,
     onToggle: () -> Unit,
-    onShowAllChange: (Boolean) -> Unit,
+    onExpandMore: () -> Unit,
+    onCollapse: () -> Unit,
     onPickSession: (String) -> Unit,
     /** 点击已归档会话：只提示取消归档，不直接打开。 */
     onArchivedSessionOpen: () -> Unit,
@@ -1031,7 +1059,7 @@ private fun WorkspaceSection(
         modifier = Modifier
             .fillMaxWidth()
             .saltCardRow { onToggle() }
-            .padding(start = 8.dp, end = 6.dp, top = TREE_ROW_PAD, bottom = TREE_ROW_PAD),
+            .padding(start = 4.dp, end = 4.dp, top = TREE_ROW_PAD, bottom = TREE_ROW_PAD),
         verticalAlignment = Alignment.CenterVertically
     ) {
         // 折叠箭头置于行首：若位于行尾，会与「⋯」「＋」形成三个图标的工具栏式排列。
@@ -1042,7 +1070,7 @@ private fun WorkspaceSection(
             size = ChevronSize.SMALL,
             tint = onSurface.copy(alpha = if (expanded) 0.5f else 0.38f)
         )
-        Spacer(Modifier.width(6.dp))
+        Spacer(Modifier.width(5.dp))
         // 折叠时图标降低一档不透明度：未展开的分组视觉后退，展开的分组为当前阅读对象
         Icon(
             imageVector = FolderIcon,
@@ -1050,7 +1078,7 @@ private fun WorkspaceSection(
             modifier = Modifier.size(16.dp),
             tint = onSurface.copy(alpha = if (expanded) 0.78f else 0.42f)
         )
-        Spacer(Modifier.width(8.dp))
+        Spacer(Modifier.width(6.dp))
         // 标题在「标题行 + 时间行」高度的盒子内单独居中。
         // 若将标题放入 Column 并以等高空行撑高，整体居中后
         // 标题会落在上半部分，呈现文字整体上移的观感。
@@ -1094,18 +1122,27 @@ private fun WorkspaceSection(
     }
 
     if (expanded) {
-        val visible = if (showAll || sessions.size <= SESSION_PREVIEW) {
-            sessions
-        } else {
-            // 冷启动回位：目标会话原本排在第 5 名之后时，用它顶替第 5 个位置，
-            // 被挤掉的那条退到第 6 位，仍可经「展开其余」看到
-            val head = sessions.take(SESSION_PREVIEW).toMutableList()
-            if (revealSessionId != null) {
-                val index = sessions.indexOfFirst { it.id == revealSessionId }
-                if (index >= SESSION_PREVIEW) head[SESSION_PREVIEW - 1] = sessions[index]
+        // 水位：放出的会话条数。冷启动回位目标是自然序第 5 名之后时，固定让它占第 5 位；
+        // 之后每展开一档，它仍留在第 5 位，其余会话在它两侧按自然序补进来（不再跳回原位置）
+        val limit = watermark.coerceIn(SESSION_PREVIEW, maxOf(sessions.size, SESSION_PREVIEW))
+        val visible = run {
+            val index = revealSessionId?.let { id -> sessions.indexOfFirst { it.id == id } } ?: -1
+            if (index < SESSION_PREVIEW) {
+                sessions.take(limit)
+            } else if (index < limit) {
+                sessions.take(limit).toMutableList().apply {
+                    removeAt(index)
+                    add(SESSION_PREVIEW - 1, sessions[index])
+                }
+            } else {
+                // 目标在水位之外：顶掉水位末位，其余原位顺延，被挤出的那条下一档再出现
+                sessions.take(limit).toMutableList().apply {
+                    removeAt(lastIndex)
+                    add(SESSION_PREVIEW - 1, sessions[index])
+                }
             }
-            head
         }
+        val hidden = sessions.size - visible.size
         // 会话行也走增删动画：新建 / 分叉从 0 高度展开，归档 / 移出工作区时收缩后再移除，
         // 余下的行平滑补位，不会出现「整列瞬间跳一格」
         AnimatedPresenceColumn(items = visible, keyOf = { it.id }) { session ->
@@ -1126,14 +1163,14 @@ private fun WorkspaceSection(
         }
         if (sessions.size > SESSION_PREVIEW) {
             Text(
-                text = if (showAll) "收起" else "展开其余 " + (sessions.size - SESSION_PREVIEW) + " 个会话",
+                text = if (hidden == 0) "收起" else "展开其余 " + hidden + " 个会话",
                 modifier = Modifier
                     .fillMaxWidth()
-                    .saltCardRow() { onShowAllChange(!showAll) }
+                    .saltCardRow() { if (hidden == 0) onCollapse() else onExpandMore() }
                     // 固定容器高 34dp：行高 24sp，上下余量由居中分配，文字垂直居中
                     .height(34.dp)
                     .wrapContentHeight(Alignment.CenterVertically)
-                    .padding(start = 46.dp, end = 16.dp),
+                    .padding(start = 34.dp, end = 12.dp),
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
             )
@@ -1214,8 +1251,8 @@ private fun SessionTreeRow(
                 // 固定整行高度：竖向不再用内距撑高，两行文字在行内居中
                 .height(TREE_ROW_HEIGHT)
                 .padding(
-                    start = SESSION_INSET,
-                    end = SESSION_INSET
+                    start = SESSION_INSET_START,
+                    end = SESSION_INSET_END
                 ),
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -1362,7 +1399,7 @@ private fun SearchResultRow(
             .saltCardRow { onClick() }
             // 固定整行高度，两行内容在行内居中；竖向不再用内距撑高
             .height(TREE_ROW_HEIGHT)
-            .padding(start = SESSION_INSET, end = 16.dp),
+            .padding(start = SESSION_INSET_START, end = SESSION_INSET_END),
         verticalArrangement = Arrangement.Center
     ) {
         Text(

@@ -58,7 +58,7 @@ class SessionStoreConcurrencyTest {
                     SessionLog.msgEvent(0, 0L, 2, SessionStore.messageToJson(message("append-1"))),
                     SessionLog.msgEvent(0, 0L, 3, SessionStore.messageToJson(message("append-2")))
                 )
-            )
+            ) != null
         )
 
         assertEquals("已交付的 chatMessages 被就地改写", before.size, handedOutChat.size)
@@ -104,7 +104,7 @@ class SessionStoreConcurrencyTest {
                             )
                         )
                     )
-                    if (!ok) throw IllegalStateException("appendEvents 返回 false")
+                    if (ok == null) throw IllegalStateException("appendEvents 返回 null")
                 }
             } catch (t: Throwable) {
                 errors.add(t)

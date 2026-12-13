@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -70,11 +69,11 @@ import com.zmf.agent.core.store.InsightSessionView
 import com.zmf.agent.core.store.InsightTiming
 import com.zmf.agent.core.store.LedgerComposition
 import com.zmf.agent.core.store.SessionComposition
-import com.zmf.agent.uikit.common.stableStatusBarPadding
 import com.zmf.agent.uikit.components.AdaptiveStatRow
 import com.zmf.agent.uikit.common.SaltMenuPopover
 import com.zmf.agent.uikit.common.SaltMenuRow
 import com.zmf.agent.uikit.common.saltRowClickable
+import com.zmf.agent.uikit.components.salt.SettingsTitleBar
 import com.zmf.agent.uikit.icons.DshIcons
 import com.zmf.agent.uikit.theme.Motion
 import com.zmf.agent.uikit.theme.Palette
@@ -86,6 +85,9 @@ import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import com.zmf.agent.uikit.glass.GlassScaffold
+import com.zmf.agent.uikit.glass.LocalGlassContentTopInset
+import com.zmf.agent.uikit.common.blockTapsOnly
 
 /**
  * 页面内记忆：本次 App 进程内记住全局范围（默认近 7 天）。
@@ -146,19 +148,18 @@ fun ContextInsightPage(
     // 洞察页视觉锁定在统一的设计基准（fontScale = 1）：整页不随全局基准字号变化，
     // 避免窄屏或大字号下标签被挤成竖排、按钮被撑满整行。页面版式因此保持既定形态。
     val baseDensity = LocalDensity.current
-    Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = MaterialTheme.colorScheme.background
+    CompositionLocalProvider(
+        LocalDensity provides baselineTextDensity(baseDensity)
     ) {
-        CompositionLocalProvider(
-            LocalDensity provides baselineTextDensity(baseDensity)
+        GlassScaffold(
+            modifier = Modifier.blockTapsOnly(),
+            header = { SettingsTitleBar(title = "上下文洞察", onBack = onBack) }
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .stableStatusBarPadding()
-                    .navigationBarsPadding()
                     .verticalScroll(scroll)
+                    .padding(top = LocalGlassContentTopInset.current)
                     /*
                      * 收起浮层的唯一入口：触摸/滑动/点击统计图表之外的任何位置。
                      * 判定不用坐标：图表在滚动容器里的 boundsInRoot 与触点不在同一套空间，
@@ -180,25 +181,6 @@ fun ContextInsightPage(
                         }
                     }
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "←",
-                        modifier = Modifier
-                            .saltRowClickable(RoundedCornerShape(50)) { onBack() }
-                            .padding(horizontal = 12.dp, vertical = 14.dp),
-                        fontSize = 20.sp,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
-                    Text(
-                        text = "上下文洞察",
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
-                }
 
                 Column(
                     modifier = Modifier

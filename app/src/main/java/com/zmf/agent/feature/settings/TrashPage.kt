@@ -11,14 +11,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -45,7 +43,7 @@ import androidx.compose.ui.unit.sp
 import com.zmf.agent.capability.storage.StorageReclaimer
 import com.zmf.agent.capability.tools.file.support.TrashStore
 import com.zmf.agent.core.store.SessionStore
-import com.zmf.agent.uikit.common.stableStatusBarPadding
+import com.zmf.agent.uikit.components.salt.SettingsTitleBar
 import com.zmf.agent.uikit.layout.LocalUiWindow
 import com.zmf.agent.uikit.common.NoticeCenter
 import com.zmf.agent.uikit.common.noticeName
@@ -63,6 +61,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
+import com.zmf.agent.uikit.glass.GlassScaffold
+import com.zmf.agent.uikit.glass.LocalGlassContentTopInset
 
 /**
  * 回收站页。
@@ -130,34 +130,10 @@ fun TrashPage(onBack: () -> Unit) {
         }
     }
 
-    Surface(
-        // 铺满且不透明；最外层拦截点击，避免事件穿透到下方的页面
-        modifier = Modifier
-            .fillMaxSize()
-            .blockTapsOnly(),
-        color = MaterialTheme.colorScheme.background
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .stableStatusBarPadding()
-                .navigationBarsPadding()
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "←",
-                    modifier = Modifier
-                        .saltRowClickable(RoundedCornerShape(50)) { onBack() }
-                        .padding(horizontal = 12.dp, vertical = 14.dp),
-                    fontSize = 20.sp,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-                Text(
-                    text = "回收站",
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
+    GlassScaffold(
+        modifier = Modifier.blockTapsOnly(),
+        header = {
+            SettingsTitleBar(title = "回收站", onBack = onBack) {
                 Spacer(Modifier.weight(1f))
                 if (entries.isNotEmpty()) {
                     Text(
@@ -170,6 +146,9 @@ fun TrashPage(onBack: () -> Unit) {
                     )
                 }
             }
+        }
+    ) {
+        Column(Modifier.fillMaxSize()) {
 
             when {
                 !loaded -> Box(
@@ -187,7 +166,11 @@ fun TrashPage(onBack: () -> Unit) {
 
                 else -> LazyColumn(
                     modifier = Modifier.fillMaxWidth().weight(1f),
-                    contentPadding = PaddingValues(bottom = 12.dp)
+                    // 上内距让过玻璃带：内容从带下开始，向上滚动时从带下穿过
+                    contentPadding = PaddingValues(
+                        top = LocalGlassContentTopInset.current,
+                        bottom = 12.dp
+                    )
                 ) {
                     item(key = "summary") {
                         if (compact) {
@@ -489,7 +472,7 @@ private fun GroupHeader(text: String, count: Int, pad: androidx.compose.ui.unit.
     }
 }
 
-/** 一组条目：一张卡片，行间通栏分割线。 */
+/** 一组条目：一张卡片，卡内不画行间分割线，靠行内距与留白区分。 */
 @Composable
 private fun EntryCard(
     entries: List<TrashStore.Entry>,
@@ -503,13 +486,12 @@ private fun EntryCard(
         color = MaterialTheme.colorScheme.surface
     ) {
         Column {
-            entries.forEachIndexed { index, entry ->
+            entries.forEach { entry ->
                 TrashRow(
                     entry = entry,
                     onRestore = { onRestore(entry) },
                     onMenu = { anchor -> onMenu(entry, anchor) }
                 )
-                if (index != entries.lastIndex) HorizontalDivider()
             }
         }
     }

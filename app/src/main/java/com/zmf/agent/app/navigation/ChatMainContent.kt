@@ -66,6 +66,7 @@ import com.zmf.agent.uikit.components.salt.SaltFullPane
 import com.zmf.agent.uikit.layout.LocalUiWindow
 import kotlinx.coroutines.CoroutineScope
 import java.io.File
+import com.zmf.agent.uikit.glass.GlassScaffold
 
 /**
  * 抽屉以内的全部内容：聊天列、轨迹页、二级页层与浮层。
@@ -103,6 +104,20 @@ internal fun ChatMainContent(
 
     // 轨迹辅窗格打开时，聊天列实际可用宽度会再窄一截：气泡与内容列按压缩后的宽度计算
     val traceVisible = splitTrace && page == AppPage.TRACE
+    // 轨迹页是连体平移的浮层：默认看不见，但它的整条时间线会在首帧跟着正文一起组合，
+    // 白白占掉冷启动第一帧的时间。首屏放行后延后一会儿再组合（用户点开轨迹时立即组合）。
+    var tracePanelReady by remember { mutableStateOf(false) }
+    LaunchedEffect(page, viewModel.startupReady) {
+        when {
+            tracePanelReady -> Unit
+            page == AppPage.TRACE -> tracePanelReady = true
+            !viewModel.startupReady -> Unit
+            else -> {
+                kotlinx.coroutines.delay(400)
+                tracePanelReady = true
+            }
+        }
+    }
     val chatPaneWidth = if (traceVisible) {
         (window.paneWidthDp - window.tracePaneWidth - 1.dp).coerceAtLeast(200.dp)
     } else {
@@ -138,12 +153,14 @@ internal fun ChatMainContent(
                             onOpenChange = { open -> page = if (open) AppPage.TRACE else null },
                             gestureEnabled = page == null || page == AppPage.TRACE,
                             panel = {
-                                TracePage(
-                                    sessionTitle = viewModel.currentTitle(),
-                                    messages = viewModel.messages,
-                                    imageRoot = imageRoot,
-                                    onBack = { page = null }
-                                )
+                                if (tracePanelReady) {
+                                    TracePage(
+                                        sessionTitle = viewModel.currentTitle(),
+                                        messages = viewModel.messages,
+                                        imageRoot = imageRoot,
+                                        onBack = { page = null }
+                                    )
+                                }
                             }
                         ) {
                             ChatColumn(
@@ -273,12 +290,18 @@ private fun ChatColumn(
                     .fillMaxWidth()
                     .fillMaxHeight()
             ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .onGloballyPositioned { topBarHeightPx = it.size.height }
-                ) {
-                    ChatTopBar(
+                // 顶栏与消息列表同属一个玻璃骨架：列表铺满整页、从玻璃带下穿过，
+                // 顶栏画在玻璃之上且不参与滚动。带高取顶栏实测高，横屏自动跟着变。
+                // （2026-12-10 回退：顶栏随滚折叠已撤，UI 与机制保持与重构前一致。）
+                GlassScaffold(
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    header = {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onGloballyPositioned { topBarHeightPx = it.size.height }
+                        ) {
+                        ChatTopBar(
                         viewModel = viewModel,
                         onMenuClick = { drawerOpen = true },
                         // 常驻抽屉时菜单按钮没有意义，隐藏后把宽度留给标题与入口
@@ -303,8 +326,9 @@ private fun ChatColumn(
                         previewCount = previewCount,
                         onPreviewClick = { page = AppPage.PREVIEW }
                     )
-                }
-
+                        }
+                    }
+                ) {
                 ChatMessageList(
                     viewModel = viewModel,
                     ui = ui,
@@ -314,6 +338,7 @@ private fun ChatColumn(
                     listState = listState,
                     imeVisible = imeVisible
                 )
+                }
 
                 // 底部槽位：常规输入区与分享面板共用同一位置，一次只画一块。
                 // 分享进入时面板自下而上顶替常规输入区（附件行在面板之上）；

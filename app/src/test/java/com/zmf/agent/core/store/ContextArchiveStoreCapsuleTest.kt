@@ -112,4 +112,41 @@ class ContextArchiveStoreCapsuleTest {
         assertTrue(text.contains("appdata/context/events/1795302021436.jsonl"))
         assertTrue(text.contains(CapsuleWriter.TRIGGER_MANUAL))
     }
+
+    /** 归档只留 3 代：连写 5 份后归档剩 3 份，且是最近三份（dsh-handover 1.1.5「锚点保留 3 代」）。 */
+    @Test
+    fun `archive keeps only the newest three generations`() {
+        for (i in 1..5) ContextArchiveStore.writeCapsuleTo(root, "1001", "第" + i + "份", i * 1_000L)
+        assertEquals("第5份", capsule().readText(Charsets.UTF_8))
+        val old = archived()
+        assertEquals(ContextArchiveStore.MAX_CAPSULE_GENERATIONS, old.size)
+        assertEquals(listOf("第2份", "第3份", "第4份"), old.map { it.readText(Charsets.UTF_8) })
+    }
+
+    /** 有标题结构时按优先级裁剪：约束先留，其余先丢，末尾写明省略段数。 */
+    @Test
+    fun `structured over long body keeps constraints first and counts omissions`() {
+        val body = listOf(
+            "背景：" + "甲".repeat(1_200),
+            "目标：" + "乙".repeat(1_200),
+            "约束：" + "丙".repeat(1_200),
+            "其余一：" + "丁".repeat(1_200),
+            "其余二：" + "戊".repeat(1_200)
+        ).joinToString("\n\n")
+        val text = CapsuleWriter.render("1001", body, CapsuleWriter.TRIGGER_GATE, 1_000L)
+        assertTrue("约束原文必须保留", text.contains("丙".repeat(1_200)))
+        assertTrue("目标与状态必须保留", text.contains("乙".repeat(1_200)))
+        assertFalse("优先级最低的段落先丢", text.contains("丁".repeat(1_200)))
+        assertFalse(text.contains("戊".repeat(1_200)))
+        assertTrue("末尾写明省略段数", text.contains("已省略 2 段"))
+    }
+
+    /** 约束本身即超上限：不裁约束，只注明已超上限。 */
+    @Test
+    fun `over long constraints are kept whole and marked`() {
+        val body = "约束：" + "字".repeat(CapsuleWriter.MAX_BODY_CHARS + 500)
+        val text = CapsuleWriter.render("1001", body, CapsuleWriter.TRIGGER_ASSISTANT, 1_000L)
+        assertTrue("约束一个字都不能丢", text.contains("字".repeat(CapsuleWriter.MAX_BODY_CHARS + 500)))
+        assertTrue(text.contains("已超过 " + CapsuleWriter.MAX_BODY_CHARS + " 字渲染上限"))
+    }
 }

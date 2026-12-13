@@ -4,6 +4,7 @@ import android.content.Context
 import com.zmf.agent.core.AppPaths
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.model.ChatMessage
+import com.zmf.agent.core.model.ORIGIN_SCHEDULE
 import org.json.JSONObject
 import java.io.File
 
@@ -63,6 +64,54 @@ object SessionLog {
     data class Header(val id: String, val createdAt: Long)
 
     /**
+     * 刚写入的一帧的描述。字段与 [SessionPaging.FrameInfo] 一一对应，
+     * 供写路径把帧索引「写透」——append 成功即同步并入 `.idx.json`，读路径无需再整份重建。
+     */
+    data class AppendedFrame(
+        val offset: Long,
+        val compressedLen: Int,
+        val rawLen: Int,
+        val lines: Int,
+        val msgs: Int,
+        val users: Int,
+        val msgsAfter: Int,
+        val firstMno: Int,
+        val lastMno: Int,
+        val hasTrunc: Boolean,
+        val hasUpd: Boolean
+    )
+
+    /** 一次追加的完整结果：末长、每帧描述、追加后的消息总数、是否含 `trunc`。 */
+    data class AppendResult(
+        val fileLen: Long,
+        val frames: List<AppendedFrame>,
+        val totalMessages: Int,
+        val hasTrunc: Boolean
+    )
+
+    /**
+     * 落盘用的消息快照：剔除尾部「还没填字的 assistant 占位」。
+     *
+     * 循环会先 append 一条空 assistant 再流式填字；这条在崩溃后没有任何内容，写进去只会
+     * 让重载后的界面多一个空气泡。有 tool_calls 的 assistant 不能剔（「已派发」的证据）；
+     * 只有思考没有正文的半条同样剔除——重启后重放半条 thinking 既无意义也容易被服务端拒。
+     *
+     * 聊天与定时任务共用这一条口径，避免两条入口对「什么算可落盘」各说各话。
+     */
+    fun durableMessages(list: List<ChatMessage>): List<ChatMessage> {
+        var end = list.size
+        while (end > 0) {
+            val message = list[end - 1]
+            if (message.role == "assistant" && message.content.isBlank() && message.toolCalls.isEmpty()) {
+                end--
+            } else {
+                break
+            }
+        }
+        return if (end == list.size) list.toList() else list.subList(0, end).toList()
+    }
+
+    /**
      * 一份事件流的折叠结果（内存态）。
      *
      * [fields] 是会话字段的 JSON（**不含** messages 数组）；[messages] 是事件里逐条追加的消息 JSON，
@@ -107,11 +156,15 @@ object SessionLog {
      *   （`save` 不允许截断，收到比磁盘短的列表记「忽略疑似过期快照」并返回 null）；
      * - 长度相同但内容不同（原地变化，如用量回填）逐条写 `msg.upd`；
      * - 目标更长时尾部逐条写 `msg`。
+     *
+     * [mnoBase] 是 [disk]/[target] 首条消息的绝对序号：窗口写盘时传窗口起点，事件里的
+     * `mno` 与 `trunc.keep` 都按绝对序号写。全量写盘传 0（默认）。
      */
     fun diffEvents(
         disk: List<ChatMessage>,
         target: List<ChatMessage>,
-        allowTruncate: Boolean
+        allowTruncate: Boolean,
+        mnoBase: Int = 0
     ): List<JSONObject>? {
         var l = 0
         while (l < target.size && l < disk.size && sameOnDisk(target[l], disk[l])) l++
@@ -120,18 +173,18 @@ object SessionLog {
         // 只有磁盘比目标长才需要截断；等长原地变化（用量回填）走 msg.upd，不算截断
         val truncating = disk.size > target.size
         if (truncating && !allowTruncate) return null
-        if (truncating) events.add(truncEvent(0, at, l))
+        if (truncating) events.add(truncEvent(0, at, mnoBase + l))
         // 原地变化：未截断的公共区间里下标 i 内容不同——整条替换
         val inPlaceEnd = if (truncating) l else minOf(disk.size, target.size)
         for (i in l until inPlaceEnd) {
             if (!sameOnDisk(target[i], disk[i])) {
-                events.add(updEvent(0, at, i, SessionStore.messageToJson(target[i])))
+                events.add(updEvent(0, at, mnoBase + i, SessionStore.messageToJson(target[i])))
             }
         }
         // 新增消息
         val diskEnd = if (truncating) l else disk.size
         for (i in diskEnd until target.size) {
-            events.add(msgEvent(0, at, i, SessionStore.messageToJson(target[i])))
+            events.add(msgEvent(0, at, mnoBase + i, SessionStore.messageToJson(target[i])))
         }
         return events
     }
@@ -330,11 +383,14 @@ object SessionLog {
     /**
      * 把一批事件追加到文件末尾，并同步折进 [fold]（内存与磁盘同源推进）。
      *
-     * 帧边界规则同 [writeFull]；任一帧失败返回 false（调用方作废缓存，下次读盘重新折叠）。
+     * 帧边界规则同 [writeFull]。返回每帧的描述（写透帧索引用）；任一帧失败返回 null
+     * （调用方作废缓存，下次读盘重新折叠）。
      * [events] 里的 seq/mno 允许为占位 0：本函数按 fold 当前状态重编号。
      */
-    fun appendEvents(file: File, fold: Fold, events: List<JSONObject>): Boolean {
-        if (events.isEmpty()) return true
+    fun appendEvents(file: File, fold: Fold, events: List<JSONObject>): AppendResult? {
+        if (events.isEmpty()) {
+            return AppendResult(file.length(), emptyList(), fold.messages.size, false)
+        }
         var seq = fold.seq
         // 空文件的第一个事件不受「seq 从 0 起」约束：fold.seq 为 -1 时从 0 开始
         val lines = ArrayList<String>(events.size)
@@ -344,8 +400,13 @@ object SessionLog {
             lines.add(event.toString())
         }
         file.parentFile?.mkdirs()
+        val frames = ArrayList<AppendedFrame>()
+        // 帧内统计：与 [SessionPaging.countPayload] 同一口径（msg 计数 / 一轮 = countsAsRound 的 user）
+        var count = fold.messages.size
+        var hasAnyTrunc = false
         var offset = 0
         while (offset < lines.size) {
+            val from = offset
             val frame = ArrayList<String>()
             var bytes = 0
             while (offset < lines.size && frame.size < MAX_EVENTS_PER_FRAME) {
@@ -355,8 +416,56 @@ object SessionLog {
                 bytes += line.length + 1
                 offset++
             }
-            val payload = frame.joinToString("\n") + "\n"
-            if (!ZstdFrames.appendFrame(file, payload.toByteArray(Charsets.UTF_8))) return false
+            val payload = (frame.joinToString("\n") + "\n").toByteArray(Charsets.UTF_8)
+            val frameAt = file.length()
+            if (!ZstdFrames.appendFrame(file, payload)) return null
+            val frameEnd = file.length()
+            var msgs = 0
+            var users = 0
+            var firstMno = -1
+            var lastMno = -1
+            var hasTrunc = false
+            var hasUpd = false
+            for (i in from until offset) {
+                val event = events[i]
+                when (event.optString("t", "")) {
+                    TYPE_MSG -> {
+                        val mno = event.optInt("mno", -1)
+                        if (mno < 0) continue
+                        msgs++
+                        count++
+                        if (firstMno < 0) firstMno = mno
+                        lastMno = mno
+                        val message = event.optJSONObject("m")
+                        if (message != null && message.optString("role", "") == "user") {
+                            val programmatic = message.optBoolean("programmatic", false)
+                            if (!programmatic || message.optString("origin", "") == ORIGIN_SCHEDULE) users++
+                        }
+                    }
+
+                    TYPE_MSG_UPD -> hasUpd = true
+                    TYPE_TRUNC -> {
+                        hasTrunc = true
+                        hasAnyTrunc = true
+                        count = event.optInt("keep", count)
+                    }
+                }
+            }
+            frames.add(
+                AppendedFrame(
+                    offset = frameAt,
+                    compressedLen = (frameEnd - frameAt - ZstdFrames.HEADER_BYTES).toInt(),
+                    rawLen = payload.size,
+                    lines = frame.size,
+                    msgs = msgs,
+                    users = users,
+                    msgsAfter = count,
+                    firstMno = firstMno,
+                    lastMno = lastMno,
+                    hasTrunc = hasTrunc,
+                    hasUpd = hasUpd
+                )
+            )
         }
         // 全部帧落盘成功后才折进内存：失败时调用方作废缓存，下次从磁盘重新折叠。
         // 折叠在副本上进行、最后整体替换引用（copy-on-write）：已交给读侧的旧列表不会再被改写，
@@ -421,7 +530,7 @@ object SessionLog {
         nextFields?.let { fold.fields = it }
         nextMessages?.let { fold.messages = it }
         nextChatMessages?.let { fold.chatMessages = it }
-        return true
+        return AppendResult(file.length(), frames, count, hasAnyTrunc)
     }
 
     // ---- 迁移（D1.4）----

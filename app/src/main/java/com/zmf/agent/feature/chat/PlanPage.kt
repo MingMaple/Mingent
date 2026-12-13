@@ -29,6 +29,9 @@ import com.zmf.agent.core.store.PlanDoc
 import com.zmf.agent.core.store.PlanStore
 import com.zmf.agent.uikit.common.blockTapsOnly
 import com.zmf.agent.uikit.common.saltRowClickable
+import com.zmf.agent.uikit.common.stableStatusBarPadding
+import com.zmf.agent.uikit.glass.GlassScaffold
+import com.zmf.agent.uikit.glass.LocalGlassContentTopInset
 import com.zmf.agent.uikit.theme.UiColors
 
 /**
@@ -68,143 +71,166 @@ fun PlanPage(
             modifier = Modifier
                 .fillMaxSize()
         ) {
-            // 顶栏一行：返回、计划标签条。选中计划即当前页面标题，不再单起「计划」标题行
-            // 计划条：横滑、选中项自动进入视野、滑至尽头的余量就地消耗；与浏览页网页条共用（TabStrip）
-            TabHeaderRow(
-                items = plans.map { plan ->
-                    TabStripItem(
-                        key = plan.id,
-                        label = plan.title.ifBlank { "未命名计划" },
-                        // 已消费的计划条目同样淡化：与详情页中变灰的按钮含义相同
-                        muted = !plan.actionable
+            // 与设置页同一套骨架：顶栏（返回 + 计划标签条）画在玻璃带上、自带状态栏留白，
+            // 正文铺满整页从带下穿过。底部按钮行留在骨架之外，不随滚动与玻璃带走。
+            GlassScaffold(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                header = {
+                    Column(modifier = Modifier.stableStatusBarPadding()) {
+                        // 顶栏一行：返回、计划标签条。选中计划即当前页面标题，不再单起「计划」标题行
+                        // 计划条：横滑、选中项自动进入视野、滑至尽头的余量就地消耗；与浏览页网页条共用（TabStrip）
+                        TabHeaderRow(
+                            items = plans.map { plan ->
+                                TabStripItem(
+                                    key = plan.id,
+                                    label = plan.title.ifBlank { "未命名计划" },
+                                    // 已消费的计划条目同样淡化：与详情页中变灰的按钮含义相同
+                                    muted = !plan.actionable
+                                )
+                            },
+                            selectedKey = current?.id,
+                            onSelect = onSelect,
+                            onClose = onDelete,
+                            onBack = onBack
+                        )
+                    }
+                }
+            ) {
+                if (plans.isEmpty()) {
+                    // 无计划时无动作可执行：底部两个按钮整块不显示，仅保留返回（父会话此时自行返回主页）
+                    Text(
+                        text = "还没有计划",
+                        modifier = Modifier.padding(
+                            start = 20.dp,
+                            end = 20.dp,
+                            top = LocalGlassContentTopInset.current + 10.dp,
+                            bottom = 10.dp
+                        ),
+                        fontSize = 14.sp,
+                        color = UiColors.subText
                     )
-                },
-                selectedKey = current?.id,
-                onSelect = onSelect,
-                onClose = onDelete,
-                onBack = onBack
-            )
-
-            if (plans.isEmpty()) {
-                // 无计划时无动作可执行：底部两个按钮整块不显示，仅保留返回（父会话此时自行返回主页）
-                Text(
-                    text = "还没有计划",
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
-                    fontSize = 14.sp,
-                    color = UiColors.subText
-                )
-            } else {
-                if (current != null) {
-                    // 顶栏压到一行后，正文与标签条之间留一点呼吸位（与预览页的文件头一致）
-                    Spacer(Modifier.height(6.dp))
-                    // 正文交叉淡化：与预览页同一套过渡，切条目时下方不再硬切
-                    //
-                    // 过渡的目标取 id 而不是计划对象本身：计划对象在状态变化（例如「同意执行」后
-                    // 转为不可执行）时会被替换成新实例，若以对象为目标，交叉淡化会同时组合新旧两份，
-                    // 而两者的保存键同为 plan.id，SaveableStateProvider 会直接抛
-                    // 「Key … was used multiple times」把进程带走。
-                    AnimatedContent(
-                        targetState = current.id,
-                        transitionSpec = { tabContentTransform() },
-                        modifier = Modifier.weight(1f).fillMaxWidth(),
-                        label = "plan-body"
-                    ) { planId ->
-                        // 计划刚被删除时本帧没有可画的内容，直接返回，不进入保存态
-                        val plan = plans.firstOrNull { it.id == planId } ?: return@AnimatedContent
-                        // 每份计划的滚动位置各自保存：切回来仍在原处
-                        holder.SaveableStateProvider(planId) {
-                            Column(modifier = Modifier.fillMaxSize()) {
-                                Column(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxWidth()
-                                        .verticalScroll(rememberScrollState())
-                                        .padding(horizontal = 20.dp)
-                                ) {
-                                    Text(
-                                        text = plan.title,
-                                        fontSize = 16.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = onSurface
-                                    )
-                                    Spacer(Modifier.height(10.dp))
-                                    plan.steps.forEachIndexed { index, step ->
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(vertical = 4.dp)
-                                        ) {
+                } else {
+                    if (current != null) {
+                        // 正文交叉淡化：与预览页同一套过渡，切条目时下方不再硬切
+                        //
+                        // 过渡的目标取 id 而不是计划对象本身：计划对象在状态变化（例如「同意执行」后
+                        // 转为不可执行）时会被替换成新实例，若以对象为目标，交叉淡化会同时组合新旧两份，
+                        // 而两者的保存键同为 plan.id，SaveableStateProvider 会直接抛
+                        // 「Key … was used multiple times」把进程带走。
+                        AnimatedContent(
+                            targetState = current.id,
+                            transitionSpec = { tabContentTransform() },
+                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                            label = "plan-body"
+                        ) { planId ->
+                            // 计划刚被删除时本帧没有可画的内容，直接返回，不进入保存态
+                            val plan = plans.firstOrNull { it.id == planId } ?: return@AnimatedContent
+                            // 每份计划的滚动位置各自保存：切回来仍在原处
+                            holder.SaveableStateProvider(planId) {
+                                Column(modifier = Modifier.fillMaxSize()) {
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth()
+                                            .verticalScroll(rememberScrollState())
+                                            // 顶距在滚动容器内侧：正文从带下开始（+6dp 呼吸位，
+                                            // 与预览页的文件头一致），向上滚动时从带下穿过
+                                            .padding(
+                                                start = 20.dp,
+                                                end = 20.dp,
+                                                top = LocalGlassContentTopInset.current + 6.dp
+                                            )
+                                    ) {
+                                        Text(
+                                            text = plan.title,
+                                            fontSize = 16.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = onSurface
+                                        )
+                                        Spacer(Modifier.height(10.dp))
+                                        plan.steps.forEachIndexed { index, step ->
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(vertical = 4.dp)
+                                            ) {
+                                                Text(
+                                                    text = (index + 1).toString(),
+                                                    modifier = Modifier.width(24.dp),
+                                                    fontSize = 14.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = UiColors.subText
+                                                )
+                                                Text(
+                                                    text = step,
+                                                    modifier = Modifier.weight(1f),
+                                                    fontSize = 14.sp,
+                                                    lineHeight = 20.sp,
+                                                    color = onSurface
+                                                )
+                                            }
+                                        }
+                                        if (plan.note.isNotBlank()) {
+                                            Spacer(Modifier.height(10.dp))
                                             Text(
-                                                text = (index + 1).toString(),
-                                                modifier = Modifier.width(24.dp),
-                                                fontSize = 14.sp,
-                                                fontWeight = FontWeight.Medium,
+                                                text = plan.note,
+                                                modifier = Modifier.fillMaxWidth(),
+                                                fontSize = 12.sp,
+                                                lineHeight = 18.sp,
                                                 color = UiColors.subText
                                             )
-                                            Text(
-                                                text = step,
-                                                modifier = Modifier.weight(1f),
-                                                fontSize = 14.sp,
-                                                lineHeight = 20.sp,
-                                                color = onSurface
-                                            )
                                         }
+                                        Spacer(Modifier.height(16.dp))
                                     }
-                                    if (plan.note.isNotBlank()) {
-                                        Spacer(Modifier.height(10.dp))
+
+                                    // 按钮变灰时说明原因：仅置灰而不说明，易被误认为故障
+                                    val hint = statusHint(plan.status)
+                                    if (hint.isNotEmpty()) {
                                         Text(
-                                            text = plan.note,
-                                            modifier = Modifier.fillMaxWidth(),
+                                            text = hint,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 20.dp, vertical = 2.dp),
                                             fontSize = 12.sp,
-                                            lineHeight = 18.sp,
+                                            lineHeight = 17.sp,
                                             color = UiColors.subText
                                         )
                                     }
-                                    Spacer(Modifier.height(16.dp))
-                                }
-
-                                // 按钮变灰时说明原因：仅置灰而不说明，易被误认为故障
-                                val hint = statusHint(plan.status)
-                                if (hint.isNotEmpty()) {
-                                    Text(
-                                        text = hint,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 20.dp, vertical = 2.dp),
-                                        fontSize = 12.sp,
-                                        lineHeight = 17.sp,
-                                        color = UiColors.subText
-                                    )
                                 }
                             }
                         }
                     }
+                }
+            }
 
-                    // 底部固定：步骤再长也不会将按钮推出屏幕；导航栏 padding 保留在此，滚动区不占用
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .navigationBarsPadding()
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        // 仅「刚提交且未处理」的计划可点击：已执行、已点继续修改或被后续对话废弃
-                        // 的计划一律置灰（已废弃计划仍可点则模型会直接开始执行）
-                        PlanButton(
-                            text = "继续修改",
-                            primary = false,
-                            enabled = current.actionable,
-                            modifier = Modifier.weight(1f),
-                            onClick = { onContinueEdit(current.id) }
-                        )
-                        PlanButton(
-                            text = "同意执行",
-                            primary = true,
-                            enabled = current.actionable,
-                            modifier = Modifier.weight(1f),
-                            onClick = { onApprove(current.id) }
-                        )
-                    }
+            // 底部固定：步骤再长也不会将按钮推出屏幕；导航栏 padding 保留在此，滚动区不占用。
+            // 在玻璃骨架之外：按钮既不被滚动带走，也不会被玻璃面重放。
+            if (current != null && plans.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    // 仅「刚提交且未处理」的计划可点击：已执行、已点继续修改或被后续对话废弃
+                    // 的计划一律置灰（已废弃计划仍可点则模型会直接开始执行）
+                    PlanButton(
+                        text = "继续修改",
+                        primary = false,
+                        enabled = current.actionable,
+                        modifier = Modifier.weight(1f),
+                        onClick = { onContinueEdit(current.id) }
+                    )
+                    PlanButton(
+                        text = "同意执行",
+                        primary = true,
+                        enabled = current.actionable,
+                        modifier = Modifier.weight(1f),
+                        onClick = { onApprove(current.id) }
+                    )
                 }
             }
         }

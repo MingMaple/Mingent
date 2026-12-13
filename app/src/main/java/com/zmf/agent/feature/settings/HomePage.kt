@@ -4,17 +4,12 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -30,11 +25,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zmf.agent.uikit.common.saltCardRow
 import com.zmf.agent.uikit.common.blockTapsOnly
-import com.zmf.agent.uikit.common.saltRowClickable
-import com.zmf.agent.uikit.common.stableStatusBarPadding
+import com.zmf.agent.uikit.components.salt.SaltCardColumn
+import com.zmf.agent.uikit.components.salt.SaltChevronRightIcon
+import com.zmf.agent.uikit.components.salt.SettingsTitleBar
 import com.zmf.agent.uikit.icons.DshIcons
 import com.zmf.agent.capability.tools.HighRiskGate
 import com.zmf.agent.uikit.theme.Palette
+import com.zmf.agent.uikit.glass.GlassScaffold
+import com.zmf.agent.uikit.glass.GlassScrollColumn
 
 /**
  * 设置首页：入口分为三张卡，按「日常是否改动」分组，避免多一层分类跳转。
@@ -61,36 +59,13 @@ fun SettingsHomePage(
     // 自检结果只保存在进程内，进入首页读取一次即可；重启后会重新自检
     val deletionDisabled = remember { HighRiskGate.deletionDisabled() }
 
-    Surface(
-        // 铺满且不透明；最外层拦截点击，避免穿透到下层页面
-        modifier = Modifier
-            .fillMaxSize()
-            .blockTapsOnly(),
-        color = MaterialTheme.colorScheme.background
+    GlassScaffold(
+        modifier = Modifier.blockTapsOnly(),
+        header = {
+            SettingsTitleBar(title = "设置", onBack = onBack)
+        }
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .stableStatusBarPadding()
-                .navigationBarsPadding()
-                .verticalScroll(rememberScrollState())
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "←",
-                    modifier = Modifier
-                        .saltRowClickable(RoundedCornerShape(50)) { onBack() }
-                        .padding(horizontal = 12.dp, vertical = 14.dp),
-                    fontSize = 20.sp,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-                Text(
-                    text = "设置",
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-            }
+        GlassScrollColumn {
             Spacer(Modifier.height(6.dp))
             Column(
                 modifier = Modifier
@@ -131,20 +106,14 @@ fun SettingsHomePage(
                 }
                 HomeCard {
                     HomeNavRow(icon = DshIcons.Gear, title = "通用设置", onClick = onGeneral)
-                    HomeDivider()
                     HomeNavRow(icon = DshIcons.Package, title = "包管理", onClick = onPackage)
-                    HomeDivider()
                     HomeNavRow(icon = DshIcons.Database, title = "数据", onClick = onData)
                 }
                 HomeCard {
                     HomeNavRow(icon = DshIcons.Chip, title = "模型", onClick = onModel)
-                    HomeDivider()
                     HomeNavRow(icon = DshIcons.Eye, title = "上下文洞察", onClick = onContextInsight)
-                    HomeDivider()
                     HomeNavRow(icon = DshIcons.Sliders, title = "上下文配置", onClick = onContextConfig)
-                    HomeDivider()
                     HomeNavRow(icon = DshIcons.Bookmark, title = "长期记忆", onClick = onMemory)
-                    HomeDivider()
                     // 朗读与模型、上下文同属「AI 底层」一档：都是让模型产出被听 / 被读的方式
                     HomeNavRow(icon = DshIcons.Speaker, title = "语音朗读", onClick = onTts)
                 }
@@ -159,24 +128,11 @@ fun SettingsHomePage(
 
 @Composable
 private fun HomeCard(content: @Composable () -> Unit) {
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surface,
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-    ) {
-        Column(modifier = Modifier) {
-            content()
-        }
+    // SaltUI RoundedColumn 端口包装（批次 1）：形状走 SaltTheme.shapes.medium（16dp，与旧版一致），
+    // 底色仍取 MaterialTheme.colorScheme.surface，仅多一道 hairline 描边（见端口层说明）
+    SaltCardColumn(color = MaterialTheme.colorScheme.surface) {
+        content()
     }
-}
-
-@Composable
-private fun HomeDivider() {
-    HorizontalDivider(
-        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
-    )
 }
 
 /** 设置首页列表行的固定高度：14sp 基准下为 52dp，字号变化不再改变行高。 */
@@ -212,11 +168,14 @@ private fun HomeNavRow(
             fontSize = 15.sp,
             color = onSurface
         )
-        Text(
-            text = "›",
-            modifier = Modifier.padding(start = 6.dp),
-            fontSize = 16.sp,
-            color = onSurface.copy(alpha = 0.35f)
+        // 跳页指示（批次 1）：文字「›」换 SaltUI ChevronRight 字形，基线对齐问题随之消除
+        Icon(
+            imageVector = SaltChevronRightIcon,
+            contentDescription = null,
+            modifier = Modifier
+                .padding(start = 6.dp)
+                .size(16.dp),
+            tint = onSurface.copy(alpha = 0.35f)
         )
     }
 }

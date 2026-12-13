@@ -532,9 +532,18 @@ class AgentLoop(
          */
         ttsNoticeOnUserText: String? = null,
         /** 与 [ttsNoticeOnUserText] 配套的口径种类（`speak` / `plain`），供状态表校验。 */
-        ttsNoticeKindOnUserText: String = ""
+        ttsNoticeKindOnUserText: String = "",
+        /**
+         * 已由调用方落盘的提问消息：非 null 时直接接进本轮开头，不再按 [userText] 自造一条。
+         *
+         * 定时任务用它在「提问先落盘、再执行」之后把**同一条对象**交给循环：自造副本的
+         * `createdAt` 与盘上那条不同，后台检查点的差分会把同一句提问当成新消息重复追加。
+         */
+        opener: ChatMessage? = null
     ): Int {
-        if (userText != null) {
+        if (opener != null) {
+            messages.add(opener)
+        } else if (userText != null) {
             messages.add(
                 ChatMessage(
                     role = "user",

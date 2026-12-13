@@ -31,6 +31,8 @@ android {
     // namespace 故意不跟着 applicationId 改：包名保持 com.zmf.agent，避免动全部 Kotlin 包名
     namespace = "com.zmf.agent"
     compileSdk = 37
+    // SaltUI 3.1.0 要求 compileSDK 37.1（Android 37 次版本 1）；平台包目录为 platforms\android-37.1
+    compileSdkMinor = 1
 
     defaultConfig {
         applicationId = "io.github.mingmaple.mingent"
@@ -40,7 +42,7 @@ android {
         targetSdk = 28
         // 版本规则（2026-10-26 定）：首位/中位由用户定（助手可推荐），末位由助手按改动程度自行 +1；
         // 每次打包 versionCode 必须 +1（跨 versionName 也不重置），否则系统会拒绝以低版本覆盖安装
-        versionCode = 466
+        versionCode = 587
         versionName = "1.3.10"
     }
 

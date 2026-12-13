@@ -11,13 +11,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -29,14 +27,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zmf.agent.core.store.ChatSession
 import com.zmf.agent.core.store.SessionStore
 import com.zmf.agent.core.store.WorkSpace
-import com.zmf.agent.uikit.common.stableStatusBarPadding
+import com.zmf.agent.uikit.components.salt.SettingsTitleBar
 import com.zmf.agent.uikit.layout.LocalUiWindow
 import com.zmf.agent.uikit.common.SaltConfirmDialog
 import com.zmf.agent.uikit.common.blockTapsOnly
@@ -44,6 +41,8 @@ import com.zmf.agent.uikit.common.saltRowClickable
 import com.zmf.agent.uikit.icons.DshIcons
 import com.zmf.agent.uikit.theme.Palette
 import java.util.Locale
+import com.zmf.agent.uikit.glass.GlassScaffold
+import com.zmf.agent.uikit.glass.LocalGlassContentTopInset
 
 /** 分组表的键：null（未分类）用空串占位，工作区 id 不会是空串。 */
 private const val NO_WORKSPACE_KEY = ""
@@ -81,49 +80,34 @@ fun ArchivePage(
         list.filter { it.second.isNotEmpty() }
     }
 
-    Surface(
-        // 铺满且不透明；最外层拦截点击，避免穿透到下层聊天界面
-        modifier = Modifier
-            .fillMaxSize()
-            .blockTapsOnly(),
-        color = MaterialTheme.colorScheme.background
+    GlassScaffold(
+        modifier = Modifier.blockTapsOnly(),
+        header = {
+            SettingsTitleBar(title = "已归档会话", onBack = onBack)
+        }
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .stableStatusBarPadding()
-                .navigationBarsPadding()
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "←",
-                    modifier = Modifier
-                        .saltRowClickable(RoundedCornerShape(50)) { onBack() }
-                        .padding(horizontal = 12.dp, vertical = 14.dp),
-                    fontSize = 20.sp,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-                Text(
-                    text = "已归档会话",
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-            }
+        Column(Modifier.fillMaxSize()) {
 
             if (groups.isEmpty()) {
                 ArchiveEmptyState(Modifier.weight(1f))
             } else {
-                Text(
-                    text = "共 " + archived.size + " 个会话 · 分属 " + groups.size + " 个分组",
-                    modifier = Modifier.padding(start = pad, end = pad, bottom = 4.dp),
-                    fontSize = 12.sp,
-                    color = onSurface.copy(alpha = 0.45f)
-                )
                 LazyColumn(
                     modifier = Modifier.fillMaxWidth().weight(1f),
-                    contentPadding = PaddingValues(bottom = 12.dp)
+                    // 上内距让过玻璃带：统计行从带下开始，向上滚动时从带下穿过
+                    contentPadding = PaddingValues(
+                        top = LocalGlassContentTopInset.current,
+                        bottom = 12.dp
+                    )
                 ) {
+                    // 统计行改为列表首项：钉在带下就永远进不了带区，玻璃带只剩纯背景
+                    item(key = "summary") {
+                        Text(
+                            text = "共 " + archived.size + " 个会话 · 分属 " + groups.size + " 个分组",
+                            modifier = Modifier.padding(start = pad, end = pad, bottom = 4.dp),
+                            fontSize = 12.sp,
+                            color = onSurface.copy(alpha = 0.45f)
+                        )
+                    }
                     groups.forEach { (space, sessions) ->
                         val groupId = space?.id ?: NO_WORKSPACE_KEY
                         item(key = "header-" + groupId) {
@@ -156,13 +140,12 @@ fun ArchivePage(
                                 color = MaterialTheme.colorScheme.surface
                             ) {
                                 Column {
-                                    sessions.forEachIndexed { index, session ->
+                                    sessions.forEach { session ->
                                         ArchiveRow(
                                             session = session,
                                             onRestore = { onRestore(session.id) },
                                             onDelete = { pendingDelete = session }
                                         )
-                                        if (index != sessions.lastIndex) HorizontalDivider()
                                     }
                                 }
                             }

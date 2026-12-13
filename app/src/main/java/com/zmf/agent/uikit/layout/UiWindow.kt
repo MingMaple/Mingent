@@ -16,9 +16,22 @@ enum class UiWidthClass { Compact, Medium, Expanded }
 /** 窗口高度档位：横屏手机常见 Compact（<480dp）。 */
 enum class UiHeightClass { Compact, Medium, Expanded }
 
-private val DRAWER_MIN = 260.dp
-private val DRAWER_MAX = 304.dp
-private val DRAWER_PERMANENT = 280.dp
+/**
+ * 抽屉宽度三档（第三十四批收窄）。
+ *
+ * 取值依据：M1 导航抽屉在手机上上限 280dp、平板 320dp；M3 标准／模态抽屉 360dp（面向 ≥600dp 窗口）；
+ * Flutter 默认 304dp，业界常见 250～304dp。本项目窗口基准为 360dp，按 0.66 比例得 238dp，
+ * 落在上述区间偏紧的一侧：既不再占满窗口四分之三，也留出足够的工作区名与会话名。
+ * 内部横向内距同步压紧（见 `AppDrawer` 的 `SESSION_INSET` 与抽屉体 padding），
+ * 使名称可显示宽度只让出几 dp。
+ *
+ * 常驻式取 244dp：横屏宽窗口下抽屉不遮罩，聊天区看得见，因此比覆盖式略宽，
+ * 但仍比改前的 264dp 窄 20dp。
+ */
+private val DRAWER_MIN = 216.dp
+private val DRAWER_MAX = 268.dp
+private val DRAWER_PERMANENT = 244.dp
+private const val DRAWER_COVER_RATIO = 0.66f
 private val PAGE_COLUMN_MAX = 640.dp
 private val CHAT_COLUMN_MAX = 720.dp
 
@@ -58,12 +71,12 @@ data class UiWindow(
     /** 横屏宽窗口：抽屉常驻，不再覆盖页面。 */
     val permanentDrawer: Boolean get() = isLandscape && widthDp >= 720.dp
 
-    /** 抽屉宽度：覆盖式按窗口比例收敛，常驻式固定 280dp。 */
+    /** 抽屉宽度：覆盖式按窗口比例收敛，常驻式固定 244dp。 */
     val drawerWidth: Dp get() = if (permanentDrawer) DRAWER_PERMANENT else drawerWidthCover
 
-    /** 覆盖式抽屉宽度：320dp 窗口为 260dp，393dp 及以上回到现行的 304dp。 */
+    /** 覆盖式抽屉宽度：320dp 窗口为 216dp，360dp 窗口为 238dp，393dp 及以上收到 268dp 上限。 */
     val drawerWidthCover: Dp
-        get() = (widthDp.value * 0.78f).dp.coerceIn(DRAWER_MIN, DRAWER_MAX)
+        get() = (widthDp.value * DRAWER_COVER_RATIO).dp.coerceIn(DRAWER_MIN, DRAWER_MAX)
 
     /** 扣掉常驻抽屉后的内容宽度。 */
     val contentWidth: Dp get() = (widthDp - DRAWER_PERMANENT).coerceAtLeast(0.dp)
@@ -84,13 +97,25 @@ data class UiWindow(
     /** 横屏高度紧张：顶栏与输入区收紧纵向内距。 */
     val compactChrome: Boolean get() = heightClass == UiHeightClass.Compact
 
-    /** 用户气泡上限：保持 340dp，但在窄内容区自动退让，避免贴边。 */
+    /**
+     * 用户气泡上限：竖屏仍是「面板宽 − 48dp」（360dp 窗口为 312dp，与改前一致），
+     * 横屏随面板一起放宽，最多 520dp。
+     *
+     * 第三十四批前这里是 340dp 硬上限：横屏下聊天列有 500dp 以上，气泡却停在 340dp，
+     * 右侧整片留白。上限改为「随面板伸缩 + 绝对上限」后，竖屏观感不变、横屏不再空。
+     * 气泡自身改为贴合内容宽度（见 `MarkdownText` 的折叠布局），短句不会撑满整列。
+     */
     val userBubbleMaxWidth: Dp
-        get() = (paneWidthDp - 48.dp).coerceIn(200.dp, 340.dp)
+        get() = (paneWidthDp - 48.dp).coerceIn(200.dp, 520.dp)
 
-    /** 助手气泡上限：保持 350dp，窄内容区同样退让。 */
+    /**
+     * 助手气泡上限：比用户气泡再宽一档，横屏最多 620dp（约 41 个汉字一行）。
+     *
+     * 助手回复常含代码块与表格，宽一档能让代码少横滑；620dp 是通读长文的上限，
+     * 再宽行长就超出可读范围。
+     */
     val assistantBubbleMaxWidth: Dp
-        get() = (paneWidthDp - 48.dp).coerceIn(200.dp, 350.dp)
+        get() = (paneWidthDp - 48.dp).coerceIn(200.dp, 620.dp)
 
     /** 弹窗最大宽度：宽屏不再按窗口比例铺开。 */
     val dialogMaxWidth: Dp get() = 560.dp

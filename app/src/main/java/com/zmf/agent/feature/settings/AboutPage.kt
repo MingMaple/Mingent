@@ -11,13 +11,11 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -34,12 +32,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zmf.agent.uikit.common.blockTapsOnly
 import com.zmf.agent.uikit.common.saltCardRow
-import com.zmf.agent.uikit.common.saltRowClickable
-import com.zmf.agent.uikit.common.stableStatusBarPadding
+import com.zmf.agent.uikit.components.salt.SettingsTitleBar
 import com.zmf.agent.uikit.icons.BugGlyph
 import com.zmf.agent.uikit.icons.CodeGlyph
 import com.zmf.agent.uikit.icons.DocGlyph
 import com.zmf.agent.uikit.icons.TagGlyph
+import com.zmf.agent.uikit.glass.GlassScaffold
+import com.zmf.agent.uikit.glass.LocalGlassContentTopInset
 
 /** 开源与致谢中使用的地址统一集中在此，便于集中维护。 */
 private object AboutLinks {
@@ -89,39 +88,20 @@ fun AboutPage(onBack: () -> Unit) {
     val versionCode = info?.versionCode ?: 0
     val onSurface = MaterialTheme.colorScheme.onSurface
 
-    Surface(
-        modifier = Modifier
-            .fillMaxSize()
-            .blockTapsOnly(),
-        color = MaterialTheme.colorScheme.background
+    GlassScaffold(
+        modifier = Modifier.blockTapsOnly(),
+        header = {
+            SettingsTitleBar(title = "关于", onBack = onBack)
+        }
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .stableStatusBarPadding()
-                .navigationBarsPadding()
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "←",
-                    modifier = Modifier
-                        .saltRowClickable(RoundedCornerShape(50)) { onBack() }
-                        .padding(horizontal = 12.dp, vertical = 14.dp),
-                    fontSize = 20.sp,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-                Text(
-                    text = "关于",
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-            }
+        Column(Modifier.fillMaxSize()) {
             Column(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
+                    // 顶距放在滚动容器内侧：内容从带下开始，向上滚动时从带下穿过
+                    .padding(top = LocalGlassContentTopInset.current)
             ) {
                 Column(
                     modifier = Modifier
@@ -141,19 +121,16 @@ fun AboutPage(onBack: () -> Unit) {
                             desc = "在 GitHub 查看全部源码",
                             glyph = { tint -> CodeGlyph(tint, 20.dp) }
                         ) { openLink(context, AboutLinks.REPO) }
-                        AboutDivider()
                         AboutLinkRow(
                             label = "问题反馈",
                             desc = "报告问题或提出建议",
                             glyph = { tint -> BugGlyph(tint, 20.dp) }
                         ) { openLink(context, AboutLinks.ISSUES) }
-                        AboutDivider()
                         AboutLinkRow(
                             label = "发布版本",
                             desc = "查看历史版本与更新",
                             glyph = { tint -> TagGlyph(tint, 20.dp) }
                         ) { openLink(context, AboutLinks.RELEASES) }
-                        AboutDivider()
                         AboutLinkRow(
                             label = "第三方声明",
                             desc = "查看第三方依赖与协议",
@@ -171,8 +148,7 @@ fun AboutPage(onBack: () -> Unit) {
                             lineHeight = 18.sp,
                             color = onSurface.copy(alpha = 0.45f)
                         )
-                        OPEN_SOURCE_ITEMS.forEachIndexed { index, item ->
-                            if (index > 0) AboutDivider()
+                        OPEN_SOURCE_ITEMS.forEach { item ->
                             AboutLicenseRow(item.name, item.license) { openLink(context, item.url) }
                         }
                     }
@@ -283,13 +259,6 @@ private fun AboutCard(title: String, content: @Composable () -> Unit) {
             content()
         }
     }
-}
-
-@Composable
-private fun AboutDivider() {
-    HorizontalDivider(
-        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.06f)
-    )
 }
 
 /**

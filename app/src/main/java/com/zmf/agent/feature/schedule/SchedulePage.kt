@@ -53,6 +53,9 @@ import com.zmf.agent.uikit.common.blockTapsOnly
 import com.zmf.agent.uikit.common.saltRowClickable
 import com.zmf.agent.uikit.common.stableStatusBarPadding
 import com.zmf.agent.uikit.components.salt.SaltSwitch
+import com.zmf.agent.uikit.glass.GlassScaffold
+import com.zmf.agent.uikit.glass.LocalGlassContentTopInset
+import com.zmf.agent.uikit.components.salt.SettingsTitleBar
 import com.zmf.agent.uikit.theme.Palette
 import com.zmf.agent.uikit.theme.UiColors
 import kotlinx.coroutines.Dispatchers
@@ -115,36 +118,19 @@ fun SchedulePage(onBack: () -> Unit) {
         }
     }
 
-    Surface(
+    GlassScaffold(
         // 页面铺满且不透明；最外层拦截点击，避免穿透到下层聊天界面
-        modifier = Modifier
-            .fillMaxSize()
-            .blockTapsOnly(),
-        color = MaterialTheme.colorScheme.background
+        modifier = Modifier.blockTapsOnly(),
+        header = { SettingsTitleBar(title = "定时任务", onBack = onBack) }
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .stableStatusBarPadding()
                 .navigationBarsPadding()
                 .verticalScroll(rememberScrollState())
+                // 顶距放在滚动容器内侧：内容从带下开始，向上滚动时从带下穿过
+                .padding(top = LocalGlassContentTopInset.current)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "←",
-                    modifier = Modifier
-                        .saltRowClickable(RoundedCornerShape(50)) { onBack() }
-                        .padding(horizontal = 12.dp, vertical = 14.dp),
-                    fontSize = 20.sp,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-                Text(
-                    text = "定时任务",
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-            }
 
             if (tasksLoaded && tasks.isEmpty()) {
                 Text(
