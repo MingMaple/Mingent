@@ -2,6 +2,7 @@ package com.zmf.agent.capability.tools
 
 import com.zmf.agent.infra.llm.ToolSpec
 import com.zmf.agent.core.log.FileLog
+import com.zmf.agent.core.log.Lvl
 import com.zmf.agent.core.model.PermissionLevel
 import com.zmf.agent.core.model.ToolCall
 import com.zmf.agent.capability.tools.plugin.ToolPlugin
@@ -58,7 +59,12 @@ class ToolRegistry(initial: List<Tool> = defaultTools()) {
             specSnapshot = buildSpecs(snapshot)
         }
         if (initial.isNotEmpty()) {
-            FileLog.log(TAG, "内置工具 " + initial.size + " 个：" + initial.joinToString(", ") { it.name })
+            // 每次回合体新建 Registry 都会重打一行、内容逐字相同（实测样本中单文件重复 20 次、
+            // 16.7KB，是级别门控后的头号重复源）；「下发了哪些工具」的取证由 AgentLoop 每轮的
+            // 「本轮工具表」一行承担（裁定 A），本行降为 DEBUG。
+            FileLog.log(Lvl.DEBUG, TAG) {
+                "内置工具 " + initial.size + " 个：" + initial.joinToString(", ") { it.name }
+            }
         }
     }
 

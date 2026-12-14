@@ -1,10 +1,10 @@
 package com.zmf.agent.uikit.components.salt
 
-import androidx.compose.animation.core.animate
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -14,15 +14,17 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import com.zmf.agent.uikit.gesture.LocalSwipeArbiter
 import com.zmf.agent.uikit.gesture.SwipeBinder
 import com.zmf.agent.uikit.gesture.SwipeSpec
 import com.zmf.agent.uikit.gesture.SwipeTuning
 import com.zmf.agent.uikit.gesture.XOwner
 import com.zmf.agent.uikit.gesture.swipeArbiter
-import com.zmf.agent.uikit.theme.Motion
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 /*
@@ -31,13 +33,15 @@ import kotlin.math.abs
  * 区别在于不展开抽屉，而是整窗换页：内容层左移一个屏宽，面板从右侧等宽补入，接缝同样位于
  * width * progress；无遮罩、无圆角、无阴影、无外边距，两块属于同一平面。
  *
- * 横纵判定同样不在本文件：与抽屉共用 uikit/gesture 的单一仲裁器，本文件只提供落点。
- * 因此「纵向滚动 / 越界期间左滑返回」与抽屉右滑走的是同一段代码、同一张阈值表。
+ * 横纵判定同样不在本文件：全应用唯一一台仲裁器挂在抽屉根节点（SaltDrawer），本页把落点
+ * 经 [com.zmf.agent.uikit.gesture.LocalSwipeArbiter] 上交、由同一台状态机判定（D4 合并仲裁）。
+ * 因此「纵向滚动 / 越界期间左滑返回」与抽屉右滑走的是同一段代码、同一张阈值表；
+ * 「按下不在本页子树内则本页不参与」由 downInside 命中标记保持。
  *
  * 本文件独有的两项约束：
  * - 状态仅「请求目标」、不直接写位移。若由状态直接写入，状态、手指与弹簧三方会同时修改同一值，
  *   导致跟手过程中被状态打断；
- * - 手指按下时先调用 cancelSettle 将 progress 交还手指；抬手时若本次按下并未拖拽，则按当前状态
+ * - 手指按下时先调用 cancel（SettleController）将 progress 交还手指；抬手时若本次按下并未拖拽，则按当前状态
  *   让弹簧补回：既避免「弹簧与手指同时写入」，也不会因点击空白而使正在切换的页面停在中间。
  *
  * 仅在「方向被允许」时跟随的原因：
@@ -48,19 +52,6 @@ import kotlin.math.abs
  * 方向不归本层的位移若不认领，外层抽屉才收得到；只让 pull 返回 false 的实现仍会 engaged 并扣住 x。
  */
 
-/** 吸附协程的唯一槽位（与 SaltDrawer.SettleSlot 同构）。 */
-private class PaneSettleSlot {
-    var job: Job? = null
-    var target = 0f
-
-    // 与 SaltDrawer 一致：通过代次阻止已取消协程在下一帧的写入
-    var epoch = 0
-
-    // 按下瞬间的进度与弹簧状态：用于「本次只是点击」时把让位的弹簧恢复原位
-    var pressStart = 0f
-    var pressWasSettling = false
-}
-
 /**
  * 占满整窗、与正文连体平移的一页。
  *
@@ -70,8 +61,9 @@ private class PaneSettleSlot {
  * - 关闭态只有向左拖能拉开，打开态只有向右拖能收起，松手按速度 / 位置吸附到 0 或 1；
  * - 无遮罩、无圆角、无阴影、无外边距：与抽屉一致为连体结构，而非浮在页面上的卡片。
  *
- * gestureEnabled = false 时本层不挂仲裁器：面板内部存在横向滑动操作（横向列表、图片浏览）
- * 或本页不在最前时，由父会话关闭该选项，开关改由状态驱动，手感仍使用同一弹簧。
+ * gestureEnabled = false 时本页不参与横滑：落点不上交、命中标记也不挂（宿主仲裁器看不到
+ * 本页）；面板内部存在横向滑动操作（横向列表、图片浏览）或本页不在最前时，由父会话关闭
+ * 该选项，开关改由状态驱动，手感仍使用同一弹簧。
  */
 @Composable
 fun SaltFullPane(
@@ -84,7 +76,8 @@ fun SaltFullPane(
     val scope = rememberCoroutineScope()
     var progress by remember { mutableFloatStateOf(if (open) 1f else 0f) }
 
-    val settleSlot = remember { PaneSettleSlot() }
+    // 弹簧写入器（D5：与抽屉共用 SettleController，槽位与时序规则全库一份）
+    val settle = remember { SettleController(scope, { progress }, { progress = it }) }
     val binder = remember { SwipeBinder() }
 
     // 上层每次重组都会提供新的 lambda；经 rememberUpdatedState 保存后，长生命周期对象
@@ -92,50 +85,16 @@ fun SaltFullPane(
     val currentOnOpenChange by rememberUpdatedState(onOpenChange)
     val currentOpen by rememberUpdatedState(open)
 
-    // 与 SaltDrawer 一致：将 progress 从弹簧交还手指
-    fun cancelSettle() {
-        settleSlot.job?.cancel()
-        settleSlot.job = null
-        settleSlot.epoch++
-    }
-
-    // 弹簧的唯一入口（与 SaltDrawer 一致）：同一目标正在吸附时直接复用；
-    // 松手路径与 LaunchedEffect(open) 会先后各请求一次相同 target，取消后重启会清除速度，产生顿挫
-    fun requestSettle(target: Float) {
-        val running = settleSlot.job?.isActive == true
-        if (running) {
-            if (settleSlot.target == target) return
-            settleSlot.job?.cancel()
-        } else if (abs(progress - target) < 0.001f) {
-            // 已贴边时无需再执行弹簧动画
-            progress = target
-            return
-        }
-        settleSlot.target = target
-        val epoch = ++settleSlot.epoch
-        settleSlot.job = scope.launch {
-            animate(progress, target, animationSpec = Motion.spring()) { value, _ ->
-                if (epoch == settleSlot.epoch) {
-                    progress = value
-                }
-            }
-            if (epoch == settleSlot.epoch) {
-                progress = target
-                settleSlot.job = null
-            }
-        }
-    }
-
     // 松手唯一出口（与 SaltDrawer 一致）：状态交由 onOpenChange，同时请求一次吸附，
     // 覆盖「状态未变化、LaunchedEffect 不会重跑」的情况（关闭状态下拉到一半又松回，open 始终为 false）
     fun releaseTo(target: Float) {
         currentOnOpenChange(target == 1f)
-        requestSettle(target)
+        settle.requestSettle(target)
     }
 
     LaunchedEffect(open) {
         // 只请求目标，位移一律由弹簧跑，避免状态和手指并发写 progress
-        requestSettle(if (open) 1f else 0f)
+        settle.requestSettle(if (open) 1f else 0f)
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -166,10 +125,10 @@ fun SaltFullPane(
                 // 于是「会话主页右滑开抽屉」偶尔把主页推成轨迹页（用户点名 bug 之三）。
                 canTake = { dx -> if (dx > 0f) progress > 0f else progress < 1f },
                 xOwner = { XOwner.AUTO },
-                onDown = {
-                    settleSlot.pressStart = progress
-                    settleSlot.pressWasSettling = settleSlot.job?.isActive == true
-                    if (settleSlot.pressWasSettling) cancelSettle()
+                onDown = { _ ->
+                    settle.slot.pressStart = progress
+                    settle.slot.pressWasSettling = settle.slot.job?.isActive == true
+                    if (settle.slot.pressWasSettling) settle.cancel()
                 },
                 onRelease = { velocity ->
                     // 速度符号为屏幕方向（VelocityTracker 原值，px/s）：正 = 手指向右，负 = 手指向左。
@@ -186,19 +145,49 @@ fun SaltFullPane(
                     releaseTo(target)
                 },
                 onIdle = {
-                    if (settleSlot.pressWasSettling &&
-                        abs(progress - settleSlot.pressStart) < SwipeTuning.TAP_PROGRESS_SLOP
+                    if (settle.slot.pressWasSettling &&
+                        abs(progress - settle.slot.pressStart) < SwipeTuning.TAP_PROGRESS_SLOP
                     ) {
-                        requestSettle(if (currentOpen) 1f else 0f)
+                        settle.requestSettle(if (currentOpen) 1f else 0f)
                     }
                 }
             )
         )
 
+        // D4：本页不再自挂仲裁器。落点经 LocalSwipeArbiter 上交最外层（抽屉）的唯一仲裁器，
+        // 由同一台状态机判定；内层优先与「按下不在本页子树内则本页不参与」的行为由
+        // 候选枚举顺序 + downInside 命中标记保持（见 HorizontalSwipe.kt 文件头第 8 条）。
+        // 无宿主（独立使用、外层没有仲裁器）时回退为自挂，行为与旧实现一致——挂载点
+        // 在运行期每棵树仍然恰好一个。
+        val registry = LocalSwipeArbiter.current
+        DisposableEffect(registry, gestureEnabled) {
+            if (registry != null && gestureEnabled) registry.attach(binder)
+            onDispose { if (registry != null) registry.detach(binder) }
+        }
+        val arbiterModifier = when {
+            // 有宿主仲裁器：无论本页是否参与手势，本层都不再自挂（未参与时不上交落点）
+            registry != null -> Modifier
+            gestureEnabled -> Modifier.swipeArbiter(binder)
+            else -> Modifier
+        }
+        // 按下命中标记：只观察按下、不做任何判定与消费。仲裁器的 open（Initial 阶段、
+        // 先于本观察者）清零，本观察者随后置位，仲裁器在 Main 阶段的判定即能看到。
+        val downObserver = if (registry != null && gestureEnabled) {
+            Modifier.pointerInput(binder) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    binder.downInside = true
+                }
+            }
+        } else {
+            Modifier
+        }
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .then(if (gestureEnabled) Modifier.swipeArbiter(binder) else Modifier)
+                .then(downObserver)
+                .then(arbiterModifier)
         ) {
             // 正文层整体左移一个屏宽：位移只改图层，不参与重排
             Box(

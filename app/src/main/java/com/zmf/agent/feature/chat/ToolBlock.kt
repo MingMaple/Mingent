@@ -3,6 +3,9 @@ import com.zmf.agent.capability.tools.toolHeadline
 import com.zmf.agent.uikit.icons.DshIcons
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -28,8 +31,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zmf.agent.uikit.common.BoundedScrollColumn
@@ -37,11 +43,17 @@ import com.zmf.agent.uikit.common.Chevron
 import com.zmf.agent.uikit.common.ChevronKind
 import com.zmf.agent.uikit.common.ChevronSize
 import com.zmf.agent.uikit.common.saltRowClickable
+import com.zmf.agent.uikit.markdown.DiffBlock
+import com.zmf.agent.uikit.markdown.diffStatParts
+import com.zmf.agent.uikit.markdown.diffTotals
+import com.zmf.agent.uikit.markdown.shouldShowDiffStat
 import com.zmf.agent.uikit.theme.Palette
+import com.zmf.agent.uikit.theme.UiColors
 import kotlinx.coroutines.delay
 import com.zmf.agent.uikit.markdown.MarkdownCodeBlock
 import com.zmf.agent.uikit.markdown.copyCode
 import com.zmf.agent.uikit.components.CopyActionButton
+import java.io.File
 
 /* ============================== 文件级 API 说明 ==============================
  *
@@ -80,10 +92,18 @@ import com.zmf.agent.uikit.components.CopyActionButton
  *   TraceLine 的 args / result 以原文传入即可。
  *
  * 四、位置约定
+ *   - 差异区：编辑类工具（write_file / edit_file / apply_patch）展开体首段，统一差异逐行、无行号；
  *   - 参数区：随整卡展开后 240dp 内滚；
  *   - 代码区：等宽 + 行号，默认单行横滑，点「换行」换成完整折行，随整页滚动；
  *   - 输出区：240dp 内滚，滚到边界后继续滑不带动外层页面；
  *   - 复制按钮：标题行右端的图标按钮，常显（见 [CopyActionButton]）。
+ *
+ * 五、编辑类工具的「+N -M」
+ *
+ *   统计数据在渲染层由参数原文现算（[diffTotals]），与 DSH 同构：不新增落盘字段，
+ *   旧会话重进后同样有数。位置在标题行尾部、状态词之前，**折叠与展开都显示**
+ *   （标题行不参与折叠，等价 DSH 的 `keepContentWhenOpen`）；颜色取语义色且只在悬停或展开时上色。
+ *   参数 JSON 未拼完（等价 DSH 的 `preparing`）不显示；失败与中止一律省略。
  * ========================================================================== */
 
 /** 「已复制」提示的停留时间。 */
@@ -135,7 +155,17 @@ fun ToolBlock(
      * 只在标题行的状态词上体现（「已中止」），其余样式与「完成」一致；
      * 轨迹页不传该参数，行为不变。
      */
-    aborted: Boolean = false
+    aborted: Boolean = false,
+    /**
+     * 工作区根：用来判断输出里提到的图片是否真实存在，并据此画缩略图。
+     *
+     * 图片类工具（`read_image`、`screenshot`、`generate_image`）的结果里有路径、没有像素；
+     * 图片必须画在**这张卡内部**（DSH 的 `tool.call.images` 也在工具行内），
+     * 不另起一条消息，也不另起一张卡。null 时不画附件行，行为与旧版一致。
+     */
+    imageRoot: File? = null,
+    /** 点附件缩略图打开查看器（沿用主页同一个查看器）；null 表示不可点。 */
+    onImageClick: ((List<String>, Int) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val onSurface = MaterialTheme.colorScheme.onSurface
@@ -171,9 +201,24 @@ fun ToolBlock(
     // 参数为空（空串 / 空对象）时整块不渲染：避免「参数 + 换行按钮」下仅剩一个空花括号
     val argsBlank = remember(arguments) { toolArgIsBlank(arguments) }
     val codeBody = code?.takeIf { it.isNotBlank() }
+    // 输出里真实存在的图片 → 附件行（缩略图 + 文件名 + 类型/大小/尺寸）。
+    // 判据只看输出里的路径 + 文件是否存在，不按工具名白名单：任何工具的图片结果都会落在卡内。
+    val attachments = remember(output, imageRoot) { toolAttachments(output, imageRoot) }
     val fullText = remember(copyText, toolName, arguments, code, output) {
         copyText ?: buildToolCopyText(toolName, arguments, code, output)
     }
+    // 这次调用改了什么：编辑类工具（write_file / edit_file / apply_patch）按参数原文现算，
+    // 与 DSH 的 `diffCardModel` 同门——不新增落盘字段，旧会话重进后同样有数。
+    // 参数 JSON 还没拼完时返回 null，相当于 DSH 的 `preparing` 阶段不显示统计。
+    val editDiff = remember(toolName, arguments) { editDiffHunks(toolName, arguments) }
+    val diffStat = remember(editDiff) { editDiff?.let { diffTotals(it) } }
+    // 失败（ok=false）与中止一律省略；运行中照常显示。
+    val showDiffStat = shouldShowDiffStat(diffStat, ok, aborted)
+    // 展开体只在没有失败时画：补丁被拒、写入失败时画「打算怎么改」会误导。
+    val showDiffBody = editDiff != null && !aborted && ok != false
+    // 语义色只在悬停标题行（桌面 / DeX 的指针）或展开时上色，其余时刻继承中性色。
+    val headerHover = remember { MutableInteractionSource() }
+    val hovered by headerHover.collectIsHoveredAsState()
 
     Surface(
         color = containerColor,
@@ -192,7 +237,9 @@ fun ToolBlock(
                     }
                     // 固定行高：复制按钮只在展开时出现，行高不能随之变化，否则标题会上下跳
                     .height(ToolHeaderHeight)
-                    .padding(horizontal = 12.dp),
+                    .padding(horizontal = 12.dp)
+                    // 指针悬停只驱动「+N -M」的语义色，不参与点击（点击仍由上面那个修饰符接管）
+                    .hoverable(headerHover),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
@@ -225,6 +272,28 @@ fun ToolBlock(
                             copyCode(context, fullText, "工具调用")
                             copied = true
                         }
+                    )
+                }
+                // 「+N -M」画在标题行尾部：折叠与展开都渲染（对应 DSH 的 keepContentWhenOpen——
+                // 摘要行常驻，统计随之常驻），数值不参与标题的省略，长路径只截标题自身。
+                val totals = diffStat
+                if (showDiffStat && totals != null) {
+                    val parts = diffStatParts(totals.added, totals.removed)
+                    val highlighted = open || hovered
+                    val neutral = onSurface.copy(alpha = 0.55f)
+                    val addColor = if (highlighted) UiColors.success else neutral
+                    val delColor = if (highlighted) MaterialTheme.colorScheme.error else neutral
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = buildAnnotatedString {
+                            withStyle(SpanStyle(color = addColor)) { append(parts.addedText) }
+                            append(" ")
+                            withStyle(SpanStyle(color = delColor)) { append(parts.removedText) }
+                        },
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        softWrap = false
                     )
                 }
                 Spacer(Modifier.width(8.dp))
@@ -264,6 +333,16 @@ fun ToolBlock(
                     )
                 }
             } else {
+            /* -------------------------- 差异区 -------------------------- */
+            // 编辑类工具先给逐行统一差异（DSH 的 DiffBlock 位置：展开体首段），
+            // 参数与输出仍在其后——参数原文是「调用了什么」，差异是「改成了什么」。
+            if (showDiffBody && editDiff != null) {
+                DiffBlock(
+                    hunks = editDiff,
+                    containerColor = bodyBackground,
+                    stateKey = toolName + "|" + arguments.hashCode()
+                )
+            }
             /* -------------------------- 参数区 -------------------------- */
             // 直接展示，无二级「展开 / 收起」：主页仅需「参数 / 结果」两段
             // （简化杂乱内容，仅展示参数 / 结果或代码 / 输出）。参数为空时整块不渲染。
@@ -331,6 +410,17 @@ fun ToolBlock(
                 }
             }
             } // else：参数 / 代码 / 输出三段
+
+            /* -------------------------- 图片附件行 -------------------------- */
+            // 工具结果里的图片：画在本卡内部（与 DSH 的 tool.call.images 同位），
+            // 因此同一条结果在会话里只出现一次、并且就在该工具的输出流内。
+            if (attachments.isNotEmpty()) {
+                ToolAttachmentRow(
+                    attachments = attachments,
+                    root = imageRoot,
+                    onOpen = onImageClick
+                )
+            }
             } // 展开态的内容列
             } // if (open)
         }

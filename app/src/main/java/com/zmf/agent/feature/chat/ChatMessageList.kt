@@ -46,6 +46,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.zmf.agent.capability.runtime.AskBridge
 import com.zmf.agent.capability.tts.TtsRuntime
+import com.zmf.agent.core.log.FileLog
+import com.zmf.agent.core.log.Lvl
 import com.zmf.agent.core.prefs.TtsPrefs
 import com.zmf.agent.capability.tts.TtsSource
 import com.zmf.agent.uikit.layout.LocalUiWindow
@@ -305,13 +307,13 @@ internal fun ColumnScope.ChatMessageList(
                 if (gestureEndAt != 0L) gestureEndAt = 0L
                 if (!scrollingBefore) {
                     scrollingBefore = true
-                    com.zmf.agent.core.log.FileLog.log(
-                        "session",
+                    // 「手势开始/结束」两条保留 INFO（调研 4.5：判「吸底/回位」的唯一证据）
+                    FileLog.log(Lvl.INFO, "session") {
                         "滚动诊断 手势开始：逆向=" + backward +
                             " 首项=" + listState.firstVisibleItemIndex +
                             " 偏移=" + listState.firstVisibleItemScrollOffset +
                             " 手势锁=" + userAwayFromBottom
-                    )
+                    }
                 }
                 return@collect
             }
@@ -320,8 +322,7 @@ internal fun ColumnScope.ChatMessageList(
             val info = listState.layoutInfo
             val last = info.visibleItemsInfo.lastOrNull()
             val tail = info.visibleItemsInfo.lastOrNull { it.index == followIndexState.value }
-            com.zmf.agent.core.log.FileLog.log(
-                "session",
+            FileLog.log(Lvl.INFO, "session") {
                 "滚动诊断 手势结束：逆向=" + backward +
                     " 贴底判断=" + listState.isNearBottom(bottomTolerancePx) +
                     " 首项=" + listState.firstVisibleItemIndex +
@@ -329,7 +330,7 @@ internal fun ColumnScope.ChatMessageList(
                     " 手势锁=" + userAwayFromBottom +
                     " 项下标=" + (last?.index ?: -1) + " 末条距底=" +
                     (tail?.let { it.offset + it.size - info.viewportEndOffset } ?: -1) + "px"
-            )
+            }
         }
     }
 
@@ -360,10 +361,9 @@ internal fun ColumnScope.ChatMessageList(
             } else if (userCount > seenUserMessages) {
                 seenUserMessages = userCount
                 userAwayFromBottom = false
-                com.zmf.agent.core.log.FileLog.log(
-                    "session",
+                FileLog.log(Lvl.DEBUG, "session") {
                     "滚动诊断 发送解除手势锁：user 条数=" + userCount
-                )
+                }
             }
             // 手势锁优先：用户往回翻过就不再跟随，直到他自己滑回末尾。
             if (userAwayFromBottom) return@collectLatest
@@ -373,11 +373,10 @@ internal fun ColumnScope.ChatMessageList(
             val messageSize = viewModel.messages.size
             if (messageSize != followedLoggedSize) {
                 followedLoggedSize = messageSize
-                com.zmf.agent.core.log.FileLog.log(
-                    "session",
+                FileLog.log(Lvl.DEBUG, "session") {
                     "滚动诊断 follow：条数=" + itemsState.value.size + "/" + messageSize +
                         " 贴底判断=true 手势中=" + listState.isScrollInProgress
-                )
+                }
             }
             followBottom(listState, followIndexState.value, followInsetState.value)
         }
@@ -425,23 +424,21 @@ internal fun ColumnScope.ChatMessageList(
             SessionScrollMemory.save(id, ordinal, listState.firstVisibleItemScrollOffset)
             // 诊断（保留）：回位偏移时凭这行判断「记下的序号」是否就是离开时那一条，
             // 以及此刻的窗口起点（窗口被重建过就会整体平移）。
-            com.zmf.agent.core.log.FileLog.log(
-                "session",
+            FileLog.log(Lvl.DEBUG, "session") {
                 "阅读位置保存：" + id + "，序号=" + ordinal + " 窗口起=" + base +
                     " 项下标=" + position + " 偏移=" + listState.firstVisibleItemScrollOffset +
                     " 项数=" + list.size
-            )
+            }
         }
     }
     LaunchedEffect(items.size, viewModel.currentSessionId) {
         if (anchoredInitialPosition || items.isEmpty()) {
             // 诊断（保留）：这条 effect 的键含 items.size，进入会话后仍会因新条目重跑；
             // 记一行证明它是被一次性锚定挡下的、并没有第二次改滚动位置。
-            com.zmf.agent.core.log.FileLog.log(
-                "session",
+            FileLog.log(Lvl.DEBUG, "session") {
                 "滚动诊断 恢复跳过：锚定=" + anchoredInitialPosition +
                     " 项数=" + items.size + " 会话=" + viewModel.currentSessionId
-            )
+            }
             return@LaunchedEffect
         }
         // 有记录就回原位，没有才落底。恢复成功即置 anchoredInitialPosition，
@@ -459,21 +456,19 @@ internal fun ColumnScope.ChatMessageList(
             val target = restoreItemIndex(saved.ordinal, viewModel.transcriptStart(id), starts)
             // 诊断（保留）：与上面「保存」那行配对读——序号对而目标项偏一，问题在映射；
             // 序号本身就不对，问题在保存时机（窗口起点已变）。
-            com.zmf.agent.core.log.FileLog.log(
-                "session",
+            FileLog.log(Lvl.DEBUG, "session") {
                 "阅读位置恢复：" + id + "，记录序号=" + saved.ordinal +
                     " 窗口起=" + viewModel.transcriptStart(id) + " 目标项=" + target.index +
                     " 夹取=" + target.clamped + " 项数=" + items.size +
                     " 锚定=" + anchoredInitialPosition +
                     " 首项=" + (if (items.firstOrNull() is ChatItem.LoadEarlier) "折叠行" else "消息")
-            )
+            }
             if (target.index >= 0) {
                 val offset = if (items.firstOrNull() is ChatItem.LoadEarlier) 1 else 0
                 if (target.clamped) {
-                    com.zmf.agent.core.log.FileLog.log(
-                        "session",
+                    FileLog.log(Lvl.DEBUG, "session") {
                         "阅读位置早于已载入区，退让到窗口首条：" + id + "（序号 " + saved.ordinal + "）"
-                    )
+                    }
                 }
                 try {
                     listState.scrollToItem(target.index + offset, saved.offset)
@@ -488,10 +483,9 @@ internal fun ColumnScope.ChatMessageList(
         wasAtBottom = true
         // 先完成滚动，再放开绘制：两次状态写入位于同一协程，中间不会插入新的一帧。
         // 若在滚动前放开绘制，读盘完成后会先呈现会话顶部一帧，随后再跳到底部。
-        com.zmf.agent.core.log.FileLog.log(
-            "session",
+        FileLog.log(Lvl.DEBUG, "session") {
             "滚动诊断 首屏落底：会话=" + id + " 项数=" + items.size + " 末项=" + items.lastIndex
-        )
+        }
         try {
             followBottom(listState, items.lastIndex, listBottomInsetPx)
         } finally {
@@ -559,8 +553,7 @@ internal fun ColumnScope.ChatMessageList(
                 previous.second != current.second -> "末条高"
                 else -> "无变化"
             }
-            com.zmf.agent.core.log.FileLog.log(
-                "session",
+            FileLog.log(Lvl.DEBUG, "session") {
                 "滚动诊断 settle 现场：触发源=" + source +
                     " 视口=" + (previous?.first ?: -1) + "→" + current.first +
                     " 末条高=" + (previous?.second ?: -1) + "→" + current.second +
@@ -571,7 +564,7 @@ internal fun ColumnScope.ChatMessageList(
                     " 距手势结束=" + (if (gestureEndAt == 0L) "无" else
                         (android.os.SystemClock.uptimeMillis() - gestureEndAt).toString() + "ms") +
                     " 末条距底=" + tailBottomDist + "px"
-            )
+            }
             // 吸附只在「没有手势、用户在底部、并且差得不多」时补差：
             // 末条高度变化会把「末条高」那一项从 size 变成 0，从而在用户上翻时也发出一次；
             // 这类触发只允许补几 dp，不能整屏吸回（2026-11-28 真机：上翻 349px 后 animateScrollBy(397)）。
@@ -581,10 +574,9 @@ internal fun ColumnScope.ChatMessageList(
             val heightTriggered = previous != null && previous.second != current.second
             if (heightTriggered && tailBottomDist > settleSlackPx) return@collectLatest
             val branch = settleToBottom(listState, followIndexState.value, listBottomInsetPx)
-            com.zmf.agent.core.log.FileLog.log(
-                "session",
+            FileLog.log(Lvl.DEBUG, "session") {
                 "滚动诊断 settle 执行：" + branch + "，贴底判断=" + wasAtBottom
-            )
+            }
         }
     }
 
@@ -718,12 +710,11 @@ internal fun ColumnScope.ChatMessageList(
                                                         if (fresh.firstOrNull() is ChatItem.LoadEarlier) 1 else 0
                                                     listState.scrollToItem(target.index + shift, offset)
                                                 }
-                                                com.zmf.agent.core.log.FileLog.log(
-                                                    "session",
+                                                FileLog.log(Lvl.DEBUG, "session") {
                                                     "加载更早锚定：" + id + "，锚点序号=" + anchor +
                                                         " 插入消息=" + added + " 条目增=" + (fresh.size - items.size) +
                                                         " 目标项=" + target.index + " 夹取=" + target.clamped
-                                                )
+                                                }
                                             }
                                         }
                                     }
@@ -779,6 +770,10 @@ internal fun ColumnScope.ChatMessageList(
                                     toolOutcomes = viewModel.toolOutcomes,
                                     root = imageRoot,
                                     onOpenFile = openPreview,
+                                    // 工具卡里的图片与用户上传的图片共用主页同一个查看器
+                                    onOpenImage = { paths, index ->
+                                        viewer = ViewerTarget(paths, index, null)
+                                    },
                                     onCopy = { text ->
                                         copyMarkdownToClipboard(context, text)
                                     },

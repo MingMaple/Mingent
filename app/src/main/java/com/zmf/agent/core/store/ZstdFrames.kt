@@ -132,8 +132,11 @@ object ZstdFrames {
      * 崩溃恢复（D1.3-E）：读 8 字节帧头 → 剩余字节不足（尾部半帧）→ 截到该帧起点；
      * 读满后 CRC 不符 → 同样截到该帧起点；解压失败同样截断。每次截断记一行日志。
      * 截断是本函数的副作用（唯一允许改变文件的操作），后续追加只会接在可信长度之后。
+     *
+     * [repair] = false 时**不落盘**：只把可信长度算出来交给调用方（只读导出用，
+     * 见 [SessionInventory]）。只读导出一旦截尾就等于改了别人的会话数据，宁可少读也不修。
      */
-    fun scan(file: File): ScanResult {
+    fun scan(file: File, repair: Boolean = true): ScanResult {
         val data = if (file.isFile) file.readBytes() else ByteArray(0)
         val frames = ArrayList<Frame>()
         val starts = ArrayList<Long>()
@@ -157,7 +160,7 @@ object ZstdFrames {
             offset += HEADER_BYTES + declared.toInt()
         }
         val truncated = data.size - offset
-        if (truncated > 0 && file.isFile) {
+        if (repair && truncated > 0 && file.isFile) {
             truncateTo(file, offset.toLong())
             FileLog.log(TAG, "会话文件截断尾部 " + truncated + " 字节（帧 " + frames.size + "，" + file.name + "）")
         }

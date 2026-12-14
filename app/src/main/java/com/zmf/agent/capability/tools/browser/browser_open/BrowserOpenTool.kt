@@ -9,7 +9,7 @@ import com.zmf.agent.capability.tools.browser.support.unavailable
 import com.zmf.agent.core.model.PermissionLevel
 import org.json.JSONObject
 
-/** 在浏览页中打开网页，可选择新建标签。 */
+/** 在浏览页中打开网页，可选择新建标签；静默态（浏览页未在前台）下同样可用。 */
 class BrowserOpenTool : Tool {
 
     override val name = "browser_open"
@@ -17,7 +17,9 @@ class BrowserOpenTool : Tool {
     override val description =
         "在内置浏览页中打开网页，只放行 http 与 https 地址。" +
             "需要页面元素时先调用本工具再用 browser_snapshot；抓取静态网页用 web_fetch，不要用本工具。" +
-            "new_tab 默认 true；站点内导航传 false 在当前标签打开并返回标签 id；只读档可用。"
+            "new_tab 默认 true；站点内导航传 false 在当前标签打开并返回标签 id。只读档可用。" +
+            "返回 silent=true 表示标签在静默占用中（用户看不到该页面），" +
+            "需要用户看到页面时再调用 browser_present。"
 
     override val parametersJson = """
         {
@@ -43,6 +45,7 @@ class BrowserOpenTool : Tool {
             return ToolResult.Error("[E_INVALID_ARGUMENT] 缺少参数 url：给出 http 或 https 地址后重试")
         }
         val web = control() ?: return unavailable()
-        return web.open(ctx.sessionId, url, args.optBoolean("new_tab", true)).toToolResult()
+        return web.open(ctx.sessionId, url, args.optBoolean("new_tab", true), ctx.context.applicationContext)
+            .toToolResult()
     }
 }

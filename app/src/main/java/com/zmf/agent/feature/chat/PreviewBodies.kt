@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Image
+import com.zmf.agent.uikit.gesture.blockHorizontalAtEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -173,6 +174,8 @@ internal fun TextBody(
                                     Column(
                                         modifier = Modifier
                                             .fillMaxHeight()
+                                            // 长行推到头不再让位外层（抽屉/整窗页接不上），余量就地消费（D10）
+                                            .blockHorizontalAtEdge(hScroll)
                                             .horizontalScroll(hScroll)
                                             .padding(end = 14.dp)
                                     ) {

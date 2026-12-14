@@ -407,4 +407,74 @@ object DshIcons {
         strokePath("M15.1 7.4L8.9 10.6", width = ICON_STROKE)
         strokePath("M8.9 13.4L15.1 16.6", width = ICON_STROKE)
     }.build()
+
+    /**
+     * 重新读取：一圈缺了右上角的弧线加一个指向缺口的箭头，表示「从头再来一遍」。
+     *
+     * 用于管理页顶栏的「重新读取」与文件页顶栏的「刷新」：两页动作语义都是重读当前内容，
+     * 共用一枚图形不会误读。
+     */
+    val Refresh: ImageVector = saltIcon24().apply {
+        strokePath("M20 12a8 8 0 1 1-2.34-5.66", width = ICON_STROKE)
+        strokePath("M20.4 3.6v4.3h-4.3", width = ICON_STROKE)
+    }.build()
+
+    /** 搜索文件：圆环加一段斜柄，系统通行的「查找」符号。 */
+    val Search: ImageVector = saltIcon24().apply {
+        strokePath("M16.7 10.5a6.2 6.2 0 1 1-12.4 0a6.2 6.2 0 0 1 12.4 0", width = ICON_STROKE)
+        strokePath("M15.1 15.1L20.2 20.2", width = ICON_STROKE)
+    }.build()
+
+    /** 浏览器：圆角窗框 + 顶部工具栏线 + 左上角一枚圆点，表示一个网页窗口。 */
+    val Browser: ImageVector = saltIcon24().apply {
+        strokePath(
+            "M4.4 6.2C4.4 5.2 5.2 4.4 6.2 4.4H17.8C18.8 4.4 19.6 5.2 19.6 6.2" +
+                "V17.8C19.6 18.8 18.8 19.6 17.8 19.6H6.2C5.2 19.6 4.4 18.8 4.4 17.8Z",
+            width = ICON_STROKE
+        )
+        strokePath("M4.4 9.4H19.6", width = ICON_STROKE)
+        strokePath("M8.1 6.9a0.7 0.7 0 1 1-1.4 0a0.7 0.7 0 0 1 1.4 0", width = ICON_STROKE)
+    }.build()
+
+    /** 下载：向下箭头落进托盘，系统通行的「下载/落地」符号。 */
+    val Download: ImageVector = saltIcon24().apply {
+        strokePath("M12 4.4V14.2", width = ICON_STROKE)
+        strokePath("M8.2 10.4L12 14.2L15.8 10.4", width = ICON_STROKE)
+        strokePath(
+            "M4.8 16.0V18.0C4.8 18.99 5.61 19.8 6.6 19.8H17.4C18.39 19.8 19.2 18.99 19.2 18.0V16.0",
+            width = ICON_STROKE
+        )
+    }.build()
+
+    /** 浏览记录：一圈带回转箭头的弧线内一架钟针。 */
+    val History: ImageVector = saltIcon24().apply {
+        strokePath("M20 12a8 8 0 1 1-2.34-5.66", width = ICON_STROKE)
+        strokePath("M20.4 3.6v4.3h-4.3", width = ICON_STROKE)
+        strokePath("M12 7.6V12.4L15.2 14.2", width = ICON_STROKE)
+    }.build()
+
+    /** Cookie：圆环内四枚圆点，表示站点数据里的碎片。 */
+    val Cookie: ImageVector = saltIcon24().apply {
+        strokePath(
+            "M12 3.6C16.64 3.6 20.4 7.36 20.4 12C20.4 16.64 16.64 20.4 12 20.4" +
+                "C7.36 20.4 3.6 16.64 3.6 12C3.6 7.36 7.36 3.6 12 3.6Z",
+            width = ICON_STROKE
+        )
+        fillPath("M8.6 10.4C9.04 10.4 9.4 10.04 9.4 9.6C9.4 9.16 9.04 8.8 8.6 8.8C8.16 8.8 7.8 9.16 7.8 9.6C7.8 10.04 8.16 10.4 8.6 10.4Z")
+        fillPath("M14.6 9.4C15.04 9.4 15.4 9.04 15.4 8.6C15.4 8.16 15.04 7.8 14.6 7.8C14.16 7.8 13.8 8.16 13.8 8.6C13.8 9.04 14.16 9.4 14.6 9.4Z")
+        fillPath("M11.4 14.6C11.84 14.6 12.2 14.24 12.2 13.8C12.2 13.36 11.84 13 11.4 13C10.96 13 10.6 13.36 10.6 13.8C10.6 14.24 10.96 14.6 11.4 14.6Z")
+        fillPath("M15.8 13.6C16.24 13.6 16.6 13.24 16.6 12.8C16.6 12.36 16.24 12 15.8 12C15.36 12 15 12.36 15 12.8C15 13.24 15.36 13.6 15.8 13.6Z")
+    }.build()
+
+    /**
+     * 更多操作：横向三点，系统通行的「展开面板」符号。
+     *
+     * 用于浏览页顶栏的面板按钮。原为字符「⋯」，字重与基线随系统字体漂移，
+     * 与同排矢量图标不齐；统一为矢量后三枚按钮同源同规格。
+     */
+    val More: ImageVector = saltIcon24().apply {
+        strokePath("M5.2 12a0.9 0.9 0 1 1-1.8 0a0.9 0.9 0 0 1 1.8 0", width = ICON_STROKE)
+        strokePath("M12.9 12a0.9 0.9 0 1 1-1.8 0a0.9 0.9 0 0 1 1.8 0", width = ICON_STROKE)
+        strokePath("M20.6 12a0.9 0.9 0 1 1-1.8 0a0.9 0.9 0 0 1 1.8 0", width = ICON_STROKE)
+    }.build()
 }

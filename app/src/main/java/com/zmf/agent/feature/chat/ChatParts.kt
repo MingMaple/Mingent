@@ -103,6 +103,9 @@ import com.zmf.agent.core.model.ChatMessage
 import com.zmf.agent.core.model.ORIGIN_JOB
 import com.zmf.agent.core.model.ORIGIN_RECOVERY
 import com.zmf.agent.core.model.ORIGIN_SUBAGENT
+import com.zmf.agent.core.model.ORIGIN_TOOL_IMAGE
+import com.zmf.agent.core.model.TOOL_IMAGE_NOTICE_PREFIX
+import com.zmf.agent.core.model.isToolImageCarrier
 import com.zmf.agent.core.text.MarkdownPlainText
 import com.zmf.agent.uikit.components.salt.SaltSwitch
 import com.zmf.agent.uikit.theme.Motion
@@ -224,7 +227,8 @@ internal fun ChatTopBar(
             BrowserGlyph(onClick = onBrowserClick)
             Spacer(Modifier.width(10.dp))
         }
-        // 预览入口：只统计用户点开过的文件，关掉全部标签即消失
+        // 预览入口：统计预览页里的全部标签（文件标签页与管理页合计），两者都不存在时消失。
+        // 管理页由控制台或预览页标签区加号打开，出现即点亮图标（用户口径的图标判据统一在此一处）。
         if (previewCount > 0) {
             FilesGlyph(onClick = onPreviewClick)
             Spacer(Modifier.width(10.dp))
@@ -793,31 +797,40 @@ internal sealed interface ChatItem {
 /** 折叠行的五态（文案见 [ChatMessageList]）。 */
 internal enum class EarlierState { IDLE, LOADING, BUSY, ERROR, END }
 
+
+/**
+ * 系统转交通知（后台任务结算、子智能体结论、崩溃恢复标记）的说明文案；null 表示不是这类消息。
+ *
+ * 它们不是用户发言：主页跳过气泡、只在紧随其后的回合上方留一行触发说明；
+ * 小窗等其它渲染路径同样按此判据跳过，避免同一条通知在不同界面呈现出两种身份。
+ */
+internal fun userNoticeLabel(message: ChatMessage): String? {
+    if (message.role != "user") return null
+    // 旧数据没有 origin 标记：按固定抬头识别，历史里那几条也不再画成用户气泡
+    return when {
+        message.origin == ORIGIN_JOB ||
+            (message.programmatic && message.content.startsWith(JobRegistry.NOTICE_PREFIX)) ->
+            "后台任务状态更新"
+        message.origin == ORIGIN_SUBAGENT ||
+            (message.programmatic && message.content.startsWith(SubAgentNotices.NOTICE_PREFIX)) ->
+            "子智能体结论回传"
+        // P32：崩溃恢复的中断标记（合成 closer）。画成触发行而不是用户气泡，
+        // 让「上次中断过」在界面上一眼可见；正文已告知模型不要盲目重试
+        message.origin == ORIGIN_RECOVERY -> "上次运行中断标记"
+        else -> null
+    }
+}
+
 internal fun buildChatItems(all: List<ChatMessage>, hasMore: Boolean = false): List<ChatItem> {
     val out = ArrayList<ChatItem>()
     if (hasMore) out.add(ChatItem.LoadEarlier(EarlierState.IDLE))
     var i = 0
     var lastUserIndex = -1
-    // 系统转交通知（后台任务结算、子智能体结论）不是用户发言：跳过气泡，只在紧随其后的回合上方留一行触发说明。
-    // 返回触发说明文案；null 表示普通用户消息。
-    fun noticeLabel(message: ChatMessage): String? {
-        if (message.role != "user") return null
-        // 旧数据没有 origin 标记：按固定抬头识别，历史里那几条也不再画成用户气泡
-        return when {
-            message.origin == ORIGIN_JOB ||
-                (message.programmatic && message.content.startsWith(JobRegistry.NOTICE_PREFIX)) ->
-                "后台任务状态更新"
-            message.origin == ORIGIN_SUBAGENT ||
-                (message.programmatic && message.content.startsWith(SubAgentNotices.NOTICE_PREFIX)) ->
-                "子智能体结论回传"
-            // P32：崩溃恢复的中断标记（合成 closer）。画成触发行而不是用户气泡，
-            // 让「上次中断过」在界面上一眼可见；正文已告知模型不要盲目重试
-            message.origin == ORIGIN_RECOVERY -> "上次运行中断标记"
-            else -> null
-        }
-    }
+    // 系统转交通知不是用户发言：跳过气泡，只在紧随其后的回合上方留一行触发说明（见 [userNoticeLabel]）。
+    val noticeLabel: (ChatMessage) -> String? = ::userNoticeLabel
     // 先数一遍总轮数：轮次差 = 总数 - 当前序号 - 1，单次遍历即可，不必每条消息再扫一次
-    val totalRounds = all.count { noticeLabel(it) == null && it.role == "user" }
+    // 图片回填消息不算一轮（它不是用户开口，见 [isToolImageCarrier]）
+    val totalRounds = all.count { noticeLabel(it) == null && !isToolImageCarrier(it) && it.role == "user" }
     var roundOrdinal = 0
     var trigger: String? = null
     while (i < all.size) {
@@ -827,6 +840,10 @@ internal fun buildChatItems(all: List<ChatMessage>, hasMore: Boolean = false): L
                 trigger = noticeLabel(message)
                 i++
             }
+
+            // 工具图片回填：图片已画在该工具卡内部（与 DSH 的 tool.call.images 同构），
+            // 这条消息本身不画任何东西——既不画气泡，也不画触发行。
+            isToolImageCarrier(message) -> i++
 
             message.role == "user" -> {
                 lastUserIndex = i
@@ -839,7 +856,9 @@ internal fun buildChatItems(all: List<ChatMessage>, hasMore: Boolean = false): L
                 val indices = ArrayList<Int>()
                 // 通知夹在回合中间时同样跳过：它与前后两段助手内容属于同一轮。
                 // 普通用户消息必须终止收集：否则相邻回合被并成一条，后续提问的气泡连同轮次边界一起消失
-                while (i < all.size && (all[i].role != "user" || noticeLabel(all[i]) != null)) {
+                while (i < all.size &&
+                    (all[i].role != "user" || noticeLabel(all[i]) != null || isToolImageCarrier(all[i]))
+                ) {
                     if (all[i].role == "assistant") indices.add(i)
                     val label = noticeLabel(all[i])
                     if (label != null) trigger = label
@@ -1226,6 +1245,13 @@ internal fun AssistantRow(
     root: File,
     /** 点击产物卡片：由上层打开预览页。 */
     onOpenFile: (String) -> Unit,
+    /**
+     * 点击工具卡里的图片附件：由上层打开同一个图片查看器。null 表示不可点。
+     *
+     * 工具结果里的图片画在工具卡内（与 DSH 的 `tool.call.images` 同构），
+     * 点击入口与用户上传的图片共用主页那一个查看器，不另起一套。
+     */
+    onOpenImage: ((List<String>, Int) -> Unit)? = null,
     /** 非空表示这一轮由后台任务结算通知触发：在回合上方留一行说明，不画用户气泡。 */
     trigger: String? = null,
     /** 语音朗读总开关：关闭时本行不出现喇叭入口，其余动作照旧。 */
@@ -1384,7 +1410,9 @@ internal fun AssistantRow(
                         bubbleColor = bubbleColor,
                         cardColor = cardColor,
                         inPanel = true,
-                        onBodyDoubleTap = onBodyDoubleTap
+                        onBodyDoubleTap = onBodyDoubleTap,
+                        imageRoot = root,
+                        onImageClick = onOpenImage
                     )
                 }
             }
@@ -1400,7 +1428,9 @@ internal fun AssistantRow(
                     thinkColor = thinkColor,
                     bubbleColor = bubbleColor,
                     cardColor = cardColor,
-                    onBodyDoubleTap = onBodyDoubleTap
+                    onBodyDoubleTap = onBodyDoubleTap,
+                    imageRoot = root,
+                    onImageClick = onOpenImage
                 )
             }
         } else if (streaming) {
@@ -1413,7 +1443,9 @@ internal fun AssistantRow(
                 toolOutcomes = toolOutcomes,
                 thinkColor = thinkColor,
                 bubbleColor = bubbleColor,
-                cardColor = cardColor
+                cardColor = cardColor,
+                imageRoot = root,
+                onImageClick = onOpenImage
             )
         } else {
             TurnStream(
@@ -1425,7 +1457,9 @@ internal fun AssistantRow(
                 thinkColor = thinkColor,
                 bubbleColor = bubbleColor,
                 cardColor = cardColor,
-                onBodyDoubleTap = onBodyDoubleTap
+                onBodyDoubleTap = onBodyDoubleTap,
+                imageRoot = root,
+                onImageClick = onOpenImage
             )
         }
         // 回合终态失败节点：失败的那一轮往往没有任何正文，因此与上面的内容分支并列，

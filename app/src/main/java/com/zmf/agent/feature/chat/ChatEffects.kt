@@ -441,7 +441,11 @@ internal fun ChatBackHandlers(
     // 该功能原由顶栏的「‹」承担，但其无历史时成为不可点击的箭头，看似故障，
     // 已从顶栏移除，改由系统返回统一处理。
     BackHandler(enabled = page == AppPage.BROWSER) {
-        if (!BrowserHolder.goBack()) page = ui.browserExitTarget()
+        val handled = BrowserHolder.goBack()
+        if (!handled) {
+            val target = ui.browserExitTarget()
+            page = target
+        }
     }
     BackHandler(enabled = page == AppPage.SUBAGENT) { page = null }
     // 结构：设置首页 → 通用设置 / 模型 / 长期记忆 / 上下文洞察 / 上下文配置 / 包管理 / 数据，
@@ -462,6 +466,8 @@ internal fun ChatBackHandlers(
     BackHandler(enabled = page == AppPage.MEMORY) { page = AppPage.SETTINGS }
     BackHandler(enabled = page == AppPage.TTS) { page = AppPage.SETTINGS }
     BackHandler(enabled = page == AppPage.PLAN) { page = null }
+    // 控制台只是中转页：返回直接回主页，不经过任何目标页
+    BackHandler(enabled = page == AppPage.CONSOLE) { page = null }
     // 预览页可叠层：md 正文里的文件链接在预览页内部逐层打开。
     // 系统返回先退回上一层预览，回到第一层后才回主页；标签本身不关闭
     BackHandler(enabled = page == AppPage.PREVIEW) {

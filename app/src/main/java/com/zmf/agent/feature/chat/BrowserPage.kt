@@ -44,13 +44,36 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.zmf.agent.uikit.common.AgentOpBanner
+import com.zmf.agent.uikit.common.NoticeCenter
+import com.zmf.agent.uikit.common.SaltMenuPopover
+import com.zmf.agent.uikit.common.SaltMenuRow
 import com.zmf.agent.uikit.common.TopIconButton
 import com.zmf.agent.uikit.common.blockTapsOnly
 import com.zmf.agent.uikit.common.noticeName
+import com.zmf.agent.uikit.icons.DshIcons
 import com.zmf.agent.uikit.theme.UiColors
 import com.zmf.agent.uikit.theme.isDarkSurface
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.conflate
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -69,17 +92,29 @@ import kotlin.math.roundToInt
  */
 @Composable
 fun BrowserPage(onBack: () -> Unit) {
-    val tabs = BrowserState.tabs
+    val tabs = BrowserState.visibleTabs
     val active = BrowserState.active
     val context = LocalContext.current
 
-    // 网页控制端口随浏览页装配：离开本页即断开，工具调用改为回执「请用户先打开浏览页」
+    // 网页控制端口的装配引用计数：离开本页只减计数，不再解除租赁与丢弃排队命令
+    // （契约决定：端口生命周期脱离页面装配，静默占用不随页面进出销毁）。
+    // 离开时同时拆除视频全屏 view：全屏容器挂在宿主 decorView 上，不随组合消失，
+    // 不拆会在别的页面顶上留一块黑底播放器（全屏只属于浏览页）
     DisposableEffect(Unit) {
-        BrowserAutomation.attach(BrowserHolder)
-        onDispose { BrowserAutomation.detach() }
+        BrowserAutomation.attach()
+        onDispose {
+            // 配置变化（旋转等）会让组合整体重建，这一次 onDispose 不是「离开浏览页」：
+            // 照旧拆全屏会导致「点了全屏只转屏、画面回网页」。时间窗内跳过，
+            // 全屏容器仍挂在 Activity 的 decor 上，旋转后继续可用。
+            val sinceConfig = android.os.SystemClock.uptimeMillis() - com.zmf.agent.app.MainActivity.lastConfigChangeAt
+            if (sinceConfig > 1500L) BrowserHolder.exitWebFullscreen()
+            BrowserAutomation.detach()
+        }
     }
 
-    // 最后一个标签被关闭：该页已无内容，直接返回主页（顶栏网页图标随之消失）
+    // 可见的最后一个标签被关闭：该页已无用户可见内容，直接返回主页（顶栏网页图标随之消失）。
+    // 静默占用的标签不算：助手在后台操作时用户看不到它们；
+    // 关掉普通 web 标签后自动补开管理页的连带在 BrowserHolder.close 内完成。
     LaunchedEffect(tabs.size) {
         if (tabs.isEmpty()) onBack()
     }
@@ -217,31 +252,54 @@ fun BrowserPage(onBack: () -> Unit) {
                         Text(text = "没有打开的网页", fontSize = 14.sp, color = UiColors.subText)
                     }
                 } else {
-                    // key(标签 id)：切换标签时整块替换 AndroidView，新标签的壳挂入，
+                    // key(标签 id)：切换标签时整块替换正文，新标签的壳挂入，
                     // 旧标签的 WebView 保留在其壳中（不销毁、不重载）
                     key(active.id) {
-                        AndroidView(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
-                                // 网页底色：深色主题下重载、首帧未绘制时不再闪出白条
-                                .background(MaterialTheme.colorScheme.background),
-                            factory = { BrowserHolder.frameFor(active) },
-                            // 空实现是有意为之：页面离开窗口时保留 WebView 实例（返回不关闭网页）
-                            onRelease = { }
-                        )
+                        if (active.manage) {
+                            // web 管理标签页：正文是管理界面（下载 / 浏览记录 / Cookie / 无痕），
+                            // 不是网页；AndroidView 与顶栏收放对它都不适用。
+                            // 顶栏悬浮不占位（reserveSpace=false），网页侧由 applyBarState 让位；
+                            // 管理页是 Compose 正文，用 padding 让出顶栏高度，否则二级页标题行
+                            // 会被标签条盖住（V5 UI-5「二级页标题装机缺失」的根因：布局遮挡）
+                            WebManageBody(
+                                onOpenIncognito = { BrowserHolder.openIncognito(context, null) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                                    .padding(
+                                        top = with(LocalDensity.current) {
+                                            (latestHeaderPx * if (headerVisible) 1f else 0f).toDp()
+                                        }
+                                    )
+                            )
+                        } else {
+                            AndroidView(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                                    // 网页底色：深色主题下重载、首帧未绘制时不再闪出白条
+                                    .background(MaterialTheme.colorScheme.background),
+                                factory = { BrowserHolder.frameFor(active) },
+                                // 空实现是有意为之：页面离开窗口时保留 WebView 实例（返回不关闭网页）
+                                onRelease = { }
+                            )
+                        }
                     }
                 }
             }
 
             val onSurface = MaterialTheme.colorScheme.onSurface
-            val shareable = active?.url?.isNotBlank() == true
+            // 标签行右侧面板（右键菜单式弹层）的开关与锚点：锚点取按钮在窗口中的位置
+            var panelOpen by remember { mutableStateOf(false) }
+            var panelAnchor by remember { mutableStateOf<Rect?>(null) }
+            // 「搜索或输入网址」弹窗：不常驻顶栏，从「更多」进入，保持标签条宽度
+            var webSearchOpen by remember { mutableStateOf(false) }
             // 浏览页**不做**玻璃：网页是 WebView（View 层），画不进 Compose 图层，没有可录制的
             // 模糊副本；只剩「页面底色 × α 渐变」一种画法，那就是洗色层，违背本项目「雾感只来自
             // 模糊 × α、没有洗色层」的口径（第三十六批椒盐连续帧规格）。所以顶栏继续自带底色、
             // 不占位整体平移，网页仍是 100vh，尺寸与排版一行都不变。
             //
-            // 顶栏一行：返回、网页标签条、刷新、转发。选中标签即当前页面标题，不再单起标题行。
+            // 顶栏一行：返回、网页标签条、刷新、面板、加号。选中标签即当前页面标题，不再单起标题行。
             // 视觉上悬浮：收起时向上滑出屏幕、展开时滑回。占位由网页一侧的位移与高度提交完成
             // （见上方两个 LaunchedEffect），顶栏自身不占正文空间。
             HideableHeader(
@@ -252,30 +310,109 @@ fun BrowserPage(onBack: () -> Unit) {
                 onHeight = { headerPx = it }
             ) {
                 Column {
+                    // 被助手前台占用的标签：关闭位换成终止按钮（方框字形，颜色另取一档），
+                    // 点击只解除本次页面操作，不关闭标签
+                    val leasedIds = BrowserAutomation.leasedIds
                     TabHeaderRow(
                         items = tabs.map { tab ->
-                            TabStripItem(key = tab.id.toString(), label = tab.label.ifBlank { "新页面" })
+                            TabStripItem(
+                                key = tab.id.toString(),
+                                label = tab.label.ifBlank { "新页面" },
+                                stop = tab.id.toString() in leasedIds && !BrowserState.isSilent(tab.id)
+                            )
                         },
                         selectedKey = active?.id?.toString(),
                         onSelect = { key -> key.toLongOrNull()?.let { BrowserState.activate(it) } },
-                        onClose = { key -> key.toLongOrNull()?.let { BrowserHolder.close(it) } },
-                        onBack = onBack
+                        onClose = { key ->
+                            val id = key.toLongOrNull() ?: return@TabHeaderRow
+                            if (id.toString() in leasedIds) {
+                                // 终止键：只结束本次页面操作，标签保留
+                                val holder = BrowserState.sessionOf(id) ?: BrowserState.ownerSessionId
+                                BrowserAutomation.abort(holder, key, "用户手动终止")
+                            } else {
+                                BrowserHolder.close(id)
+                            }
+                        },
+                        onBack = onBack,
+                        // 标签区加号：打开（或聚焦）web 管理标签页；已在新标签页时不再画（无处可去）
+                        onAddTab = if (active?.manage == true) null else { { BrowserHolder.openManageTab(context) } }
                     ) {
-                        // 刷新：字形「⟳」的墨迹中心天然低于「↗」，此处仅上移字形，热区与圆角不变
-                        TopIconButton(
-                            glyph = "⟳",
-                            enabled = active != null,
-                            fontSize = 17.sp,
-                            glyphOffsetY = (-2).dp,
-                            onClick = { BrowserHolder.reload() }
-                        )
-                        // 转发：将当前页交由系统默认浏览器打开，内置页的登录态与历史保持不变
-                        TopIconButton(
-                            glyph = "↗",
-                            enabled = shareable,
-                            fontSize = 17.sp,
-                            onClick = { BrowserHolder.openExternally(context) }
-                        )
+                        // 右上角按钮按场景**显隐**（不是置灰）：新标签页没有网页，不画任何动作；
+                        // 网页标签只留「刷新」与「更多」两枚紧凑图标（32dp），把宽度让给标签条。
+                        if (active?.manage != true) {
+                            // 刷新：与文件页同一枚矢量字形（字符图标的字重随系统字体漂移，统一样式用矢量）
+                            TopIconButton(
+                                icon = DshIcons.Refresh,
+                                contentDescription = "刷新",
+                                size = 32.dp,
+                                onClick = { BrowserHolder.reload() }
+                            )
+                            // 更多面板：右键菜单式弹层（与抽屉条目菜单同一套组件），
+                            // 放分享、收藏、电脑模式与两个打开方式
+                            Box(
+                                modifier = Modifier.onGloballyPositioned { coords ->
+                                    panelAnchor = coords.boundsInRoot()
+                                }
+                            ) {
+                                TopIconButton(
+                                    icon = DshIcons.More,
+                                    contentDescription = "更多操作",
+                                    size = 32.dp,
+                                    onClick = { panelOpen = true }
+                                )
+                            }
+                            panelAnchor?.let { anchor ->
+                                if (panelOpen) {
+                                    SaltMenuPopover(anchor = anchor, onDismiss = { panelOpen = false }) {
+                                        SaltMenuRow("搜索或输入网址") {
+                                            panelOpen = false
+                                            webSearchOpen = true
+                                        }
+                                        SaltMenuRow("分享网页") {
+                                            panelOpen = false
+                                            if (!BrowserHolder.shareCurrentPage(context)) {
+                                                NoticeCenter.info("这个页面没有可分享的地址")
+                                            }
+                                        }
+                                        SaltMenuRow("添加书签") {
+                                            panelOpen = false
+                                            if (BrowserHolder.bookmarkCurrentPage(context)) {
+                                                NoticeCenter.success("已加入书签")
+                                            }
+                                        }
+                                        SaltMenuRow(
+                                            text = "电脑模式",
+                                            trailing = {
+                                                Text(
+                                                    text = if (WebBrowserPrefs.desktopMode(context)) "开" else "关",
+                                                    fontSize = 11.sp,
+                                                    color = UiColors.subText
+                                                )
+                                            }
+                                        ) {
+                                            panelOpen = false
+                                            val next = !WebBrowserPrefs.desktopMode(context)
+                                            BrowserHolder.setDesktopMode(context, next)
+                                            NoticeCenter.info(if (next) "已开启电脑模式，网页将重载" else "已关闭电脑模式，网页将重载")
+                                        }
+                                        SaltMenuRow("外部应用打开") {
+                                            panelOpen = false
+                                            BrowserHolder.openExternally(context)
+                                        }
+                                        SaltMenuRow("无痕窗口打开") {
+                                            panelOpen = false
+                                            BrowserHolder.openIncognito(context, active?.url)
+                                        }
+                                    }
+                                }
+                            }
+                            if (webSearchOpen) {
+                                WebSearchDialog(
+                                    onDismiss = { webSearchOpen = false },
+                                    onSubmitted = { webSearchOpen = false }
+                                )
+                            }
+                        }
                     }
 
                     // 进度条仅在确实加载时显示（0–99）：完成后消失，不占版面
@@ -296,18 +433,20 @@ fun BrowserPage(onBack: () -> Unit) {
                 }
             }
 
-            // 助手操作提示：仅在租赁标签仍然存在时显示；被操作的不是当前标签时给出名称（截 6 字）。
-            // 终止只结束本次页面操作：控制端口据此解除租赁并丢弃同批排队命令。
+            // 助手控制提示（内部提示弹幕）：只对用户看得见的标签显示——静默占用的标签
+            // 不进标签条、不点亮入口，提示也不该在别的页面冒出来。
+            // 语义按 §9.1：助手正在控制该标签页，用户可滑动浏览，点击与长按不可用。
             val operatingId = BrowserAutomation.leasedTabId
             val operating = operatingId?.let { id ->
                 BrowserState.allTabs().firstOrNull { it.id.toString() == id }
             }
-            if (operating != null) {
+            val operatingVisible = operating != null && !BrowserState.isSilent(operating.id)
+            if (operatingVisible && operating != null) {
                 val isCurrent = operating.id == active?.id
                 val text = if (isCurrent) {
-                    "助手正在操作此页面，可上下滚动"
+                    "助手正在控制此标签页：可上下滑动，点击与长按不可用"
                 } else {
-                    "助手正在操作「" + noticeName(operating.label, 6) + "」，可上下滚动"
+                    "助手正在控制「" + noticeName(operating.label, 6) + "」标签页，此处不可操作"
                 }
                 AgentOpBanner(
                     text = text,
@@ -325,6 +464,17 @@ fun BrowserPage(onBack: () -> Unit) {
                         .padding(top = 64.dp)
                         .padding(horizontal = 16.dp)
                 )
+            }
+
+            // 长按菜单：链接类四项、图片类三项。菜单由 BrowserHolder 的命中解析写入，
+            // 这里只负责弹层与动作；只读态在命中解析处已短路，不会写数据。
+            BrowserState.longPressMenu?.let { menu ->
+                WebLongPressSheet(menu = menu)
+            }
+
+            // 图片全屏查看：长按图片菜单的「全屏」写入地址，这里铺满展示
+            BrowserState.imageFullscreenUrl?.let { url ->
+                WebImageFullscreen(url = url)
             }
         }
     }
@@ -359,7 +509,8 @@ internal fun installHeaderSwipe(view: View, onSwipe: (hide: Boolean) -> Unit) {
  * - `ACTION_DOWN` 放行并记录起点，只读时按系统长按阈值投递守卫，避免长按选中文字或弹出菜单；
  * - `ACTION_MOVE` 超过触摸容差即视为滚动或缩放，撤销守卫并全部放行；
  * - `ACTION_UP` 未滚动时先向 WebView 注入一条 `ACTION_CANCEL` 再消费原事件，手势由此作废；
- * - 多指按下撤销守卫并全部放行，双指缩放不受影响。
+ * - 多指按下重新计时长按守卫（双指长按同样作废），但多指按下本身不算滚动：
+ *   「已滚动」只由 MOVE 的实际位移决定，双指缩放照常有效，双指按下后抬起单指的点击不再穿透。
  *
  * 监听器在放行时返回 false，WebView 的滚动、缩放与顶栏手势均按既有行为工作。
  *
@@ -409,22 +560,25 @@ internal fun installTouchGuard(
                     handler.postDelayed(pending, longPressTimeout)
                 }
             }
-            // 多指（缩放）不当作收起手势：两指的竖直位移没有意义
+            // 多指（缩放）不当作收起手势：两指的竖直位移没有意义。
+            // 撤旧守卫后按多指按下**重新计时**：双指长按同样注入取消；
+            // 「已滚动」只由 MOVE 的实际位移决定，多指按下本身不算——
+            // 否则双指按下撤守卫后抬起单指的点击会穿透只读（现成漏洞，判据 `__hits` 必须为 0）
             MotionEvent.ACTION_POINTER_DOWN -> {
                 dropGuard()
                 tracking = false
-                scrolling = true
+                if (readOnly) {
+                    val pending = Runnable { injectCancel(event) }
+                    guard = pending
+                    handler.postDelayed(pending, longPressTimeout)
+                }
             }
             MotionEvent.ACTION_MOVE -> {
-                if (readOnly && tracking && !scrolling) {
+                if (readOnly && !scrolling) {
                     if (abs(event.rawX - downX) > slop || abs(event.rawY - downY) > slop) {
                         scrolling = true
                         dropGuard()
                     }
-                }
-                if (event.pointerCount > 1) {
-                    scrolling = true
-                    dropGuard()
                 }
             }
             MotionEvent.ACTION_UP -> {
@@ -454,3 +608,122 @@ internal fun installTouchGuard(
 private const val BLUR_SCRIPT =
     "(function(){try{var a=document.activeElement;if(a&&a.blur){a.blur()}" +
         "var s=window.getSelection&&window.getSelection();if(s&&s.removeAllRanges){s.removeAllRanges()}}catch(e){}})()"
+/**
+ * 长按菜单的弹层：链接类四项、图片类三项，按命中类型分派。
+ *
+ * 长按发生在 View 层、没有现成锚点，这里给一个贴底的合成锚点：
+ * 右缘对齐屏幕右、落在屏幕下部（SaltMenuPopover 在下方空间不足时自动翻到上方）。
+ * 「复制」两键写系统剪贴板；「打开」在当前标签加载；「新标签页」与文件页加号同一套入口。
+ */
+@Composable
+internal fun WebLongPressSheet(menu: WebLongPressMenu) {
+    val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val density = LocalDensity.current
+    // 合成锚点用像素：Popup 的落位窗口坐标是像素
+    val anchor = remember(configuration, density) {
+        with(density) {
+            val w = configuration.screenWidthDp.dp.toPx()
+            val h = configuration.screenHeightDp.dp.toPx()
+            val bottom = h - 40.dp.toPx()
+            Rect(w, bottom, w, bottom)
+        }
+    }
+    fun copyToClipboard(label: String, text: String) {
+        val manager = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        manager.setPrimaryClip(ClipData.newPlainText(label, text))
+    }
+    SaltMenuPopover(anchor = anchor, onDismiss = { BrowserState.showLongPressMenu(null) }) {
+        if (menu.linkUrl != null) {
+            SaltMenuRow("打开") {
+                BrowserState.showLongPressMenu(null)
+                // 「打开」＝当前标签页内导航（不新开页）；来源标签已关闭时回落为开新标签
+                if (!BrowserHolder.navigateInTab(menu.tabId, menu.linkUrl)) {
+                    BrowserHolder.open(context, menu.linkUrl, activate = true)
+                }
+            }
+            SaltMenuRow("在新标签页打开") {
+                BrowserState.showLongPressMenu(null)
+                BrowserHolder.open(context, menu.linkUrl, activate = true)
+            }
+            SaltMenuRow("复制文本") {
+                BrowserState.showLongPressMenu(null)
+                copyToClipboard("链接文字", menu.text)
+            }
+            SaltMenuRow("复制链接") {
+                BrowserState.showLongPressMenu(null)
+                copyToClipboard("链接地址", menu.linkUrl)
+            }
+        } else if (menu.imageUrl != null) {
+            SaltMenuRow("全屏查看") {
+                BrowserState.showLongPressMenu(null)
+                BrowserState.showImageFullscreen(menu.imageUrl)
+            }
+            SaltMenuRow("在新标签页查看") {
+                BrowserState.showLongPressMenu(null)
+                BrowserHolder.open(context, menu.imageUrl, activate = true)
+            }
+            SaltMenuRow("下载") {
+                BrowserState.showLongPressMenu(null)
+                BrowserHolder.downloadUrl(context, menu.imageUrl)
+            }
+        }
+    }
+}
+
+/**
+ * 图片全屏查看：黑底铺满，图片按 URL 经 OkHttp 取字节后解码。
+ * 点击任意位置关闭。取图放在 IO 线程，解码失败显示一行说明。
+ */
+@Composable
+internal fun WebImageFullscreen(url: String) {
+    var bitmap by remember(url) { mutableStateOf<Bitmap?>(null) }
+    var failed by remember(url) { mutableStateOf(false) }
+    LaunchedEffect(url) {
+        failed = false
+        bitmap = null
+        val result = withContext(Dispatchers.IO) {
+            runCatching {
+                val request = okhttp3.Request.Builder().url(url).build()
+                okhttp3.OkHttpClient().newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) error("HTTP " + response.code)
+                    val bytes = response.body?.bytes() ?: error("空响应")
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                }
+            }.getOrNull()
+        }
+        bitmap = result
+        if (result == null) failed = true
+    }
+    Dialog(
+        onDismissRequest = { BrowserState.showImageFullscreen(null) },
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            color = Color.Black,
+            modifier = Modifier
+                .fillMaxSize()
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null
+                ) { BrowserState.showImageFullscreen(null) }
+        ) {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                val current = bitmap
+                when {
+                    current != null -> Image(
+                        bitmap = current.asImageBitmap(),
+                        contentDescription = "网页图片",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    failed -> Text(
+                        text = "图片获取失败，点击任意位置关闭",
+                        color = Color.White,
+                        fontSize = 13.sp
+                    )
+                }
+            }
+        }
+    }
+}

@@ -5,6 +5,7 @@ import com.zmf.agent.capability.jobs.JobRegistry
 import com.zmf.agent.capability.subagent.SubAgentRegistry
 import com.zmf.agent.core.AppForeground
 import com.zmf.agent.core.log.FileLog
+import com.zmf.agent.core.log.Lvl
 import com.zmf.agent.infra.terminal.TerminalApi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -42,11 +43,26 @@ object MemoryMonitor {
     /** 采样间隔（DSH 的 MEMORY_SAMPLE_INTERVAL_MS = 3e4，对齐 30 秒）。 */
     private const val INTERVAL_MS = 30_000L
 
+    /** 心跳聚合计数的参数（第四十一批，判据 12：[mem] 行数 ≤ 会话时长 ÷ 5 分钟 + 5）。 */
+    private const val HEARTBEAT_MAX_GAP_MS = 5 * 60_000L
+
+    /** used 相对上次落笔变化超过该比例才值得写一行（10%，调研 4.5）。 */
+    private const val USED_CHANGE_RATIO = 0.10
+
+    /** pss 相对上次落笔变化超过该值才值得写一行（32 MB，调研 4.5）。 */
+    private const val PSS_CHANGE_KB = 32 * 1024
+
     @Volatile
     private var scope: CoroutineScope? = null
 
     /** 当前仍在要求采样的触发方；任一方在场就保持循环。 */
     private val owners = LinkedHashSet<String>()
+
+    // 心跳聚合计数的状态：距上次落笔的水位与被省略的次数
+    private var lastWrittenAt = 0L
+    private var lastUsedK = -1L
+    private var lastPssK = -1L
+    private var skippedCount = 0
 
     /** 登记一个触发方；循环已在跑时只登记，不重复起线程。 */
     @Synchronized
@@ -75,7 +91,12 @@ object MemoryMonitor {
         FileLog.log(TAG, "内存采样停止")
     }
 
-    /** 采样一次并写一行日志；应用空闲时跳过（不写，零开销）。 */
+    /**
+     * 采样一次；心跳行只在「水位真的动了」时写（第四十一批）：
+     * used 相对上次落笔变化 >10%、或 pss 变化 >32 MB、或距上次落笔 >5 分钟才落一行；
+     * 其余采样只累加 skipped 计数，由下一次落笔带出 `skipped=N`（S3 点名的周期心跳噪声形态）。
+     * 应用空闲时整次跳过（不采不写，零开销）。
+     */
     private fun sampleOnce() {
         // 活动判定：前台有人看，或后台仍有活干，才值得留证。全空闲时跳过本次采样。
         val busy = AppForeground.isForeground ||
@@ -89,18 +110,37 @@ object MemoryMonitor {
         val used = total - free
         val dalvik = Debug.MemoryInfo()
         Debug.getMemoryInfo(dalvik)
-        val line = String.format(
-            Locale.ROOT,
-            "total=%dK used=%dK free=%dK pss=%dK subs=%d jobs=%d shells=%d fg=%s",
-            total / 1024,
-            used / 1024,
-            free / 1024,
-            dalvik.totalPss,
-            SubAgentRegistry.runningCount(),
-            JobRegistry.runningCount(),
-            TerminalApi.activeChannelCount(),
-            AppForeground.isForeground
-        )
-        FileLog.log(TAG, line)
+        val usedK = used / 1024
+        val pssK = dalvik.totalPss.toLong()
+        val now = android.os.SystemClock.elapsedRealtime()
+        val worthWriting = lastWrittenAt == 0L ||
+            now - lastWrittenAt >= HEARTBEAT_MAX_GAP_MS ||
+            lastUsedK < 0L ||
+            Math.abs(usedK - lastUsedK) > lastUsedK * USED_CHANGE_RATIO ||
+            Math.abs(pssK - lastPssK) > PSS_CHANGE_KB
+        if (!worthWriting) {
+            skippedCount++
+            return
+        }
+        val skipped = skippedCount
+        skippedCount = 0
+        lastWrittenAt = now
+        lastUsedK = usedK
+        lastPssK = pssK
+        FileLog.log(Lvl.INFO, TAG) {
+            String.format(
+                Locale.ROOT,
+                "total=%dK used=%dK free=%dK pss=%dK subs=%d jobs=%d shells=%d fg=%s skipped=%d",
+                total / 1024,
+                used / 1024,
+                free / 1024,
+                dalvik.totalPss,
+                SubAgentRegistry.runningCount(),
+                JobRegistry.runningCount(),
+                TerminalApi.activeChannelCount(),
+                AppForeground.isForeground,
+                skipped
+            )
+        }
     }
 }

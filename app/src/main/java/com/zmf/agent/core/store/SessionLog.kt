@@ -223,11 +223,14 @@ object SessionLog {
      * 崩溃恢复（D1.3-E）由 [ZstdFrames.scan] 完成：半帧/CRC/解压失败在扫描时截断；
      * 这里再补事件层判定——`seq` 断号或 `mno` 不连续同样按帧边界截断并重新折叠。
      * 缺 header 或 header 的 id 与文件名不符判损坏：整文件移入 `.corrupt/`，返回 null。
+     *
+     * [readOnly] = true 时**不改磁盘**：不截尾、不把损坏文件移进 `.corrupt/`，损坏一律返回 null。
+     * 只读导出（[SessionInventory]）走这条路径——排查工具不得顺手修别人的会话。
      */
-    fun read(file: File): Fold? {
+    fun read(file: File, readOnly: Boolean = false): Fold? {
         if (!file.isFile) return null
         val expectedId = file.name.removeSuffix(".jsonl")
-        val scan = ZstdFrames.scan(file)
+        val scan = ZstdFrames.scan(file, repair = !readOnly)
         var fold: Fold? = null
         var truncateAt = -1L
         scan@ for (frameIndex in scan.frames.indices) {
@@ -245,7 +248,7 @@ object SessionLog {
                     // 首个有效事件必须是 header，且 id 与文件名一致
                     val id = obj.optString("id", "")
                     if (obj.optString("t", "") != TYPE_HEADER || id != expectedId) {
-                        quarantine(file)
+                        if (!readOnly) quarantine(file)
                         return null
                     }
                     fold = Fold(Header(id, obj.optLong("at", 0L)), -1L, JSONObject(), ArrayList(), ArrayList())
@@ -261,14 +264,18 @@ object SessionLog {
         if (fold == null) {
             // 空文件或整帧损坏以致解不出 header：按损坏处理
             if (scan.frames.isEmpty() && file.length() > 0L) {
-                quarantine(file)
+                if (!readOnly) quarantine(file)
                 return null
             }
             return null
         }
         if (truncateAt >= 0) {
-            ZstdFrames.truncateTo(file, truncateAt)
-            FileLog.log(TAG, "会话 " + fold.header.id + " 事件序号断号，按帧边界截断到 " + truncateAt + " 字节")
+            if (readOnly) {
+                FileLog.log(TAG, "只读读取：会话 " + fold.header.id + " 在 " + truncateAt + " 字节处断号，未截断")
+            } else {
+                ZstdFrames.truncateTo(file, truncateAt)
+                FileLog.log(TAG, "会话 " + fold.header.id + " 事件序号断号，按帧边界截断到 " + truncateAt + " 字节")
+            }
         }
         return fold
     }

@@ -1,12 +1,19 @@
 package com.zmf.agent.capability.port
 
-/** 浏览器标签快照。 */
+/**
+ * 浏览器标签快照。
+ *
+ * [owner] 区分「用户打开的标签」与「助手自己创建的标签」（user / agent），
+ * 模型据此决定接管既有标签还是新建；[silent] 表示该标签处于静默占用（用户不可见）。
+ */
 data class WebTabInfo(
     val id: String,
     val title: String,
     val url: String,
     val loading: Boolean,
-    val active: Boolean
+    val active: Boolean,
+    val owner: String = "user",
+    val silent: Boolean = false
 )
 
 /**
@@ -58,14 +65,30 @@ sealed interface DomResult {
  */
 interface WebControl {
 
-    /** 打开地址；[newTab] 为真时新建标签。 */
-    suspend fun open(sessionId: String, url: String, newTab: Boolean): DomResult
+    /**
+     * 打开地址；[newTab] 为真时新建标签。
+     *
+     * [appContext] 为工具侧传入的应用 Context：浏览页可能从未装配（静默态），
+     * 建标签需要它创建 WebView 实例；已有页面实例时可传 null。
+     */
+    suspend fun open(
+        sessionId: String,
+        url: String,
+        newTab: Boolean,
+        appContext: android.content.Context? = null
+    ): DomResult
 
     /** 该会话的标签列表。 */
     fun tabs(sessionId: String): List<WebTabInfo>
 
     /** 在指定标签执行动作；[tabId] 为空表示该会话的活动标签。 */
     suspend fun act(sessionId: String, tabId: String?, action: DomAction): DomResult
+
+    /**
+     * 静默与前台的双向切换：[foreground] 为真把标签挂回界面（用户可看到），
+     * 为假转静默（页面实例与租赁保留，用户不可见）。转换不重建页面、不重载。
+     */
+    suspend fun present(sessionId: String, tabId: String?, foreground: Boolean): DomResult
 
     /** 终止该会话某个标签的本次页面操作。 */
     fun abort(sessionId: String, tabId: String?, reason: String)

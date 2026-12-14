@@ -42,7 +42,7 @@ android {
         targetSdk = 28
         // 版本规则（2026-10-26 定）：首位/中位由用户定（助手可推荐），末位由助手按改动程度自行 +1；
         // 每次打包 versionCode 必须 +1（跨 versionName 也不重置），否则系统会拒绝以低版本覆盖安装
-        versionCode = 587
+        versionCode = 652
         versionName = "1.3.10"
     }
 
@@ -102,6 +102,8 @@ android {
 
     buildFeatures {
         compose = true
+        // 日志级别缺省（FileLog）：debug 构建 DEBUG、release 构建 INFO 需读 BuildConfig.DEBUG
+        buildConfig = true
     }
 
     packaging {
@@ -133,6 +135,9 @@ dependencies {
     implementation("androidx.savedstate:savedstate:1.5.0")
     implementation(libs.salt.ui)
     implementation(libs.okhttp)
+    // androidx.webkit：无痕窗口走 MULTI_PROFILE 命名 Profile（ProfileStore / WebViewCompat.setProfile）。
+    // 运行时按 WebViewFeature.isFeatureSupported 探测，设备不支持时回退「退出清 Cookie＋存储」补偿法。
+    implementation("androidx.webkit:webkit:1.11.0")
     implementation(libs.coroutines.android)
     // Shizuku：借 shell(uid 2000) 通道做权限授予；provider 由 Manifest 里的 ShizukuProvider 提供
     implementation(libs.shizuku.api)

@@ -29,8 +29,11 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -43,6 +46,8 @@ import com.zmf.agent.core.model.FileKind
 import com.zmf.agent.core.model.FileKinds
 import com.zmf.agent.core.store.WorkspaceIo
 import com.zmf.agent.uikit.common.NoticeCenter
+import com.zmf.agent.uikit.common.SaltMenuPopover
+import com.zmf.agent.uikit.common.SaltMenuRow
 import com.zmf.agent.uikit.common.TopIconButton
 import com.zmf.agent.uikit.common.blockTapsOnly
 import com.zmf.agent.uikit.glass.GlassScaffold
@@ -59,8 +64,11 @@ import kotlin.math.abs
 /**
  * 预览页：顶栏 + 标签条 + 正文，与「计划」「浏览」同一套交互与层级。
  *
- * 标签只装「用户点开过的文件」，按打开顺序排列，可切换、可关闭；关掉最后一条即退回主页，
- * 顶栏入口随之消失。产物全集不在这里——它在每一轮的回复末尾。
+ * 标签条装两类标签：用户点开过的文件标签，与承载工作区逐级目录导航的「管理」标签页
+ * （由控制台或标签区加号打开），按打开顺序排列，可切换、可关闭。没有管理页时关掉最后一个
+ * 文件标签页会自动打开管理页；关掉管理页且再无文件标签时才退回主页，顶栏入口随之消失。
+ * 右上角动作随场景变化：管理页＝重新读取 / 搜索文件 / 转发，文件页＝刷新 / 转发。
+ * 产物全集不在这里——它在每一轮的回复末尾。
  */
 @Composable
 internal fun PreviewPage(
@@ -74,6 +82,11 @@ internal fun PreviewPage(
     // 每个标签的正文状态（滚动位置、已展开的 PDF 页）各自保存：切回来仍在原处
     val holder = rememberSaveableStateHolder()
 
+    // 管理标签页的目录导航状态按会话各一份：进入页面即对准当前会话，
+    // 标签条、正文与顶栏动作都从这一份取当前目录与跳转栈
+    FileBrowserState.switchTo(PreviewTabs.ownerSessionId)
+    val nav = FileBrowserState.currentOrNew()
+
     // 顶栏随滑动收起（与 via 同一套判定）：一次手势结束时看竖直位移，
     // 超过 36dp 且以竖直为主才切换——上移收起，下移展开；轻触正文任意位置直接唤出。
     var headerVisible by remember { mutableStateOf(true) }
@@ -81,13 +94,18 @@ internal fun PreviewPage(
     val tapSlop = with(LocalDensity.current) { 8.dp.toPx() }
     // 切换标签回到展开：新标签的阅读位置与上一份无关
     LaunchedEffect(active?.path) { headerVisible = true }
+    // 顶栏「更多」面板：按钮锚点（窗口坐标）与开关，按场景各一份菜单
+    var moreOpen by remember { mutableStateOf(false) }
+    var moreAnchor by remember { mutableStateOf<Rect?>(null) }
 
     /** docx 正文由 WebView 自己滚动，竖滑判定在它的 View 层完成；true 表示应收起顶栏。 */
     fun onWebHide(hide: Boolean) {
         headerVisible = !hide
     }
 
-    // 最后一条标签被关掉：这一页已无内容，退回主页
+    // 最后一条标签被关掉：这一页已无内容，退回主页。
+    // 关文件标签的连带（无管理页时自动开管理页）在 PreviewTabs.close 内完成，
+    // 因此清单变空只剩「关掉管理页且再无文件标签」这一条路径
     LaunchedEffect(tabs.size) {
         if (tabs.isEmpty()) onBack()
     }
@@ -99,9 +117,9 @@ internal fun PreviewPage(
         color = MaterialTheme.colorScheme.background
     ) {
         val version = PreviewTabs.versionOf(active?.path)
-        // 版本进键：文件被改写后重新取一次来源，正文随之重读
+        // 版本进键：文件被改写后重新取一次来源，正文随之重读；管理页没有文件正文，来源置空
         val source = remember(active?.path, version, io.displayRoot, io.isSaf) {
-            active?.let { previewSourceOf(io, it.path) }
+            active?.takeIf { !it.manage }?.let { previewSourceOf(io, it.path) }
         }
         // 本次进入页面后改过的文件：只留一行说明，不打断阅读
         var refreshed by remember { mutableStateOf(emptySet<String>()) }
@@ -109,6 +127,7 @@ internal fun PreviewPage(
         val pdfPages = remember { mutableStateMapOf<String, Pair<Int, Int>>() }
         LaunchedEffect(active?.path, source?.version) {
             val path = active?.path ?: return@LaunchedEffect
+            if (active?.manage == true) return@LaunchedEffect
             if (PreviewTabs.observe(path, source?.version ?: 0L)) refreshed = refreshed + path
         }
 
@@ -120,31 +139,101 @@ internal fun PreviewPage(
                 // 自带底色关掉：带区要透出后面的玻璃面，否则玻璃被这层不透明底色盖掉
                 HideableHeader(visible = headerVisible, opaque = false) {
                     TabHeaderRow(
-                        items = tabs.map { TabStripItem(key = it.path, label = FileKinds.nameOf(it.path)) },
+                        items = tabs.map {
+                            TabStripItem(
+                                key = it.path,
+                                // 文件侧的管理标签页用户口径叫「文件」（web 侧叫「新标签页」）
+                                label = if (it.manage) "文件" else FileKinds.nameOf(it.path)
+                            )
+                        },
                         selectedKey = active?.path,
                         onSelect = { path -> PreviewTabs.activate(path) },
                         onClose = { path -> PreviewTabs.close(path) },
-                        onBack = onBack
+                        onBack = onBack,
+                        // 标签区加号：打开（或聚焦）管理标签页；已在「文件」页时不再画（无处可去）
+                        onAddTab = if (active?.manage == true) null else { { PreviewTabs.openManage() } }
                     ) {
-                        // 分享固定在最右上角：md、pdf、docx、图片、打不开的格式一律同一位置，
-                        // 各页正文布局可以不同，这个入口不许动；文件已不存在时不给这个入口
-                        if (source != null && source.exists) {
+                        // 右上角按钮按场景显隐（不置灰）：紧凑 32dp 图标，给标签条让出宽度。
+                        // 管理页＝搜索 + 更多（重新读取 / 转发当前目录）；文件页＝分享 + 更多（刷新）
+                        if (active?.manage == true) {
                             TopIconButton(
-                                icon = DshIcons.Share,
-                                contentDescription = "分享",
-                                onClick = {
-                                    // 缓存副本可能是几十兆，放到后台线程，避免点击时卡住界面
-                                    scope.launch {
-                                        when (shareExternally(context, source)) {
-                                            ShareResult.SHARED -> Unit
-                                            ShareResult.NO_RECEIVER ->
-                                                NoticeCenter.info("系统内没有可接收该文件的应用")
-                                            ShareResult.FAILED ->
-                                                NoticeCenter.info("无法准备分享所需的文件副本，请稍后重试")
+                                icon = DshIcons.Search,
+                                contentDescription = "搜索文件",
+                                size = 32.dp,
+                                onClick = { nav.searchOpen = true }
+                            )
+                            Box(
+                                modifier = Modifier.onGloballyPositioned { coords ->
+                                    moreAnchor = coords.boundsInRoot()
+                                }
+                            ) {
+                                TopIconButton(
+                                    icon = DshIcons.More,
+                                    contentDescription = "更多操作",
+                                    size = 32.dp,
+                                    onClick = { moreOpen = true }
+                                )
+                            }
+                            moreAnchor?.let { anchor ->
+                                if (moreOpen) {
+                                    SaltMenuPopover(anchor = anchor, onDismiss = { moreOpen = false }) {
+                                        SaltMenuRow("重新读取") {
+                                            moreOpen = false
+                                            nav.reloadEpoch++
+                                            PreviewTabs.refreshAll()
+                                        }
+                                        SaltMenuRow("转发当前目录") {
+                                            moreOpen = false
+                                            scope.launch {
+                                                shareDirectoryPath(context, currentDisplayPath(io, nav))
+                                            }
                                         }
                                     }
                                 }
-                            )
+                            }
+                        } else {
+                            // 分享：md、pdf、docx、图片、打不开的格式一律同一位置；文件已不存在时不给这个入口
+                            if (source != null && source.exists) {
+                                TopIconButton(
+                                    icon = DshIcons.Share,
+                                    contentDescription = "分享",
+                                    size = 32.dp,
+                                    onClick = {
+                                        // 缓存副本可能是几十兆，放到后台线程，避免点击时卡住界面
+                                        scope.launch {
+                                            when (shareExternally(context, source)) {
+                                                ShareResult.SHARED -> Unit
+                                                ShareResult.NO_RECEIVER ->
+                                                    NoticeCenter.info("系统内没有可接收该文件的应用")
+                                                ShareResult.FAILED ->
+                                                    NoticeCenter.info("无法准备分享所需的文件副本，请稍后重试")
+                                            }
+                                        }
+                                    }
+                                )
+                            }
+                            Box(
+                                modifier = Modifier.onGloballyPositioned { coords ->
+                                    moreAnchor = coords.boundsInRoot()
+                                }
+                            ) {
+                                TopIconButton(
+                                    icon = DshIcons.More,
+                                    contentDescription = "更多操作",
+                                    size = 32.dp,
+                                    onClick = { moreOpen = true }
+                                )
+                            }
+                            moreAnchor?.let { anchor ->
+                                if (moreOpen) {
+                                    SaltMenuPopover(anchor = anchor, onDismiss = { moreOpen = false }) {
+                                        SaltMenuRow("刷新") {
+                                            moreOpen = false
+                                            active?.path?.let { PreviewTabs.refresh(it) }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -209,36 +298,45 @@ internal fun PreviewPage(
                         label = "preview-body"
                     ) { path ->
                         val tab = tabs.firstOrNull { it.path == path } ?: return@AnimatedContent
-                        // 每份正文各自取来源：淡出中的那一份仍读自己的路径与版本
-                        val tabVersion = PreviewTabs.versionOf(tab.path)
-                        val tabSource = remember(tab.path, tabVersion, io.displayRoot, io.isSaf) {
-                            previewSourceOf(io, tab.path)
-                        }
                         // 标签身份即状态键：切换时各自的位置与展开情况跟着走，切回来接在原处
                         holder.SaveableStateProvider(tab.path) {
                             key(tab.path) {
-                                Column(modifier = Modifier.fillMaxSize()) {
-                                    val pages = pdfPages[tab.path]
-                                    val pageText = if (tabSource.kind == FileKind.PDF && pages != null && pages.second > 0) {
-                                        " · 第 " + (pages.first + 1) + " / " + pages.second + " 页"
-                                    } else {
-                                        ""
+                                if (tab.manage) {
+                                    // 管理标签页：工作区逐级目录导航（路径条 + 目录列表 + 搜索）
+                                    WorkspaceManageBody(
+                                        io = io,
+                                        nav = nav,
+                                        onOpenFile = { absolute -> PreviewTabs.open(absolute) },
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                } else {
+                                    val tabVersion = PreviewTabs.versionOf(tab.path)
+                                    val tabSource = remember(tab.path, tabVersion, io.displayRoot, io.isSaf) {
+                                        previewSourceOf(io, tab.path)
                                     }
-                                    PreviewFileHeader(tabSource, pageText)
-                                    if (refreshed.contains(tab.path) && tabSource.exists) {
-                                        Text(
-                                            text = "文件已更新",
-                                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
-                                            fontSize = 11.sp,
-                                            color = UiColors.subText
+                                    Column(modifier = Modifier.fillMaxSize()) {
+                                        val pages = pdfPages[tab.path]
+                                        val pageText = if (tabSource.kind == FileKind.PDF && pages != null && pages.second > 0) {
+                                            " · 第 " + (pages.first + 1) + " / " + pages.second + " 页"
+                                        } else {
+                                            ""
+                                        }
+                                        PreviewFileHeader(tabSource, pageText)
+                                        if (refreshed.contains(tab.path) && tabSource.exists) {
+                                            Text(
+                                                text = "文件已更新",
+                                                modifier = Modifier.padding(horizontal = 20.dp, vertical = 2.dp),
+                                                fontSize = 11.sp,
+                                                color = UiColors.subText
+                                            )
+                                        }
+                                        PreviewBody(
+                                            source = tabSource,
+                                            modifier = Modifier.weight(1f).fillMaxWidth(),
+                                            onPdfPage = { page, total -> pdfPages[tab.path] = page to total },
+                                            onWebHide = { hide -> onWebHide(hide) }
                                         )
                                     }
-                                    PreviewBody(
-                                        source = tabSource,
-                                        modifier = Modifier.weight(1f).fillMaxWidth(),
-                                        onPdfPage = { page, total -> pdfPages[tab.path] = page to total },
-                                        onWebHide = { hide -> onWebHide(hide) }
-                                    )
                                 }
                             }
                         }
@@ -433,6 +531,26 @@ internal enum class ShareResult {
 
     /** 副本没做出来，或取授权地址失败。 */
     FAILED
+}
+
+/**
+ * 管理页的「转发」：目录没法作为文件交给外部应用，改为把当前目录的绝对路径以文本发出。
+ *
+ * 这是 DSH「在文件资源管理器中打开」的我方替代（调研汇总偏离项 #6——DSH 的桌面菜单族没有对应物），
+ * 转发的对象由「文件」扩展到「目录位置」：接收方可以拿路径去文件管理器或会话里继续操作。
+ */
+internal fun shareDirectoryPath(context: Context, path: String) {
+    val send = Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        putExtra(Intent.EXTRA_TEXT, path)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    try {
+        context.startActivity(Intent.createChooser(send, "转发目录路径"))
+    } catch (e: Exception) {
+        FileLog.log("preview", "转发目录路径失败：" + (e.message ?: e.javaClass.simpleName))
+        NoticeCenter.info("系统内没有可接收该路径的应用")
+    }
 }
 
 /**

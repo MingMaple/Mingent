@@ -1,6 +1,5 @@
 package com.zmf.agent.uikit.components.salt
 
-import androidx.compose.animation.core.animate
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
@@ -25,17 +24,19 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.zmf.agent.uikit.gesture.LocalSwipeArbiter
 import com.zmf.agent.uikit.gesture.LocalSwipeBack
+import com.zmf.agent.uikit.gesture.SwipeArbiterRegistry
 import com.zmf.agent.uikit.gesture.SwipeBackTrack
 import com.zmf.agent.uikit.gesture.SwipeBinder
 import com.zmf.agent.uikit.gesture.SwipeSpec
 import com.zmf.agent.uikit.gesture.SwipeTuning
 import com.zmf.agent.uikit.gesture.XOwner
 import com.zmf.agent.uikit.gesture.swipeArbiter
-import com.zmf.agent.uikit.theme.Motion
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.launch
 import kotlin.math.abs
+
+/** 左滑返回的起手区：只有落在屏幕左缘这么多以内的按下才认作「返回手势」。 */
+private val BACK_EDGE_DP = 32.dp
 
 /*
  * progress 只有三个写入方，依靠「谁在何时可写」互斥，不得新增第四个：
@@ -43,8 +44,9 @@ import kotlin.math.abs
  * 1. 手指：横向仲裁器判定本段横滑归本层后，逐帧交来的位移（见 uikit/gesture/HorizontalSwipe.kt）；
  * 2. 手指在关闭态进入左滑返回通道：向左不修改 progress（面板不得被推出画面），只写左滑返回
  *    的位移通道；通道内（本段 travel<0）的向右回拖同样写该通道（把行程与位移往回减），
- *    松手越过行程阈值时回调一次 onSwipeLeft；
- * 3. 弹簧：SettleSlot 中唯一的 animate 协程，只能由 requestSettle 启动；启动前先取消上一个，
+ *    松手越过行程阈值时回调一次 onSwipeLeft（返回是否离开了当前页）；
+ * 3. 弹簧：SettleController（SwipeSettle.kt，D5 起全库一份）中唯一的 animate 协程，只能由
+ *    requestSettle 启动；启动前先取消上一个，
  *    并通过 epoch 丢弃被取消协程可能已排入下一帧的写入。
  *
  * 规则：任何事件都不得自行 scope.launch 一段 animate。要么直接写 progress（跟手），
@@ -63,20 +65,11 @@ import kotlin.math.abs
  * 内容区横向占有声明）。新增页面只需给同一个 Modifier 换参数，不得另写一套 pointerInput。
  */
 
-/** 吸附协程的唯一槽位；细节见文件顶部的互斥说明。 */
-private class SettleSlot {
-    var job: Job? = null
-    var target = 0f
+/** 吸附协程的槽位与写入规则收口在 [SettleController]（D5：与整窗页共用一份，见 SwipeSettle.kt）。 */
 
-    // 旧协程被取消时可能已排入下一帧的写入，通过代次予以拦截
-    var epoch = 0
-
-    // 按下瞬间的进度与弹簧状态：用于「本次只是点击」时把让位的弹簧恢复原位
-    var pressStart = 0f
-    var pressWasSettling = false
-}
-
-/** 关闭态左滑的累计位移与「本次手势已触发」标记；使用普通类而非 State，避免每帧触发重组。 */
+/**
+ * 关闭态左滑的累计位移与「本次手势已触发」标记；使用普通类而非 State，避免每帧触发重组。
+ */
 private class LeftSwipeState {
     var travel = 0f
     var fired = false
@@ -85,16 +78,6 @@ private class LeftSwipeState {
         travel = 0f
         fired = false
     }
-}
-
-/**
- * 左滑返回位移的归位弹簧槽位，与 [SettleSlot] 同理独占一个协程：
- * 目标恒为本次手势按下时的位移绝对值（不是 0，见 [SwipeBackTrack] 的零点说明）。
- */
-private class BackSlot {
-    var job: Job? = null
-    var epoch = 0
-    var pressStart = 0f
 }
 
 /**
@@ -123,7 +106,7 @@ fun SaltDrawer(
     onOpenChange: (Boolean) -> Unit,
     panelWidth: Dp = 304.dp,
     openEnabled: Boolean = true,
-    onSwipeLeft: (() -> Unit)? = null,
+    onSwipeLeft: (() -> Boolean)? = null,
     xOwner: () -> XOwner = { XOwner.AUTO },
     panel: @Composable () -> Unit,
     content: @Composable () -> Unit
@@ -131,14 +114,24 @@ fun SaltDrawer(
     val scope = rememberCoroutineScope()
     val panelPx = with(LocalDensity.current) { panelWidth.toPx() }
     var progress by remember { mutableFloatStateOf(if (open) 1f else 0f) }
+    // 左滑返回只在「从屏幕左缘起手」时成立（与系统返回手势同一语义）：
+    // 页面内部的任意横向拖动归内容（网页横滚、标签条、列表），不得把整页拉走。
+    val backEdgePx = with(LocalDensity.current) { BACK_EDGE_DP.toPx() }
+    var downX by remember { mutableFloatStateOf(0f) }
     // 关闭状态下的点按层仅在越过阈值时增删；经 derivedStateOf 收敛，避免跟手拖动期间逐帧重组
     val scrimVisible by remember { derivedStateOf { progress > 0.02f } }
 
-    val settleSlot = remember { SettleSlot() }
-    val swipe = remember { LeftSwipeState() }
+    // progress 与左滑返回位移各一个弹簧写入器（D5：cancel/request 的时序规则全库一份）
     val back = remember { SwipeBackTrack() }
-    val backSlot = remember { BackSlot() }
+    val settle = remember { SettleController(scope, { progress }, { progress = it }) }
+    val backSettle = remember { SettleController(scope, { back.offset.floatValue }, { back.offset.floatValue = it }) }
+    val swipe = remember { LeftSwipeState() }
     val binder = remember { SwipeBinder() }
+    // D4：本层是全应用唯一挂仲裁器的地方。整窗页（SaltFullPane）等内层容器把自己的落点
+    // 经 LocalSwipeArbiter 上交到这里，由本层同一台状态机统一判定；登记处在内容子树内下发，
+    // 因此抽屉面板（panel）不在登记范围内——面板上的横滑只归本层，与旧单机行为一致。
+    val registry = remember { SwipeArbiterRegistry() }
+    binder.inner = registry.binders
 
     // 上层每次重组都会提供新的 lambda；经 rememberUpdatedState 保存后，长生命周期对象
     // 始终获取当前实例，无需因 lambda 身份变化重建
@@ -148,47 +141,14 @@ fun SaltDrawer(
     val currentOpenEnabled by rememberUpdatedState(openEnabled)
     val currentXOwner by rememberUpdatedState(xOwner)
 
-    // 将 progress 交还手指：手指按下或请求新目标时调用
-    fun cancelSettle() {
-        settleSlot.job?.cancel()
-        settleSlot.job = null
-        settleSlot.epoch++
-    }
-
-    // 弹簧的唯一入口。同一目标正在吸附时直接复用：松手路径与 LaunchedEffect(open) 会先后
-    // 各请求一次相同 target；若每次均取消后重启，弹簧速度会被清零、轨迹重新起步，
-    // 产生可见顿挫。
-    fun requestSettle(target: Float) {
-        val running = settleSlot.job?.isActive == true
-        if (running) {
-            if (settleSlot.target == target) return
-            settleSlot.job?.cancel()
-        } else if (abs(progress - target) < 0.001f) {
-            // 已贴边时无需执行弹簧动画（每次翻页额外播放一帧并无意义）
-            progress = target
-            return
-        }
-        settleSlot.target = target
-        val epoch = ++settleSlot.epoch
-        settleSlot.job = scope.launch {
-            animate(progress, target, animationSpec = Motion.spring()) { value, _ ->
-                if (epoch == settleSlot.epoch) {
-                    progress = value
-                }
-            }
-            if (epoch == settleSlot.epoch) {
-                progress = target
-                settleSlot.job = null
-            }
-        }
-    }
+    // 弹簧的唯一入口在 SettleController（D5 合并前为本文件局部函数，规则与整窗页逐行同构）
 
     // 松手与翻页结束的唯一出口：状态交由 onOpenChange 驱动 LaunchedEffect(open) 收口，
     // 同时请求一次吸附，覆盖「状态未变化、LaunchedEffect 不会重跑」的情况（关闭状态下拉到一半又松回，
     // open 始终为 false）。相同目标的重复请求由 requestSettle 去重，不会二次驱动。
     fun releaseTo(target: Float) {
         currentOnOpenChange(target == 1f)
-        requestSettle(target)
+        settle.requestSettle(target)
     }
 
     // 松手吸附的唯一判据：速度越过 FLING_VELOCITY 直达端点，否则按位置吸附
@@ -203,38 +163,35 @@ fun SaltDrawer(
     // 标记保证同一段手势只回调一次——提交路径与松手路径只隔几帧，重复回调会返回两次页面。
     // 提交的同时记下触发源（手势）：页面层的退场方向据此选同向（见 SaltSwipeBack.kt 与
     // ChatPageLayers.PageSlide）。没有返回落点时不置位——不给一个正在退场的页面中途改方向。
-    fun fireLeftSwipe() {
-        if (swipe.fired) return
-        val exit = currentOnSwipeLeft ?: return
-        swipe.fired = true
-        back.exitedByGesture = true
-        exit()
-    }
-
-    // 归位弹簧让位：手指按下时调用，位移交还手指（与 cancelSettle 同理，只是另一条通道）
+    // 归位弹簧让位：手指按下时调用，位移交还手指（与 progress 的 cancel 同理，只是另一条通道）
     fun cancelBackSettle() {
-        backSlot.job?.cancel()
-        backSlot.job = null
-        backSlot.epoch++
+        backSettle.cancel()
     }
 
     // 未越过行程阈值松手：页面按同一根弹簧回到按下时的位置。目标不是 0——累计位移从不归零，
     // 归零会把上一页离场时手指走过的那段位移一并抹掉（见 SaltSwipeBack.kt 的零点说明）。
+    // 这里不做「在跑复用」（与 progress 的吸附不同）：归位目标恒为按下时的位移，重复请求
+    // 直接以新代次顶掉旧弹簧。
     fun requestBackReset() {
-        val target = backSlot.pressStart
+        val target = backSettle.slot.pressStart
         if (abs(back.offset.floatValue - target) < 0.5f) {
             back.offset.floatValue = target
             return
         }
-        val epoch = ++backSlot.epoch
-        backSlot.job = scope.launch {
-            animate(back.offset.floatValue, target, animationSpec = Motion.spring()) { value, _ ->
-                if (epoch == backSlot.epoch) back.offset.floatValue = value
-            }
-            if (epoch == backSlot.epoch) {
-                back.offset.floatValue = target
-                backSlot.job = null
-            }
+        backSettle.launchSettle(target)
+    }
+
+    fun fireLeftSwipe() {
+        if (swipe.fired) return
+        val exit = currentOnSwipeLeft ?: return
+        swipe.fired = true
+        // 返回 true＝页面真的走了（退场动画接上，位移通道留给下一页做零点）；
+        // 返回 false＝这次返回被页内消费（新标签页二级页、文件目录栈、网页历史），页仍在原层，
+        // 跟随位移必须弹回原位——否则页面停在半挪开的位置，露出下面的主页。
+        if (exit()) {
+            back.exitedByGesture = true
+        } else {
+            requestBackReset()
         }
     }
 
@@ -274,7 +231,7 @@ fun SaltDrawer(
 
     LaunchedEffect(open) {
         // 手指路径仅修改 open，实际吸附统一在此处收口
-        requestSettle(if (open) 1f else 0f)
+        settle.requestSettle(if (open) 1f else 0f)
         // 合上后左滑需可再次使用
         if (!open) swipe.reset()
     }
@@ -293,7 +250,8 @@ fun SaltDrawer(
                     // 否则方向翻向右的瞬间 canTake 变假，仲裁器退回待定，回拖的抵消就断了。
                     currentOpenEnabled || swipe.travel < 0f
                 } else {
-                    progress > 0f || currentOnSwipeLeft != null
+                    progress > 0f ||
+                        (currentOnSwipeLeft != null && downX <= backEdgePx)
                 }
             },
             // 落点：方向许可已由 canTake 判过，这里按当前进度写入；已贴边原地不动。
@@ -309,12 +267,13 @@ fun SaltDrawer(
             },
             // 抽屉已展开时横滑的唯一语义是关闭：内容区（pager）不得继续翻页
             xOwner = { if (progress > 0f) XOwner.FREE else currentXOwner() },
-            onDown = {
-                settleSlot.pressStart = progress
-                settleSlot.pressWasSettling = settleSlot.job?.isActive == true
-                if (settleSlot.pressWasSettling) cancelSettle()
+            onDown = { x ->
+                downX = x
+                settle.slot.pressStart = progress
+                settle.slot.pressWasSettling = settle.slot.job?.isActive == true
+                if (settle.slot.pressWasSettling) settle.cancel()
                 // 左滑返回的归位弹簧同样让位；让位时不重记零点，否则半路归位再抬手会停在中间
-                if (backSlot.job?.isActive != true) backSlot.pressStart = back.offset.floatValue
+                if (backSettle.slot.job?.isActive != true) backSettle.slot.pressStart = back.offset.floatValue
                 cancelBackSettle()
                 swipe.reset()
                 // 新手势开始即回到默认口径：按钮 / 返回键的退场保持原方向，只有本段真的
@@ -331,19 +290,19 @@ fun SaltDrawer(
                     if (commit) fireLeftSwipe() else requestBackReset()
                 } else {
                     // 上一次归位被按下打断后没有走完：补一次，页面不能停在中间
-                    if (abs(back.offset.floatValue - backSlot.pressStart) > 0.5f) requestBackReset()
+                    if (abs(back.offset.floatValue - backSettle.slot.pressStart) > 0.5f) requestBackReset()
                     // 本页不允许开抽屉时，向右的甩动不得把抽屉打开：progress 恒为 0，不吸附即可
                     if (currentOpenEnabled || velocity <= 0f) releaseTo(settleTarget(velocity))
                 }
             },
             onIdle = {
-                if (settleSlot.pressWasSettling &&
-                    abs(progress - settleSlot.pressStart) < SwipeTuning.TAP_PROGRESS_SLOP
+                if (settle.slot.pressWasSettling &&
+                    abs(progress - settle.slot.pressStart) < SwipeTuning.TAP_PROGRESS_SLOP
                 ) {
-                    requestSettle(if (currentOpen) 1f else 0f)
+                    settle.requestSettle(if (currentOpen) 1f else 0f)
                 }
                 // 只点击、未拖动：被打断的归位弹簧接着走完
-                if (abs(back.offset.floatValue - backSlot.pressStart) > 0.5f) requestBackReset()
+                if (abs(back.offset.floatValue - backSettle.slot.pressStart) > 0.5f) requestBackReset()
             }
         )
     )
@@ -354,7 +313,10 @@ fun SaltDrawer(
             .swipeArbiter(binder)
     ) {
         // 页面层整体右移，抽屉同步从左侧补入等宽区域，两者拼缝均位于 panelPx * progress
-        CompositionLocalProvider(LocalSwipeBack provides back) {
+        CompositionLocalProvider(
+            LocalSwipeBack provides back,
+            LocalSwipeArbiter provides registry
+        ) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()

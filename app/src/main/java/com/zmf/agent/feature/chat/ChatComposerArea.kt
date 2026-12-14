@@ -46,6 +46,7 @@ import com.zmf.agent.infra.llm.ProviderCatalog
 import com.zmf.agent.uikit.theme.Palette
 import com.zmf.agent.uikit.theme.UiColors
 import com.zmf.agent.uikit.gesture.blockHorizontalAtEdge
+import com.zmf.agent.uikit.common.NoticeCenter
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -426,6 +427,8 @@ internal fun ChatComposerArea(
                                 }
                                 // 上下文仅保留「洞察」一个入口：从加号面板进入的同样为主页，返回时回主页
                                 ComposerCommand.CONTEXT -> openContextHub(true)
+                                // 控制台：进中转页（工作区文件 / 浏览器 / 新建终端，进入目标页后销毁中转页）
+                                ComposerCommand.CONSOLE -> ui.page.value = AppPage.CONSOLE
                             }
                         },
                         status = composerStatus,

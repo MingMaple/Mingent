@@ -44,13 +44,18 @@ import com.zmf.agent.uikit.gesture.SaltSwipeBack
 import com.zmf.agent.uikit.layout.LocalUiWindow
 import com.zmf.agent.uikit.theme.Motion
 import kotlinx.coroutines.launch
+import com.zmf.agent.feature.chat.BrowserHolder
 import com.zmf.agent.feature.chat.BrowserPage
 import com.zmf.agent.feature.chat.AppPage
 import com.zmf.agent.feature.chat.ChatUiState
 import com.zmf.agent.feature.chat.ChatViewModel
+import com.zmf.agent.feature.chat.ConsolePage
 import com.zmf.agent.feature.chat.PlanPage
 import com.zmf.agent.feature.chat.PreviewPage
+import com.zmf.agent.feature.chat.PreviewTabs
 import com.zmf.agent.feature.chat.SubAgentPage
+import com.zmf.agent.feature.terminal.TerminalActivity
+import android.content.Intent
 import com.zmf.agent.uikit.common.NoticeCenter
 import com.zmf.agent.uikit.common.NoticeTone
 
@@ -390,13 +395,37 @@ internal fun ChatPageLayers(
             )
         }
 
+        // 控制台：加号面板「控制台」入口的中转页。三个键各自替换 page：
+        // 进入目标页即本页销毁，返回键与左滑都落在目标页自己的语义上，不会回到控制台。
+        // 「工作区文件」先开（或聚焦）管理标签页再进预览页，会话顶栏的文件图标随之出现。
+        PageSlide(visible = page == AppPage.CONSOLE, swipeBack = true) {
+            ConsolePage(
+                onWorkspaceFiles = {
+                    PreviewTabs.openManage()
+                    page = AppPage.PREVIEW
+                },
+                onBrowser = {
+                    // 从控制台进入浏览页：先建（或聚焦）web 新标签页再进页——标签由入口创建，
+                    // 不是只挂层；顶栏 web 图标按「存在非静默标签」点亮，关闭该标签即熄灭。
+                    // 从控制台进来没有来路：返回即回主页
+                    BrowserHolder.openManageTab(context)
+                    ui.browserReturnPage.value = null
+                    page = AppPage.BROWSER
+                },
+                onTerminal = {
+                    context.startActivity(Intent(context, TerminalActivity::class.java))
+                },
+                onBack = { page = null }
+            )
+        }
+
         // 产物预览：与计划、浏览同层次的一页。卡片、正文里的产物路径、顶栏图标都进这里。
         // 从预览页点网页链接时本层保持可见（浏览页在其上方），返回即回到原来的阅读位置
         PageSlide(
             visible = page == AppPage.PREVIEW ||
                 (page == AppPage.BROWSER && ui.browserReturnPage.value == AppPage.PREVIEW),
-            // 本层自带左滑返回；仅在本页位于最前时跟手：被浏览器盖住时它不位移，
-            // 返回后也不会带着残留位移
+            // 本层自带左滑跟手；仅在本页位于最前时跟手：被浏览器盖住时它不位移。
+            // 左滑落到哪由 ChatShell 统一派发系统返回（见那里），本层只做跟手位移。
             swipeBack = true,
             followSwipe = page == AppPage.PREVIEW
         ) {
@@ -407,7 +436,8 @@ internal fun ChatPageLayers(
         }
 
         // 内置浏览器：点击回复中的链接即滑入。返回先退网页历史，退到头才回落点：
-        // 从预览页进来的回预览页，从主页进来的回主页（页面实例不销毁）
+        // 从预览页进来的回预览页，从主页进来的回主页（页面实例不销毁）。
+        // 左滑跟手由 SaltSwipeBack 给；左滑落到哪由 ChatShell 统一派发系统返回（与返回键同链）。
         AnimatedVisibility(
             visible = page == AppPage.BROWSER,
             enter = slideInHorizontally(Motion.spring()) { it },
@@ -419,7 +449,9 @@ internal fun ChatPageLayers(
             modifier = Modifier.fillMaxSize()
         ) {
             SaltSwipeBack {
-                BrowserPage(onBack = { page = ui.browserExitTarget() })
+                BrowserPage(onBack = {
+                    page = ui.browserExitTarget()
+                })
             }
         }
 

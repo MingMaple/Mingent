@@ -33,6 +33,7 @@ import com.zmf.agent.feature.chat.BrowserState
 import com.zmf.agent.feature.chat.ChatItem
 import com.zmf.agent.feature.chat.ChatUiState
 import com.zmf.agent.feature.chat.ChatViewModel
+import com.zmf.agent.feature.chat.PreviewTabs
 import com.zmf.agent.uikit.components.salt.SaltDrawer
 import com.zmf.agent.uikit.gesture.XOwner
 import com.zmf.agent.uikit.layout.LocalUiWindow
@@ -145,15 +146,25 @@ internal fun ChatShell(
                         }
                     }
                 } else {
-                    // 三页（计划/预览/浏览）不允许右滑拉开抽屉，改为左滑返回；
+                    // 四页（计划/预览/浏览/控制台）不允许右滑拉开抽屉，改为左滑返回；
                     // 是否允许开抽屉、横滑归谁、左滑落到哪，三者都由外层声明，页面不各写一套。
+                    // 左滑＝系统返回：统一经 onBackPressedDispatcher 派发，与返回键、系统返回手势
+                    // 走同一条链（新标签页二级页 → 网页历史 / 文件目录栈 → 回会话主页且不关标签页），
+                    // 不在各页面里另写一份「左滑退到哪」。
+                    val backDispatcher =
+                        androidx.activity.compose.LocalOnBackPressedDispatcherOwner.current
+                            ?.onBackPressedDispatcher
                     val swipeBackOnly = page == AppPage.PLAN || page == AppPage.PREVIEW ||
-                        page == AppPage.BROWSER
-                    val swipeBack: (() -> Unit)? = when (page) {
-                        AppPage.PLAN, AppPage.PREVIEW -> ({ page = null })
-                        AppPage.BROWSER -> ({ page = ui.browserExitTarget() })
-                        else -> null
-                    }
+                        page == AppPage.BROWSER || page == AppPage.CONSOLE
+                    val swipeBack: (() -> Boolean)? = if (swipeBackOnly) {
+                        ({
+                            val before = ui.page.value
+                            backDispatcher?.onBackPressed()
+                            // 页面是否真的离开：被页内消费（二级页/目录栈/网页历史）时为 false，
+                            // 抽屉据此把跟随位移弹回原位
+                            ui.page.value != before
+                        })
+                    } else null
                     SaltDrawer(
                         open = drawerOpen,
                         onOpenChange = { drawerOpen = it },

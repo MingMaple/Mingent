@@ -47,7 +47,10 @@ internal object BrowserAutomation : WebControl {
     /** 抽取文本上限。 */
     private const val MAX_CHARS = 20_000
 
-    private val UNAVAILABLE = DomResult.Failure("E_BROWSER_UNAVAILABLE", "请用户先打开浏览页")
+    private val UNAVAILABLE = DomResult.Failure(
+        "E_BROWSER_UNAVAILABLE",
+        "网页控制尚未就绪：请在会话里打开一次网页后再试，或稍后重试"
+    )
 
     private val ABORTED = DomResult.Failure("E_USER_ABORTED", "用户手动终止了此次页面操作")
 
@@ -57,15 +60,22 @@ internal object BrowserAutomation : WebControl {
         "该会话还没有打开浏览页；请先在这条会话里打开浏览页，或换到已打开浏览页的那条会话"
     )
 
-    /** 端口是否已由浏览页装配。 */
+    /** 端口装配引用计数：浏览页组合时 +1、离开时 -1。**只作计数**——离开页面不再解除
+     * 租赁、不再丢弃排队命令（契约决定：端口生命周期脱离页面装配），
+     * 可用性由 [installed] 承担：浏览页装配过一次或工具侧注入过 Context 即常驻。 */
+    private val refs = java.util.concurrent.atomic.AtomicInteger(0)
+
     @Volatile
-    private var attached = false
+    private var installed = false
 
     /** 租赁中的标签，末项为最近被操作的标签；页面据此显示提示条。 */
     private var leased by mutableStateOf<List<String>>(emptyList())
 
     /** 最近被操作的标签 id；无租赁时为 null。 */
     val leasedTabId: String? get() = leased.lastOrNull()
+
+    /** 全部租赁中的标签 id：标签条据此把前台占用的标签关闭位换成终止按钮。 */
+    val leasedIds: Set<String> get() = leased.toSet()
 
     /** 单个标签的执行状态。 */
     private class TabState {
@@ -90,20 +100,15 @@ internal object BrowserAutomation : WebControl {
 
     private val states = ConcurrentHashMap<String, TabState>()
 
-    /** 由浏览页在组合时装配；未装配时所有命令返回 `E_BROWSER_UNAVAILABLE`。 */
-    fun attach(holder: BrowserHolder) {
-        attached = true
+    /** 由浏览页在组合时调用：引用计数 +1，并确保端口可用。 */
+    fun attach() {
+        installed = true
+        refs.incrementAndGet()
     }
 
-    /** 由浏览页在离开时卸载：结束全部租赁并丢弃排队中的命令。 */
+    /** 由浏览页在离开时调用：引用计数 -1。租赁与排队命令原样保留（静默占用不随页面进出销毁）。 */
     fun detach() {
-        attached = false
-        leased.forEach { BrowserHolder.setAgentReadOnly(it, false) }
-        leased = emptyList()
-        states.values.forEach {
-            it.generation += 1
-            it.abortSignal.complete(Unit)
-        }
+        refs.decrementAndGet().coerceAtLeast(0)
     }
 
     /** 本轮收尾：解除全部租赁并收起提示条，供发送侧在回合结束时调用。 */
@@ -120,72 +125,71 @@ internal object BrowserAutomation : WebControl {
             WebTabInfo(
                 id = it.id.toString(),
                 title = it.label,
-                url = it.url,
+                url = if (it.manage) "" else it.url,
                 loading = it.loading,
-                active = it.id == activeId
+                active = it.id == activeId,
+                owner = if (it.agentCreated) "agent" else "user",
+                silent = BrowserState.isSilent(it.id)
             )
         }
     }
 
-    override suspend fun open(sessionId: String, url: String, newTab: Boolean): DomResult {
-        if (!attached) return UNAVAILABLE
+    override suspend fun open(
+        sessionId: String,
+        url: String,
+        newTab: Boolean,
+        appContext: android.content.Context?
+    ): DomResult {
         val target = url.trim()
         val scheme = runCatching { Uri.parse(target).scheme?.lowercase() }.getOrNull()
         if (scheme != "http" && scheme != "https") {
             return DomResult.Failure("E_SCHEME_REJECTED", "只允许打开 http 或 https 地址：" + target)
         }
-        // 页面实例按会话隔离：该会话没有打开浏览页时明确失败，不回落到显示会话的标签
-        val current = BrowserState.activeFor(sessionId) ?: return NO_SESSION_PAGE
-        val context = current.web.context
-
-        var result: BrowserTab? = null
-        var created = false
+        if (!installed) return UNAVAILABLE
+        // 静默态的建侧依赖：工具侧把应用 Context 递进来（浏览页可能从未装配）
+        appContext?.let { BrowserHolder.ensureContext(it) }
+        val silent = sessionId.isNotEmpty() && sessionId != BrowserState.ownerSessionId
+        val tab: BrowserTab?
         if (newTab) {
-            // 新建标签会把 WebView 挂进**当前显示会话**的标签表：非显示会话只能操作它已有的标签，
-            // 否则 A 的 browser_open 会在 B 的标签条里凭空多出一页
-            if (sessionId.isNotEmpty() && sessionId != BrowserState.ownerSessionId) {
-                return DomResult.Failure(
-                    "E_BROWSER_NOT_FOREGROUND",
-                    "该会话的浏览页不在前台，不能新建标签；请先切到这条会话再打开网页，" +
-                        "或直接操作它已经打开的标签（new_tab=false）"
-                )
-            }
-            val before = BrowserState.tabs.map { it.id }.toSet()
-            BrowserHolder.open(context, target)
-            result = BrowserState.tabs.firstOrNull { it.id !in before }
-            created = result != null
-            if (result == null) result = BrowserState.active
+            // 契约决定（调研汇总 §3.1）：建标签不再要求浏览页在前台。
+            // 非显示会话写进它自己的挂起表且不激活显示；显示会话的静默占用同样不跳页
+            tab = BrowserHolder.openInSession(sessionId, target, byAgent = true, activate = !silent)
         } else {
             // 站内导航只落在该会话自己的活动标签上
-            result = current
-            runCatching { current.web.loadUrl(target) }
+            tab = BrowserState.activeFor(sessionId)
+            if (tab == null || tab.manage) return NO_SESSION_PAGE
+            runCatching { tab.web.loadUrl(target) }
         }
-        val tab = result ?: return UNAVAILABLE
-        val state = stateOf(tab.id.toString())
+        val resolved = tab ?: return if (newTab) {
+            DomResult.Failure("E_BROWSER_NO_CONTEXT", "无法创建页面：应用上下文尚未就绪，请稍后重试")
+        } else {
+            NO_SESSION_PAGE
+        }
+        val state = stateOf(resolved.id.toString())
         // 新地址的 DOM 与旧引用无关：先清表，避免沿用过期的 ref
         state.refs.clear()
         state.lastUrl = ""
-        beginLease(tab)
+        beginLease(resolved)
         return DomResult.Ok(
             JSONObject()
                 .put("ok", true)
-                .put("tab_id", tab.id.toString())
-                .put("url", tab.url.ifBlank { target })
-                .put("title", tab.label)
-                .put("new_tab", created)
+                .put("tab_id", resolved.id.toString())
+                .put("url", resolved.url.ifBlank { target })
+                .put("title", resolved.label)
+                .put("new_tab", newTab)
+                .put("silent", silent)
                 .toString()
         )
     }
 
     override suspend fun act(sessionId: String, tabId: String?, action: DomAction): DomResult {
-        if (!attached) return UNAVAILABLE
+        if (!installed) return UNAVAILABLE
         val tab = resolveTab(sessionId, tabId) ?: return NO_SESSION_PAGE
         val state = stateOf(tab.id.toString())
         // 入队时记录世代号：排队期间若被终止，获得锁后直接丢弃
         val generation = state.generation
         beginLease(tab)
         state.mutex.withLock {
-            if (!attached) return UNAVAILABLE
             if (generation != state.generation) return ABORTED
             syncRefs(state, tab)
             val signal = CompletableDeferred<Unit>()
@@ -195,6 +199,27 @@ internal object BrowserAutomation : WebControl {
             val outcome = runAbortable(signal) { execute(tab, state, action) }
             return outcome ?: ABORTED
         }
+    }
+
+    override suspend fun present(sessionId: String, tabId: String?, foreground: Boolean): DomResult {
+        if (!installed) return UNAVAILABLE
+        val tab = resolveTab(sessionId, tabId) ?: return NO_SESSION_PAGE
+        BrowserState.setSilent(tab.id, !foreground)
+        if (foreground) {
+            // 转前台：标签挂回标签条并聚焦，同一页面实例不重建、不重载（静默→前台无损）
+            BrowserState.activate(tab.id)
+        }
+        // 转静默：若它正被显示，活动位移交给其余可见标签（setSilent 已处理）
+        FileLog.log(
+            "browser",
+            "标签两态切换 tab=" + tab.id + " foreground=" + foreground
+        )
+        return DomResult.Ok(
+            basePayload(tab)
+                .put("foreground", foreground)
+                .put("silent", !foreground)
+                .toString()
+        )
     }
 
     override fun abort(sessionId: String, tabId: String?, reason: String) {
@@ -225,6 +250,29 @@ internal object BrowserAutomation : WebControl {
         if (tabId !in leased) return
         leased = leased - tabId
         BrowserHolder.setAgentReadOnly(tabId, false)
+    }
+
+    // ── 调试触发面（仅 coexist 变体接线，正式包无调用方） ──
+    //
+    // 租赁态只能由助手的工具调用建立，coexist 变体没有外部可触发面，真机采证（只读、
+    // 终止按钮、静默↔前台）因此无法用 adb 确定性复现。这两个入口给 coexist 的
+    // WebDebugReceiver 专用：建立与解除一次租赁，行为与 beginLease/endLease 完全一致。
+    // 正式包里没有 receiver 组件，这两个方法也无调用点，外部触发面为 0。
+
+    /** 建立（或续上）一次标签租赁：与助手 `act` 建立租赁同一套动作。 */
+    fun debugLease(tabId: String) {
+        val tab = BrowserState.allTabs().firstOrNull { it.id.toString() == tabId } ?: return
+        // 静默建标签的路径可能在浏览页从未装配时触发：调试面同样保证端口可用
+        installed = true
+        if (tab !in BrowserState.visibleTabs) return
+        beginLease(tab)
+        FileLog.log("browser", "调试租赁已建立 tab=" + tabId)
+    }
+
+    /** 解除全部租赁（含只读撤回），与回合收尾的 [release] 同一实现。 */
+    fun debugRelease() {
+        release()
+        FileLog.log("browser", "调试租赁已全部解除")
     }
 
     // ── 队列与取消 ──

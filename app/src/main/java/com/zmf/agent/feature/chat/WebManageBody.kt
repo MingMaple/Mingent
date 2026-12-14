@@ -1,0 +1,1571 @@
+package com.zmf.agent.feature.chat
+
+import android.app.DownloadManager
+import android.content.Context
+import android.webkit.WebStorage
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.zmf.agent.uikit.common.NoticeCenter
+import com.zmf.agent.uikit.common.SaltConfirmDialog
+import com.zmf.agent.uikit.common.SaltMenuPopover
+import com.zmf.agent.uikit.common.SaltMenuRow
+import com.zmf.agent.uikit.common.TopIconButton
+import com.zmf.agent.uikit.common.noticeName
+import com.zmf.agent.uikit.common.saltRowClickable
+import com.zmf.agent.uikit.components.salt.SaltSwitch
+import com.zmf.agent.uikit.icons.DshIcons
+import com.zmf.agent.uikit.theme.UiColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+
+/** 新标签页的二级页面：浏览数据三类、书签与浏览器设置。 */
+private enum class ManageSection { DOWNLOADS, HISTORY, DATA, BOOKMARKS, SETTINGS }
+
+/** 待确认的不可逆动作（危险确认弹窗用统一一份状态）。 */
+private data class PendingConfirm(
+    val title: String,
+    val message: String,
+    val label: String,
+    val action: () -> Unit
+)
+
+/**
+ * web 新标签页（原「管理页」）的正文。
+ *
+ * 信息架构为两层：一级页放各分组的入口与真实计数（高频可见、低频清单不平铺），
+ * 下载、浏览记录、Cookie 与登录数据、书签与浏览器设置各有二级页；无痕窗口在一级直接建标签。
+ * 进入路径一级→二级 1 步，二级内不再有第三层（Cookie 站点展开是页内展开）。
+ * 返回键先退二级页（选择态先退选择态），再走浏览页既有返回链。
+ *
+ * 设计依据：`_Temp/Mingent/Scratch/第四十一批/改造_文件/设计_定稿_文件页与新标签页.md`。
+ */
+@Composable
+internal fun WebManageBody(
+    onOpenIncognito: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    var section by remember { mutableStateOf<ManageSection?>(null) }
+    // 全局清单版本：删除、恢复、清除后自增，一级摘要与当前二级页都重读
+    var epoch by remember { mutableIntStateOf(0) }
+    val sessionId = BrowserState.ownerSessionId
+    val incognitoMode = remember { BrowserHolder.incognitoModeLabel }
+
+    val downloads = remember(epoch) { WebDownloadStore.entries(context) }
+    val history = remember(epoch, sessionId) { WebHistoryStore.entries(context, sessionId) }
+    val bookmarks = remember(epoch) { WebBookmarkStore.entries(context) }
+    val cookieSites = remember(epoch, history) {
+        (history.map { browserHostOf(it.url) } + WebCookieHostStore.hosts(context))
+            .filter { it.isNotBlank() }
+            .distinct()
+    }
+
+    // 二级页返回：先退回一级（选择态由二级页自己的 BackHandler 先行消费）
+    BackHandler(enabled = section != null) { section = null }
+
+    when (val current = section) {
+        null -> LevelOne(
+            modifier = modifier,
+            downloadCount = downloads.size,
+            historyCount = history.size,
+            cookieSiteCount = cookieSites.size,
+            bookmarkCount = bookmarks.size,
+            bookmarks = bookmarks,
+            incognitoMode = incognitoMode,
+            onOpenIncognito = onOpenIncognito,
+            onOpen = { section = it }
+        )
+
+        ManageSection.DOWNLOADS -> DownloadPage(
+            modifier = modifier,
+            context = context,
+            entries = downloads,
+            onChanged = { epoch++ },
+            onBack = { section = null }
+        )
+
+        ManageSection.HISTORY -> HistoryPage(
+            modifier = modifier,
+            context = context,
+            sessionId = sessionId,
+            entries = history,
+            onChanged = { epoch++ },
+            onBack = { section = null }
+        )
+
+        ManageSection.DATA -> CookiePage(
+            modifier = modifier,
+            sites = cookieSites,
+            version = epoch,
+            onChanged = { epoch++ },
+            onBack = { section = null }
+        )
+
+        ManageSection.BOOKMARKS -> BookmarkPage(
+            modifier = modifier,
+            context = context,
+            entries = bookmarks,
+            onChanged = { epoch++ },
+            onBack = { section = null }
+        )
+
+        ManageSection.SETTINGS -> BrowserSettingsPage(
+            modifier = modifier,
+            context = context,
+            onBack = { section = null }
+        )
+    }
+}
+
+// ── 一级页 ──
+
+@Composable
+private fun LevelOne(
+    modifier: Modifier,
+    downloadCount: Int,
+    historyCount: Int,
+    cookieSiteCount: Int,
+    bookmarkCount: Int,
+    bookmarks: List<WebBookmarkEntry>,
+    incognitoMode: String,
+    onOpenIncognito: () -> Unit,
+    onOpen: (ManageSection) -> Unit
+) {
+    val context = LocalContext.current
+    // 本页是浏览器启动时的默认页（起始页），不是设置清单：
+    // 顶部搜索/地址框是主入口，下面依次是书签快捷格、浏览数据三格、浏览器两格。
+    var engine by remember { mutableStateOf(WebBrowserPrefs.searchEngine(context)) }
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item(key = "search") {
+            WebSearchBar(
+                engine = engine,
+                onPickEngine = {
+                    engine = it
+                    WebBrowserPrefs.setSearchEngine(context, it.id)
+                },
+                onSearch = { text -> openWebInput(context, text, engine) }
+            )
+        }
+
+        item(key = "bookmarkHeader") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                SectionHeader(
+                    text = "书签",
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = if (bookmarkCount == 0) "管理" else "管理 · $bookmarkCount",
+                    modifier = Modifier
+                        .saltRowClickable(RoundedCornerShape(8.dp)) { onOpen(ManageSection.BOOKMARKS) }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    fontSize = 12.sp,
+                    color = UiColors.accentFg
+                )
+            }
+        }
+        if (bookmarks.isEmpty()) {
+            item(key = "bookmarkEmpty") { EmptyRow("还没有书签。打开网页后，从右上角菜单加入收藏。") }
+        } else {
+            // 快捷格最多两行（8 枚），全部书签在「管理」页
+            items(bookmarks.chunked(4).take(2)) { row ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    row.forEach { entry ->
+                        BookmarkTile(
+                            entry = entry,
+                            modifier = Modifier.weight(1f)
+                        ) { BrowserHolder.open(context, entry.url, activate = true) }
+                    }
+                    repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
+                }
+            }
+        }
+
+        item(key = "dataHeader") { SectionHeader("浏览数据") }
+        item(key = "dataTiles") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                StartTile(
+                    icon = DshIcons.Download,
+                    title = "下载",
+                    detail = if (downloadCount == 0) "还没有记录" else "$downloadCount 条记录",
+                    modifier = Modifier.weight(1f)
+                ) { onOpen(ManageSection.DOWNLOADS) }
+                StartTile(
+                    icon = DshIcons.History,
+                    title = "浏览记录",
+                    detail = if (historyCount == 0) "还没有记录" else "$historyCount 条记录",
+                    modifier = Modifier.weight(1f)
+                ) { onOpen(ManageSection.HISTORY) }
+                StartTile(
+                    icon = DshIcons.Cookie,
+                    title = "Cookie",
+                    detail = if (cookieSiteCount == 0) "还没有数据" else "$cookieSiteCount 个站点",
+                    modifier = Modifier.weight(1f)
+                ) { onOpen(ManageSection.DATA) }
+            }
+        }
+
+        item(key = "browserHeader") { SectionHeader("浏览器") }
+        item(key = "browserTiles") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                StartTile(
+                    icon = DshIcons.Eye,
+                    title = "无痕窗口",
+                    detail = "不留浏览记录",
+                    modifier = Modifier.weight(1f)
+                ) { onOpenIncognito() }
+                StartTile(
+                    icon = DshIcons.Gear,
+                    title = "浏览器设置",
+                    detail = if (WebBrowserPrefs.desktopMode(context)) "电脑模式开" else "电脑模式关",
+                    modifier = Modifier.weight(1f)
+                ) { onOpen(ManageSection.SETTINGS) }
+            }
+        }
+        item(key = "incognitoNote") {
+            Text(
+                text = "隔离方式：" + incognitoMode,
+                modifier = Modifier.padding(horizontal = 4.dp),
+                fontSize = 11.sp,
+                color = UiColors.subText,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+/** 起始页三格/两格里的一个功能格：图标、标题与一行摘要。 */
+@Composable
+private fun StartTile(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    detail: String,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        modifier = modifier.saltRowClickable(RoundedCornerShape(16.dp), onClick = onClick)
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp)) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+                tint = UiColors.subText
+            )
+            Spacer(Modifier.size(8.dp))
+            Text(
+                text = title,
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = detail,
+                fontSize = 11.sp,
+                color = UiColors.subText,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+/** 书签快捷格：16dp 圆角方块里放首字，下方一行标题。 */
+@Composable
+private fun BookmarkTile(
+    entry: WebBookmarkEntry,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val title = entry.title.ifBlank { browserHostOf(entry.url) }
+    val letter = title.trim().take(1).uppercase().ifEmpty { "?" }
+    Column(
+        modifier = modifier
+            .saltRowClickable(RoundedCornerShape(12.dp), onClick = onClick)
+            .padding(vertical = 2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surface,
+            modifier = Modifier.size(52.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Text(
+                    text = letter,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = UiColors.accentFg
+                )
+            }
+        }
+        Spacer(Modifier.size(4.dp))
+        Text(
+            text = title,
+            fontSize = 11.sp,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+// ── 二级页共用骨架 ──
+
+/**
+ * 二级页或选择态的页头。
+ *
+ * 常态：返回键＋标题；选择态：左侧关掉选择态的「✕」、标题改为「已选 n 项」，
+ * 右侧「全选/取消全选」与「删除」。
+ */
+@Composable
+private fun SubpageHeader(
+    title: String,
+    onBack: () -> Unit,
+    selecting: Boolean = false,
+    selectedCount: Int = 0,
+    allSelected: Boolean = false,
+    onSelectAll: () -> Unit = {},
+    onDeleteSelected: () -> Unit = {}
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 40.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (selecting) {
+            TopIconButton(glyph = "✕", size = 34.dp, fontSize = 15.sp, onClick = onBack)
+            Text(
+                text = "已选 $selectedCount 项",
+                modifier = Modifier.weight(1f),
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = if (allSelected) "取消全选" else "全选",
+                modifier = Modifier
+                    .saltRowClickable(RoundedCornerShape(8.dp), onClick = onSelectAll)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                fontSize = 12.sp,
+                color = UiColors.accentFg
+            )
+            Text(
+                text = "删除",
+                modifier = Modifier
+                    .saltRowClickable(RoundedCornerShape(8.dp), onClick = onDeleteSelected)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.error
+            )
+        } else {
+            TopIconButton(glyph = "←", size = 34.dp, fontSize = 17.sp, onClick = onBack)
+            Text(
+                text = title,
+                modifier = Modifier.weight(1f),
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+/** 内嵌搜索框：与文件页路径条、抽屉搜索同款细边框，随清单滚动、不吸顶。 */
+@Composable
+private fun InlineSearch(value: String, placeholder: String, onChange: (String) -> Unit) {
+    val shape = RoundedCornerShape(8.dp)
+    val hairline = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.18f)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp)
+            .heightIn(min = 32.dp)
+            .clip(shape)
+            .border(0.5.dp, hairline, shape)
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = DshIcons.Search,
+            contentDescription = null,
+            modifier = Modifier.size(14.dp),
+            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
+        )
+        Spacer(Modifier.width(6.dp))
+        BasicTextField(
+            value = value,
+            onValueChange = onChange,
+            modifier = Modifier.weight(1f),
+            singleLine = true,
+            textStyle = TextStyle(fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurface),
+            cursorBrush = SolidColor(UiColors.accentFg),
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = {}),
+            decorationBox = { inner ->
+                Box {
+                    if (value.isEmpty()) {
+                        Text(
+                            text = placeholder,
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f)
+                        )
+                    }
+                    inner()
+                }
+            }
+        )
+        if (value.isNotEmpty()) {
+            Text(
+                text = "✕",
+                modifier = Modifier
+                    .saltRowClickable(RoundedCornerShape(6.dp)) { onChange("") }
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
+            )
+        }
+    }
+}
+
+/** 选择态的勾选标记：空心圆 / 强调色对勾。 */
+@Composable
+private fun SelectionMark(checked: Boolean) {
+    Box(
+        modifier = Modifier
+            .size(16.dp)
+            .clip(CircleShape)
+            .border(1.5.dp, if (checked) UiColors.accentFg else UiColors.subText, CircleShape),
+        contentAlignment = Alignment.Center
+    ) {
+        if (checked) {
+            Icon(
+                imageVector = DshIcons.Check,
+                contentDescription = "已选中",
+                modifier = Modifier.size(11.dp),
+                tint = UiColors.accentFg
+            )
+        }
+    }
+}
+
+/** 组标题（今天 / 昨天 / 更早）：11sp 中性灰。 */
+@Composable
+private fun GroupLabel(text: String) {
+    Text(
+        text = text,
+        modifier = Modifier.padding(start = 4.dp, top = 10.dp, bottom = 2.dp),
+        fontSize = 11.sp,
+        color = UiColors.subText
+    )
+}
+
+/** 空态：不超过 2 句；逐字文案见设计定稿。 */
+@Composable
+private fun EmptyRow(text: String) {
+    Text(
+        text = text,
+        modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
+        fontSize = 12.sp,
+        color = UiColors.subText
+    )
+}
+
+/** 一条清单行的共用外壳：左侧选择标记（选择态）、正文、右侧动作位。 */
+@Composable
+private fun ListRow(
+    selecting: Boolean,
+    checked: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    onLongClick: (() -> Unit)? = null,
+    trailing: @Composable () -> Unit = {},
+    content: @Composable () -> Unit
+) {
+    val shape = RoundedCornerShape(16.dp)
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .saltRowClickable(shape, onLongClick = onLongClick, onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (selecting) {
+            SelectionMark(checked)
+            Spacer(Modifier.width(10.dp))
+        }
+        Column(modifier = Modifier.weight(1f)) { content() }
+        trailing()
+    }
+}
+
+/** 行尾的单删键（历史、书签共用）：小号垃圾桶，色中性（删除可撤销）。 */
+@Composable
+private fun DeleteIconButton(onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(34.dp)
+            .saltRowClickable(RoundedCornerShape(10.dp), onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = DshIcons.Trash,
+            contentDescription = "删除",
+            modifier = Modifier.size(16.dp),
+            tint = UiColors.subText
+        )
+    }
+}
+
+/** 行尾文字动作（打开 / 重试 / 取消 / 清除此站）。 */
+@Composable
+private fun RowAction(text: String, color: Color, onClick: () -> Unit) {
+    Text(
+        text = text,
+        modifier = Modifier
+            .saltRowClickable(RoundedCornerShape(8.dp), onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        fontSize = 12.sp,
+        color = color,
+        maxLines = 1
+    )
+}
+
+// ── 下载页 ──
+
+@Composable
+private fun DownloadPage(
+    modifier: Modifier,
+    context: Context,
+    entries: List<WebDownloadEntry>,
+    onChanged: () -> Unit,
+    onBack: () -> Unit
+) {
+    var selecting by remember { mutableStateOf(false) }
+    val selected = remember { mutableStateListOf<Long>() }
+    var query by remember { mutableStateOf("") }
+    var tick by remember { mutableIntStateOf(0) }
+    var statuses by remember { mutableStateOf<Map<Long, WebDownloadStatus?>>(emptyMap()) }
+    var confirm by remember { mutableStateOf<PendingConfirm?>(null) }
+    var menuEntry by remember { mutableStateOf<WebDownloadEntry?>(null) }
+    var menuRect by remember { mutableStateOf<Rect?>(null) }
+
+    // 页面可见期间每秒查一次进度；离开本页协程即取消，不留后台开销
+    LaunchedEffect(entries, tick) {
+        statuses = withContext(Dispatchers.IO) {
+            entries.associate { it.id to queryDownloadStatus(context, it.id) }
+        }
+    }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1000)
+            tick++
+        }
+    }
+    BackHandler(enabled = selecting) {
+        selecting = false
+        selected.clear()
+    }
+
+    fun exitSelection() {
+        selecting = false
+        selected.clear()
+    }
+
+    fun deleteRecords(targets: List<WebDownloadEntry>) {
+        if (targets.isEmpty()) return
+        WebDownloadStore.removeRecord(context, targets)
+        onChanged()
+        val label = if (targets.size == 1) noticeName(targets.first().name) else "${targets.size} 项"
+        NoticeCenter.undo("已删除下载记录 " + label) {
+            WebDownloadStore.restoreRecords(context, targets)
+            onChanged()
+        }
+    }
+
+    fun deleteSelected() {
+        val targets = entries.filter { it.id in selected }
+        val hasRunning = targets.any { statuses[it.id]?.isRunning == true }
+        if (hasRunning) {
+            confirm = PendingConfirm(
+                title = "删除所选下载",
+                message = "其中有正在进行的下载，删除记录会同时取消任务；已下载到设备上的文件不受影响。",
+                label = "删除"
+            ) {
+                WebDownloadStore.cancelAndRemove(context, targets)
+                exitSelection()
+                onChanged()
+            }
+        } else {
+            deleteRecords(targets)
+            exitSelection()
+        }
+    }
+
+    val showSearch = entries.size >= 20
+    val shown = entries.filter { e ->
+        val word = query.trim()
+        word.isEmpty() || e.name.contains(word, ignoreCase = true) || e.url.contains(word, ignoreCase = true)
+    }
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+    ) {
+        item(key = "header") {
+            SubpageHeader(
+                title = "下载",
+                onBack = { if (selecting) exitSelection() else onBack() },
+                selecting = selecting,
+                selectedCount = selected.size,
+                allSelected = entries.isNotEmpty() && entries.all { it.id in selected },
+                onSelectAll = {
+                    if (entries.all { it.id in selected }) selected.clear()
+                    else {
+                        selected.clear()
+                        selected.addAll(entries.map { it.id })
+                    }
+                },
+                onDeleteSelected = { deleteSelected() }
+            )
+        }
+        if (entries.isEmpty()) {
+            item(key = "empty") { EmptyRow("还没有下载记录。在网页上下载文件后会列在这里。") }
+        } else {
+            if (showSearch) {
+                item(key = "search") { InlineSearch(query, "搜索文件名或来源", { query = it }) }
+            }
+            if (shown.isEmpty()) {
+                item(key = "nomatch") { EmptyRow("没有匹配「" + query.trim() + "」的结果。换一个词再试。") }
+            } else {
+                val grouped = groupByDate(shown) { it.time }
+                grouped.forEach { (label, list) ->
+                    item(key = "g-$label") { GroupLabel(label) }
+                    items(list, key = { it.id }) { entry ->
+                        val status = statuses[entry.id]
+                        DownloadRow(
+                            entry = entry,
+                            status = status,
+                            timeLabel = formatTime(entry.time),
+                            selecting = selecting,
+                            checked = entry.id in selected,
+                            onClick = {
+                                if (selecting) {
+                                    if (entry.id in selected) selected.remove(entry.id) else selected.add(entry.id)
+                                } else if (status?.isDone == true) {
+                                    if (!openDownloadedFile(context, entry.id)) {
+                                        NoticeCenter.info("无法打开这个文件，可能已被移除")
+                                    }
+                                }
+                            },
+                            onLongClick = {
+                                if (selecting) {
+                                    if (entry.id in selected) selected.remove(entry.id) else selected.add(entry.id)
+                                } else {
+                                    menuEntry = entry
+                                }
+                            },
+                            onBounds = { menuRect = it },
+                            onOpen = { if (!openDownloadedFile(context, entry.id)) NoticeCenter.info("无法打开这个文件，可能已被移除") },
+                            onCancel = {
+                                confirm = PendingConfirm(
+                                    title = "取消下载",
+                                    message = "未完成的下载会被取消，已下载的部分不会保留。",
+                                    label = "取消下载"
+                                ) {
+                                    WebDownloadStore.cancelAndRemove(context, listOf(entry))
+                                    onChanged()
+                                }
+                            },
+                            onRetry = {
+                                BrowserHolder.downloadAgain(context, entry.url, entry.name)
+                                WebDownloadStore.removeRecord(context, listOf(entry))
+                                onChanged()
+                                NoticeCenter.info("已重新开始下载")
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    val target = menuEntry
+    val anchor = menuRect
+    if (target != null && anchor != null) {
+        val status = statuses[target.id]
+        SaltMenuPopover(anchor = anchor, onDismiss = { menuEntry = null }) {
+            if (status?.isDone == true) {
+                SaltMenuRow("打开") { menuEntry = null; if (!openDownloadedFile(context, target.id)) NoticeCenter.info("无法打开这个文件，可能已被移除") }
+                SaltMenuRow("复制链接") { menuEntry = null; copyToClipboard(context, target.url); NoticeCenter.info("已复制下载链接") }
+                SaltMenuRow("分享文件") { menuEntry = null; if (!shareDownloadedFile(context, target)) NoticeCenter.info("无法分享这个文件") }
+            } else if (status?.isFailed == true) {
+                SaltMenuRow("重试") {
+                    menuEntry = null
+                    BrowserHolder.downloadAgain(context, target.url, target.name)
+                    WebDownloadStore.removeRecord(context, listOf(target))
+                    onChanged()
+                }
+                SaltMenuRow("复制链接") { menuEntry = null; copyToClipboard(context, target.url); NoticeCenter.info("已复制下载链接") }
+            } else if (status?.isRunning == true) {
+                SaltMenuRow("取消下载") {
+                    menuEntry = null
+                    confirm = PendingConfirm(
+                        title = "取消下载",
+                        message = "未完成的下载会被取消，已下载的部分不会保留。",
+                        label = "取消下载"
+                    ) {
+                        WebDownloadStore.cancelAndRemove(context, listOf(target))
+                        onChanged()
+                    }
+                }
+                SaltMenuRow("复制链接") { menuEntry = null; copyToClipboard(context, target.url); NoticeCenter.info("已复制下载链接") }
+            }
+            SaltMenuRow("删除记录") { menuEntry = null; deleteRecords(listOf(target)) }
+        }
+    }
+
+    confirm?.let { pending ->
+        SaltConfirmDialog(
+            title = pending.title,
+            message = pending.message,
+            confirmLabel = pending.label,
+            destructive = true,
+            onConfirm = {
+                confirm = null
+                pending.action()
+            },
+            onDismiss = { confirm = null }
+        )
+    }
+}
+
+@Composable
+private fun DownloadRow(
+    entry: WebDownloadEntry,
+    status: WebDownloadStatus?,
+    timeLabel: String,
+    selecting: Boolean,
+    checked: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    onBounds: (Rect) -> Unit,
+    onOpen: () -> Unit,
+    onCancel: () -> Unit,
+    onRetry: () -> Unit
+) {
+    val supporting = when {
+        status == null -> "记录已失效，系统里没有这个下载任务"
+        status.isDone -> "已完成" + (if (status.total > 0) " · " + exportSizeText(status.total) else "") + " · " + timeLabel
+        status.isFailed -> "下载失败 · " + downloadFailReason(status.reason)
+        status.isRunning -> {
+            val pct = if (status.total > 0) (status.done * 100 / status.total).coerceIn(0, 100) else null
+            val amount = if (status.total > 0) {
+                exportSizeText(status.done) + " / " + exportSizeText(status.total)
+            } else {
+                exportSizeText(status.done)
+            }
+            (if (pct != null) "$pct% · " else "") + amount
+        }
+        else -> "等待中"
+    }
+    var bounds by remember { mutableStateOf<Rect?>(null) }
+    ListRow(
+        selecting = selecting,
+        checked = checked,
+        onClick = onClick,
+        onLongClick = {
+            bounds?.let(onBounds)
+            onLongClick()
+        },
+        modifier = Modifier.onGloballyPositioned { bounds = it.boundsInRoot() },
+        trailing = {
+            when {
+                status?.isDone == true -> RowAction("打开", UiColors.accentFg, onOpen)
+                status?.isFailed == true -> RowAction("重试", UiColors.accentFg, onRetry)
+                status?.isRunning == true -> RowAction("取消", UiColors.subText, onCancel)
+            }
+        }
+    ) {
+        Text(
+            text = entry.name,
+            fontSize = 13.sp,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            text = supporting,
+            fontSize = 11.sp,
+            color = if (status?.isFailed == true) MaterialTheme.colorScheme.error else UiColors.subText,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+private fun downloadFailReason(reason: Int): String = when (reason) {
+    DownloadManager.ERROR_INSUFFICIENT_SPACE -> "设备空间不足"
+    DownloadManager.ERROR_DEVICE_NOT_FOUND -> "存储设备不可用"
+    DownloadManager.ERROR_HTTP_DATA_ERROR -> "网络数据错误"
+    DownloadManager.ERROR_UNHANDLED_HTTP_CODE -> "服务器返回了异常状态"
+    DownloadManager.ERROR_FILE_ALREADY_EXISTS -> "同名文件已存在"
+    DownloadManager.ERROR_FILE_ERROR -> "文件读写失败"
+    DownloadManager.ERROR_CANNOT_RESUME -> "无法续传"
+    DownloadManager.ERROR_TOO_MANY_REDIRECTS -> "重定向过多"
+    DownloadManager.ERROR_UNKNOWN -> "未知错误"
+    else -> "网络不可用"
+}
+
+// ── 浏览记录页 ──
+
+@Composable
+private fun HistoryPage(
+    modifier: Modifier,
+    context: Context,
+    sessionId: String,
+    entries: List<WebHistoryEntry>,
+    onChanged: () -> Unit,
+    onBack: () -> Unit
+) {
+    var selecting by remember { mutableStateOf(false) }
+    val selected = remember { mutableStateListOf<String>() }
+    var query by remember { mutableStateOf("") }
+    val keyOf = { e: WebHistoryEntry -> e.url + "#" + e.time }
+
+    BackHandler(enabled = selecting) {
+        selecting = false
+        selected.clear()
+    }
+
+    fun exitSelection() {
+        selecting = false
+        selected.clear()
+    }
+
+    fun delete(targets: List<WebHistoryEntry>) {
+        if (targets.isEmpty()) return
+        WebHistoryStore.removeMany(context, sessionId, targets)
+        onChanged()
+        val label = if (targets.size == 1) {
+            noticeName(targets.first().title.ifBlank { browserHostOf(targets.first().url) })
+        } else {
+            "${targets.size} 项"
+        }
+        NoticeCenter.undo("已删除浏览记录 " + label) {
+            WebHistoryStore.restore(context, sessionId, targets)
+            onChanged()
+        }
+    }
+
+    val showSearch = entries.size >= 20
+    val shown = entries.filter { e ->
+        val word = query.trim()
+        word.isEmpty() || e.title.contains(word, ignoreCase = true) || e.url.contains(word, ignoreCase = true)
+    }
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+    ) {
+        item(key = "header") {
+            SubpageHeader(
+                title = "浏览记录",
+                onBack = { if (selecting) exitSelection() else onBack() },
+                selecting = selecting,
+                selectedCount = selected.size,
+                allSelected = entries.isNotEmpty() && entries.all { keyOf(it) in selected },
+                onSelectAll = {
+                    if (entries.all { keyOf(it) in selected }) selected.clear()
+                    else {
+                        selected.clear()
+                        selected.addAll(entries.map { keyOf(it) })
+                    }
+                },
+                onDeleteSelected = {
+                    delete(entries.filter { keyOf(it) in selected })
+                    exitSelection()
+                }
+            )
+        }
+        if (entries.isEmpty()) {
+            item(key = "empty") { EmptyRow("还没有浏览记录。打开网页后，访问过的页面会列在这里。") }
+        } else {
+            if (showSearch) {
+                item(key = "search") { InlineSearch(query, "搜索标题或网址", { query = it }) }
+            }
+            if (shown.isEmpty()) {
+                item(key = "nomatch") { EmptyRow("没有匹配「" + query.trim() + "」的结果。换一个词再试。") }
+            } else {
+                groupByDate(shown) { it.time }.forEach { (label, list) ->
+                    item(key = "g-$label") { GroupLabel(label) }
+                    items(list, key = { keyOf(it) }) { entry ->
+                        val key = keyOf(entry)
+                        ListRow(
+                            selecting = selecting,
+                            checked = key in selected,
+                            onClick = {
+                                if (selecting) {
+                                    if (key in selected) selected.remove(key) else selected.add(key)
+                                } else if (BrowserHolder.isHttpUrl(entry.url)) {
+                                    BrowserHolder.open(context, entry.url, activate = true)
+                                }
+                            },
+                            onLongClick = {
+                                if (key in selected) selected.remove(key) else selected.add(key)
+                                selecting = true
+                            },
+                            trailing = {
+                                if (!selecting) DeleteIconButton { delete(listOf(entry)) }
+                            }
+                        ) {
+                            Text(
+                                text = entry.title.ifBlank { browserHostOf(entry.url) },
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = entry.url,
+                                fontSize = 11.sp,
+                                color = UiColors.subText,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Cookie 与登录数据页 ──
+
+@Composable
+private fun CookiePage(
+    modifier: Modifier,
+    sites: List<String>,
+    version: Int,
+    onChanged: () -> Unit,
+    onBack: () -> Unit
+) {
+    var expanded by remember { mutableStateOf<String?>(null) }
+    var confirm by remember { mutableStateOf<PendingConfirm?>(null) }
+    // 每站点 Cookie 名单：随数据版本（onChanged 后的重组）重读
+    val pairsBySite = remember(version, sites) { sites.associateWith { cookiePairsOf(it) } }
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+    ) {
+        item(key = "header") { SubpageHeader(title = "Cookie 与登录数据", onBack = onBack) }
+        if (sites.isEmpty()) {
+            item(key = "empty") { EmptyRow("还没有可管理的站点数据。") }
+        } else {
+            item(key = "note") {
+                Text(
+                    text = "Cookie 名单只显示网页可读的项；HttpOnly 项属于「清除全部」的范围。",
+                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+                    fontSize = 11.sp,
+                    color = UiColors.subText
+                )
+            }
+            items(sites, key = { it }) { host ->
+                val pairs = pairsBySite[host].orEmpty()
+                val open = expanded == host
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 2.dp)
+                ) {
+                    Column {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .saltRowClickable(RoundedCornerShape(16.dp)) {
+                                    expanded = if (open) null else host
+                                }
+                                .heightIn(min = 52.dp)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = host,
+                                    fontSize = 13.sp,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = if (pairs.isEmpty()) "没有可读的 Cookie" else "${pairs.size} 条 Cookie",
+                                    fontSize = 11.sp,
+                                    color = UiColors.subText
+                                )
+                            }
+                            RowAction("清除此站", UiColors.subText) {
+                                confirm = PendingConfirm(
+                                    title = "清除此站的 Cookie",
+                                    message = "该网站需要重新登录；HttpOnly Cookie 不在其中，必要时用「清除全部 Cookie」。",
+                                    label = "清除"
+                                ) {
+                                    pairs.forEach { expireCookie(host, it.name) }
+                                    onChanged()
+                                }
+                            }
+                        }
+                        if (open) {
+                            pairs.forEach { pair ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 12.dp, end = 4.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = pair.name,
+                                            fontSize = 12.sp,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = pair.value.ifBlank { "（空值）" },
+                                            fontSize = 11.sp,
+                                            color = UiColors.subText,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    RowAction("删除", MaterialTheme.colorScheme.error) {
+                                        confirm = PendingConfirm(
+                                            title = "删除这条 Cookie",
+                                            message = "删除后该网站可能需要重新登录，删除无法撤销。",
+                                            label = "删除"
+                                        ) {
+                                            expireCookie(host, pair.name)
+                                            onChanged()
+                                        }
+                                    }
+                                }
+                            }
+                            if (pairs.isEmpty()) {
+                                Text(
+                                    text = "这个站点目前没有可读的 Cookie。",
+                                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
+                                    fontSize = 11.sp,
+                                    color = UiColors.subText
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        item(key = "clearAll") {
+            Column(modifier = Modifier.padding(top = 10.dp, bottom = 2.dp)) {
+                ManageActionRow(
+                    title = "清除全部 Cookie",
+                    detail = "所有网站的登录状态会被移除，重新打开网站需要重新登录"
+                ) {
+                    confirm = PendingConfirm(
+                        title = "清除全部 Cookie",
+                        message = "所有网站的登录状态会被移除，重新打开网站需要重新登录。",
+                        label = "清除"
+                    ) {
+                        runCatching {
+                            android.webkit.CookieManager.getInstance().removeAllCookies(null)
+                            android.webkit.CookieManager.getInstance().flush()
+                        }
+                        expanded = null
+                        onChanged()
+                        NoticeCenter.info("已清除全部 Cookie")
+                    }
+                }
+            }
+        }
+        item(key = "clearStorage") {
+            Column(modifier = Modifier.padding(top = 2.dp)) {
+                ManageActionRow(
+                    title = "清除网页存储",
+                    detail = "localStorage 与缓存数据库一并清空，网页回到首次访问状态"
+                ) {
+                    confirm = PendingConfirm(
+                        title = "清除网页存储",
+                        message = "localStorage 与缓存数据库会一并清空，网页回到首次访问状态。",
+                        label = "清除"
+                    ) {
+                        runCatching { WebStorage.getInstance().deleteAllData() }
+                        onChanged()
+                        NoticeCenter.info("已清除网页存储")
+                    }
+                }
+            }
+        }
+    }
+
+    confirm?.let { pending ->
+        SaltConfirmDialog(
+            title = pending.title,
+            message = pending.message,
+            confirmLabel = pending.label,
+            destructive = true,
+            onConfirm = {
+                confirm = null
+                pending.action()
+            },
+            onDismiss = { confirm = null }
+        )
+    }
+}
+
+// ── 书签页 ──
+
+@Composable
+private fun BookmarkPage(
+    modifier: Modifier,
+    context: Context,
+    entries: List<WebBookmarkEntry>,
+    onChanged: () -> Unit,
+    onBack: () -> Unit
+) {
+    var selecting by remember { mutableStateOf(false) }
+    val selected = remember { mutableStateListOf<String>() }
+    var query by remember { mutableStateOf("") }
+
+    BackHandler(enabled = selecting) {
+        selecting = false
+        selected.clear()
+    }
+
+    fun exitSelection() {
+        selecting = false
+        selected.clear()
+    }
+
+    fun delete(targets: List<WebBookmarkEntry>) {
+        if (targets.isEmpty()) return
+        val removed = WebBookmarkStore.removeAll(context, targets)
+        onChanged()
+        val label = if (removed.size == 1) noticeName(removed.first().title.ifBlank { browserHostOf(removed.first().url) })
+        else "${removed.size} 项"
+        NoticeCenter.undo("已删除书签 " + label) {
+            WebBookmarkStore.restore(context, removed)
+            onChanged()
+        }
+    }
+
+    val showSearch = entries.size >= 20
+    val shown = entries.filter { e ->
+        val word = query.trim()
+        word.isEmpty() || e.title.contains(word, ignoreCase = true) || e.url.contains(word, ignoreCase = true)
+    }
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+    ) {
+        item(key = "header") {
+            SubpageHeader(
+                title = "书签",
+                onBack = { if (selecting) exitSelection() else onBack() },
+                selecting = selecting,
+                selectedCount = selected.size,
+                allSelected = entries.isNotEmpty() && entries.all { it.url in selected },
+                onSelectAll = {
+                    if (entries.all { it.url in selected }) selected.clear()
+                    else {
+                        selected.clear()
+                        selected.addAll(entries.map { it.url })
+                    }
+                },
+                onDeleteSelected = {
+                    delete(entries.filter { it.url in selected })
+                    exitSelection()
+                }
+            )
+        }
+        if (entries.isEmpty()) {
+            item(key = "empty") {
+                EmptyRow("还没有书签。打开网页后，从右上角菜单加入收藏。")
+            }
+        } else {
+            if (showSearch) {
+                item(key = "search") { InlineSearch(query, "搜索标题或网址", { query = it }) }
+            }
+            if (shown.isEmpty()) {
+                item(key = "nomatch") { EmptyRow("没有匹配「" + query.trim() + "」的结果。换一个词再试。") }
+            } else {
+                items(shown, key = { it.url }) { entry ->
+                    ListRow(
+                        selecting = selecting,
+                        checked = entry.url in selected,
+                        onClick = {
+                            if (selecting) {
+                                if (entry.url in selected) selected.remove(entry.url) else selected.add(entry.url)
+                            } else if (BrowserHolder.isHttpUrl(entry.url)) {
+                                BrowserHolder.open(context, entry.url, activate = true)
+                            }
+                        },
+                        onLongClick = {
+                            if (entry.url in selected) selected.remove(entry.url) else selected.add(entry.url)
+                            selecting = true
+                        },
+                        trailing = {
+                            if (!selecting) DeleteIconButton { delete(listOf(entry)) }
+                        }
+                    ) {
+                        Text(
+                            text = entry.title.ifBlank { browserHostOf(entry.url) },
+                            fontSize = 13.sp,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = entry.url,
+                            fontSize = 11.sp,
+                            color = UiColors.subText,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── 浏览器设置页 ──
+
+@Composable
+private fun BrowserSettingsPage(
+    modifier: Modifier,
+    context: Context,
+    onBack: () -> Unit
+) {
+    var desktop by remember { mutableStateOf(WebBrowserPrefs.desktopMode(context)) }
+    var dir by remember { mutableStateOf(WebBrowserPrefs.downloadDir(context)) }
+    var engine by remember { mutableStateOf(WebBrowserPrefs.searchEngine(context)) }
+
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+    ) {
+        item(key = "header") { SubpageHeader(title = "浏览器设置", onBack = onBack) }
+        item(key = "s0") { SectionHeader("搜索") }
+        item(key = "engine") {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                    Text(
+                        text = "搜索引擎",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Spacer(Modifier.size(2.dp))
+                    Text(
+                        text = "搜索框里输入的词用这个引擎搜索",
+                        fontSize = 11.sp,
+                        color = UiColors.subText
+                    )
+                    Spacer(Modifier.size(4.dp))
+                    WebSearchEngines.builtins.forEach { item ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .saltRowClickable(RoundedCornerShape(10.dp)) {
+                                    engine = item
+                                    WebBrowserPrefs.setSearchEngine(context, item.id)
+                                }
+                                .heightIn(min = 40.dp)
+                                .padding(horizontal = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = DshIcons.Check,
+                                contentDescription = if (engine.id == item.id) "已选中" else null,
+                                modifier = Modifier.size(14.dp),
+                                tint = if (engine.id == item.id) UiColors.accentFg else Color.Transparent
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = item.name,
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        item(key = "s1") { SectionHeader("网页") }
+        item(key = "desktop") {
+            SettingSwitchCard(
+                title = "电脑模式",
+                detail = "以桌面版网页访问站点；切换后已打开的网页会重载",
+                checked = desktop
+            ) { on ->
+                desktop = on
+                BrowserHolder.setDesktopMode(context, on)
+            }
+        }
+        item(key = "s2") { SectionHeader("下载") }
+        item(key = "dir") {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                    Text(
+                        text = "下载目录",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Spacer(Modifier.size(2.dp))
+                    Text(
+                        text = "文件保存到公共「下载」目录下的位置",
+                        fontSize = 11.sp,
+                        color = UiColors.subText
+                    )
+                    Spacer(Modifier.size(4.dp))
+                    listOf(
+                        WebBrowserPrefs.DOWNLOAD_DIR_ROOT to "下载",
+                        WebBrowserPrefs.DOWNLOAD_DIR_MINGENT to "下载/Mingent"
+                    ).forEach { (value, label) ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .saltRowClickable(RoundedCornerShape(10.dp)) {
+                                    dir = value
+                                    WebBrowserPrefs.setDownloadDir(context, value)
+                                }
+                                .heightIn(min = 40.dp)
+                                .padding(horizontal = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = DshIcons.Check,
+                                contentDescription = if (dir == value) "已选中" else null,
+                                modifier = Modifier.size(14.dp),
+                                tint = if (dir == value) UiColors.accentFg else Color.Transparent
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = label,
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── 一级页与设置页的小组件 ──
+
+/** 分区标题：名词短语，不带句末标点。 */
+@Composable
+private fun SectionHeader(text: String, modifier: Modifier = Modifier) {
+    Text(
+        text = text,
+        modifier = modifier.padding(top = 8.dp, start = 4.dp),
+        fontSize = 13.sp,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.onSurface
+    )
+}
+
+/** 一个全局操作行：标题 + 说明 + 点击执行（清除类入口）。 */
+@Composable
+private fun ManageActionRow(title: String, detail: String, onClick: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        modifier = Modifier
+            .fillMaxWidth()
+            .saltRowClickable(RoundedCornerShape(16.dp), onClick = onClick)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = title,
+                fontSize = 13.sp,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            Text(
+                text = detail,
+                fontSize = 11.sp,
+                color = UiColors.subText,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+/** 设置页的开关卡片：标题 + 说明 + 右侧开关。 */
+@Composable
+private fun SettingSwitchCard(
+    title: String,
+    detail: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = detail,
+                    fontSize = 11.sp,
+                    color = UiColors.subText,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            SaltSwitch(checked = checked, onCheckedChange = onCheckedChange)
+        }
+    }
+}
+
+// ── 工具函数 ──
+
+/** 时刻显示：清单用「年-月-日 时:分」，与台账口径一致。 */
+private fun formatTime(time: Long): String =
+    runCatching {
+        SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(time))
+    }.getOrDefault("")
+
+/** 日期分组桶：2 今天、1 昨天、0 更早。 */
+private fun dateBucket(time: Long): Int {
+    val dayMs = 24L * 60 * 60 * 1000
+    val now = Calendar.getInstance()
+    val startOfToday = Calendar.getInstance().apply {
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }.timeInMillis
+    return when {
+        time >= startOfToday -> 2
+        time >= startOfToday - dayMs -> 1
+        else -> 0
+    }
+}
+
+/** 按「今天 / 昨天 / 更早」分组，保持输入顺序（输入已按时间倒序）。 */
+private fun <T> groupByDate(list: List<T>, timeOf: (T) -> Long): List<Pair<String, List<T>>> {
+    val labels = listOf("今天", "昨天", "更早")
+    val grouped = LinkedHashMap<String, MutableList<T>>()
+    list.forEach { item ->
+        val label = labels[2 - dateBucket(timeOf(item))]
+        grouped.getOrPut(label) { mutableListOf() }.add(item)
+    }
+    return grouped.map { it.key to it.value }
+}

@@ -64,6 +64,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import com.zmf.agent.uikit.common.stableStatusBarPadding
+import com.zmf.agent.uikit.gesture.blockHorizontalAtEdge
 import com.zmf.agent.uikit.layout.LocalUiWindow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
@@ -75,6 +76,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zmf.agent.core.model.ChatMessage
+import com.zmf.agent.core.model.isToolImageCarrier
 import com.zmf.agent.core.model.ToolCall
 import com.zmf.agent.uikit.common.BoundedScrollColumn
 import com.zmf.agent.uikit.common.blockTapsOnly
@@ -432,6 +434,13 @@ private fun buildRounds(all: List<ChatMessage>): List<TraceRound> {
     var stepInRound = 0
 
     all.forEachIndexed { index, message ->
+        // 工具图片回填不是用户提问：它是上一步工具喂给模型的图。
+        // 若当成提问处理会凭空多出一轮、后面「第 M 步」整体错位，因此并入当前轮的一张上下文行。
+        if (isToolImageCarrier(message)) {
+            val current = lines ?: return@forEachIndexed
+            current.add(contextLine("i" + index, "工具图片", message.images))
+            return@forEachIndexed
+        }
         when (message.role) {
             "user" -> {
                 lines?.let { rounds.add(TraceRound(rounds.size + 1, it)) }
@@ -889,8 +898,10 @@ private val TraceThumbShape = RoundedCornerShape(14.dp)
  */
 @Composable
 private fun TraceThumbRow(paths: List<String>, root: File, onTap: (Int) -> Unit) {
+    val hScroll = rememberScrollState()
     Row(
-        modifier = Modifier.horizontalScroll(rememberScrollState()),
+        // 推到头不再让位外层：余量就地消费，抽屉/左滑返回接不上整段横滑（D10）
+        modifier = Modifier.blockHorizontalAtEdge(hScroll).horizontalScroll(hScroll),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {

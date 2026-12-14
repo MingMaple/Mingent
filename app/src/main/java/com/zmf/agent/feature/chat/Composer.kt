@@ -145,6 +145,7 @@ enum class ComposerCommand {
     ADD_FILE,
     ADD_GOAL,
     ADD_PLAN,
+    CONSOLE,
     COMPACT,
     DOWNLOAD_LOGS,
     CONTEXT

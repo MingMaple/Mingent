@@ -28,6 +28,7 @@ import com.zmf.agent.capability.loop.AgentLoop
 import com.zmf.agent.capability.mcp.McpManager
 import com.zmf.agent.capability.loop.AgentUi
 import com.zmf.agent.capability.memory.MemoryState
+import com.zmf.agent.capability.skill.PanelSkillRegistry
 import com.zmf.agent.capability.loop.ContextSummaryState
 import com.zmf.agent.capability.loop.ModelRetryInfo
 import com.zmf.agent.capability.permission.PermissionStore
@@ -1102,7 +1103,9 @@ class ChatViewModel(context: Context) {
     private fun applySkillCatalog(list: List<Pair<String, String>>, revision: Int) {
         skillCatalog = list
         // 斜杠补全只认名字：在这里从同一份缓存派生，装/删 Skill 后不会出现「提示词里有、补全里没有」
-        skillNames = list.map { it.first }
+        // 面板 SKILL 指令走注册通道：整表重建（顺序沿用扫描序），已删除的技能不会残留在面板里
+        PanelSkillRegistry.replaceAll(list.map { it.first })
+        skillNames = PanelSkillRegistry.registered
         skillCatalogRevision = revision
         FileLog.log("skill", "可用 Skill " + list.size + " 个")
     }

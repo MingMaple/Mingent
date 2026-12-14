@@ -35,6 +35,21 @@ const val ORIGIN_SUBAGENT = "subagent"
 const val ORIGIN_RECOVERY = "recovery"
 
 /**
+ * 唤醒来源：工具结果里的图片回填（`read_image` 一类）。
+ *
+ * 这条消息**不是用户发言**，也不是工具结果的第二份呈现：它只承担「把图片交给模型」这一件事
+ * （OpenAI 兼容端点的 tool 消息只能放文本，图片必须挂在 user 消息上）。
+ *
+ * 界面口径与 DSH 的 `tool.call.images` 一致：图片画在**工具卡内部**（缩略图附件行），
+ * 这条回填消息本身不画气泡、不画触发行，因此同一条结果在会话里只出现一次、且位于该工具的输出流内。
+ * 正文固定以 [TOOL_IMAGE_NOTICE_PREFIX] 开头，旧数据没有 origin 时界面按抬头识别。
+ */
+const val ORIGIN_TOOL_IMAGE = "tool_image"
+
+/** 图片回填消息的固定抬头（`[图片] 工具 <name> 返回的图片`），界面与模型共用同一份口径。 */
+const val TOOL_IMAGE_NOTICE_PREFIX = "[图片] 工具 "
+
+/**
  * 用户中止回合时补写的合成工具结果里的内部原因：调用已派发（开始执行）但没有返回。
  *
  * 与 [ABORTED_BEFORE_DISPATCH] 一起作为可检索的内部标识写在结果正文里；
@@ -239,6 +254,56 @@ data class ChatMessage(
      */
     val countsAsRound: Boolean
         get() = role == "user" && (!programmatic || origin == ORIGIN_SCHEDULE)
+}
+
+/**
+ * 这条 user 消息是不是「工具图片回填」。
+ *
+ * 工具结果里的图片必须挂一条 user 消息才能交给模型（OpenAI 兼容端点的 tool 消息只放文本），
+ * 但它在界面上**不是用户发言**：图片属于该工具的输出（DSH 的 `tool.call.images` 就在工具行内部），
+ * 同一条结果因此只呈现一次。判据先看 origin，旧数据没有该键时按固定抬头识别。
+ *
+ * 放在 core：界面各层（会话页、小窗、轨迹页）必须用同一判据，
+ * 而 feature 之间不许互相依赖，判据只能落在 core 或 uikit。
+ */
+fun isToolImageCarrier(message: ChatMessage): Boolean {
+    if (message.role != "user") return false
+    return message.origin == ORIGIN_TOOL_IMAGE ||
+        (message.programmatic && message.content.startsWith(TOOL_IMAGE_NOTICE_PREFIX))
+}
+
+/**
+ * 这条消息是不是系统代发的通知，界面一律不画成用户气泡。
+ *
+ * 覆盖后台任务结算、子智能体结论、崩溃恢复标记与工具图片回填四类。
+ * 旧数据的判断（按正文抬头识别）留在会话页的 [com.zmf.agent.feature.chat.userNoticeLabel]，
+ * 这里只服务 origin 已写入的新数据与不依赖 capability 的渲染方（如小窗）。
+ */
+fun ChatMessage.isSystemNotice(): Boolean =
+    role == "user" && (
+        origin == ORIGIN_JOB || origin == ORIGIN_SUBAGENT || origin == ORIGIN_RECOVERY ||
+            isToolImageCarrier(this)
+        )
+
+/**
+ * 这条消息引用的图片是否需要在发送前做缺件／被替换校验（会弹「这一张不发、其余继续」）。
+ *
+ * 只有**用户真实附件**才算。系统代发的通知（后台结算、子智能体结论、恢复标记、工具图片回填）
+ * 不是用户附件：它们引用的文件被工具删掉后，用户没有「跳过这张」这个可理解的选项，
+ * 弹窗只会挡住整条发送（2026-12-13 实测：`read_image` 的载体图被 `delete_file` 删掉后，
+ * 该会话此后每次发送都被拦）。这类引用失效时静默不带这张图，见 [staleNoticeImages]。
+ */
+fun ChatMessage.imageNeedsPrecheck(): Boolean = role == "user" && !isSystemNotice()
+
+/**
+ * 系统代发消息里已经取不到的图片路径（[exists] 判定）。
+ *
+ * 调用方据此把失效引用从历史里摘掉：既不阻塞发送，也不让 Files 通道因为一张读不到的历史图
+ * 整份退回内联 base64。空列表＝无需处理；非 user 消息与用户真实附件恒为空。
+ */
+fun ChatMessage.staleNoticeImages(exists: (String) -> Boolean): List<String> {
+    if (role != "user" || !isSystemNotice() || images.isEmpty()) return emptyList()
+    return images.filterNot { it in imageOffload }.filterNot(exists)
 }
 
 /** 权限档：只读、工作区、完全；高低顺序见 tools 包的 rank()，不应依赖枚举声明顺序。 */

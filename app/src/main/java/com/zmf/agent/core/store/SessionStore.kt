@@ -3,6 +3,7 @@ package com.zmf.agent.core.store
 import android.content.Context
 import com.zmf.agent.core.AppPaths
 import com.zmf.agent.core.log.FileLog
+import com.zmf.agent.core.log.Lvl
 import com.zmf.agent.core.model.ChatMessage
 import com.zmf.agent.core.model.ImageMeta
 import com.zmf.agent.core.model.ORIGIN_USER
@@ -1084,11 +1085,15 @@ object SessionStore {
         // 与磁盘新增的消息不一致（定时任务在 App 前台时丢消息的成因之一）。
         val diff = SessionLog.diffEvents(diskTail, session.messages, allowTruncate, windowStart)
         if (diff == null) {
+            // 批量落盘时索引摘要型会话逐条命中此分支，是 agent.log 的头号噪声
+            // （调研 §3.3：单文件占 30–47%）；降为 DEBUG，审计关键字「检查点写盘」等仍在 INFO。
             FileLog.log(
-                TAG,
+                Lvl.DEBUG,
+                TAG
+            ) {
                 "忽略疑似过期快照（会话 " + session.id + "：内存 " + session.messages.size +
                     " 条，磁盘 " + disk.messages.size + " 条）"
-            )
+            }
             return true
         }
         val events = ArrayList<JSONObject>()

@@ -13,6 +13,7 @@ import com.zmf.agent.capability.tools.agent.subagent_fork.SubAgentForkTool
 import com.zmf.agent.capability.tools.browser.browser_click.BrowserClickTool
 import com.zmf.agent.capability.tools.browser.browser_extract.BrowserExtractTool
 import com.zmf.agent.capability.tools.browser.browser_open.BrowserOpenTool
+import com.zmf.agent.capability.tools.browser.browser_present.BrowserPresentTool
 import com.zmf.agent.capability.tools.browser.browser_scroll.BrowserScrollTool
 import com.zmf.agent.capability.tools.browser.browser_snapshot.BrowserSnapshotTool
 import com.zmf.agent.capability.tools.browser.browser_type.BrowserTypeTool
@@ -102,6 +103,13 @@ object ToolPlugins {
             prompt = "操作网页时先使用 browser_open 打开地址，再以 browser_snapshot 取得可交互节点与 ref；" +
                 "点击与输入只使用 ref，页面导航后必须重新获取快照。助手操作期间该标签只读，" +
                 "用户仍可上下滚动；用户终止后当次操作返回固定文案，不得立即重试同一操作。"
+        ),
+        ToolPlugin(
+            BrowserPresentTool(),
+            group = "browser",
+            requires = setOf(WebControl::class),
+            prompt = "browser_present 切换标签的静默与前台：让用户看到你在操作的页面用 foreground=true，" +
+                "页面不重建、进度保留；转静默用 foreground=false。静默期间标签对用户不可见。"
         ),
         ToolPlugin(BrowserScrollTool(), group = "browser", requires = setOf(WebControl::class)),
         ToolPlugin(BrowserSnapshotTool(), group = "browser", requires = setOf(WebControl::class)),

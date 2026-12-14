@@ -2,6 +2,7 @@ package com.zmf.agent.uikit.gesture
 
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
@@ -14,6 +15,7 @@ import androidx.compose.ui.input.pointer.positionChangeIgnoreConsumed
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.unit.Velocity
 import com.zmf.agent.uikit.scroll.RubberBandOverscrollFactory
+import java.lang.ref.WeakReference
 import kotlin.math.abs
 
 /*
@@ -65,11 +67,15 @@ import kotlin.math.abs
  * 7. **方向许可与位移写入分开**。`canTake` 回答「本层物理上是否可能用这个方向」，
  *    `pull` 只回答「怎么写位移」。方向不归本层的位移一步都不许跟、不许认领（例如抽屉关闭态
  *    继续向左、首页左滑翻页），否则 x 会被本层扣住，内容区既收不到也动不了。
- * 8. **一段手势只有一个落点（R1 手势归属锁定）**。进入横向的同时就向 [GestureScope] 登记本层，
- *    不是等 `pull` 写入成功之后；内层在 Main 阶段先于外层派发，因此内层优先。
- *    被别的节点登记后，本层随即放弃 `engaged`：不再扣 x、抬手也不再收口。
- *    SaltUI 的 `AnchoredDraggableState` 没有这一层，因为它每层只有一把 mutex、不存在
- *    「内层整页 + 外层抽屉」两个仲裁器；我们的两层结构必须显式规定唯一落点。
+ * 8. **一段手势只有一个落点，且全应用只有一台仲裁器（D4 合并仲裁，2026-12-13）**。
+ *    抽屉根节点是唯一挂 [swipeArbiter] 的地方；整窗页（SaltFullPane）等内层容器把自己的
+ *    落点经 [LocalSwipeArbiter] 上交（[SwipeArbiterRegistry]），不再自挂仲裁器——同一棵
+ *    运行中的树上只有一个状态机、一份「本帧横向位移归谁」的判决。内层优先由候选枚举
+ *    顺序表达（内层在前），且按下必须落在内层子树内（[SwipeBinder.downInside]，由内层
+ *    一条只观察按下的轻量指针循环置位、[SwipeBinder.open] 统一清零）才可作为候选——
+ *    与旧「内层 Main 先派发、先登记先得」的行为一致，但两台仲裁器靠全局登记抢注互斥
+ *    的路径不复存在（旧实现里抽屉与整窗页各挂一台仲裁器、各自跑状态机，抢注只解决
+ *    「谁能写位移」，解决不了「另一台已 engaged 并继续吞 x」）。
  * 9. **速度旁路不适用于 [XOwner.AUTO]**（第四十批 B7 根因，仪表实测落到帧）。
  *    foundation 的拖拽检测越过 slop 后，滚动体的**首个** UserInput 派发要到下一帧才出现；
  *    速度旁路恰好提前这一帧抢注，AUTO 页面上能横向滚的内容（贴边行、计划条）整段被抽屉
@@ -107,7 +113,8 @@ enum class XOwner { AUTO, CHILD, FREE }
  * @param canTake 方向许可：本层物理上是否可能使用这个方向的位移（屏幕方向，px，正为向右）。
  *             返回 false 时本层既不跟随也不认领，x 原样留给内容区。默认全许可。
  * @param xOwner 按下瞬间的内容区占有情况
- * @param onDown 按下：把 progress 从弹簧交还手指
+ * @param onDown 按下：把 progress 从弹簧交还手指；参数为按下的 x（屏幕像素），
+ *   供需要「从屏幕边缘起手才认」的落点自行判定
  * @param onRelease 抬手且本段确实跟随过：按横向速度收口（参数 px/s，正为向右）
  * @param onIdle 抬手但本段未跟随（点击、纵向、或被内容区拿走）：恢复按下时让位的弹簧
  */
@@ -115,7 +122,7 @@ class SwipeSpec(
     val pull: (dxPx: Float) -> Boolean,
     val canTake: (dxPx: Float) -> Boolean = { true },
     val xOwner: () -> XOwner = { XOwner.AUTO },
-    val onDown: () -> Unit = {},
+    val onDown: (downX: Float) -> Unit = {},
     val onRelease: (velocityX: Float) -> Unit = {},
     val onIdle: () -> Unit = {}
 )
@@ -124,52 +131,99 @@ class SwipeSpec(
  * 同一段手势内「横向归谁」的共用登记处：**先登记先得，且只登记一次**。
  *
  * 为什么需要它：Compose 的 `PointerInputChange.consume()` 不区分轴，纵向列表拖动时每帧都在
- * 消费，因此「子节点消费过」不能作为「横向已有人处理」的证据。真正的证据只有两种，
- * 且都在本登记处汇合：
+ * 消费，因此「子节点消费过」不能作为「横向已有人处理」的证据。真正的证据只有一种，
+ * 在本登记处汇合：
  * - 横向子节点（经 [blockHorizontalAtEdge] 处理的代码块、计划条、待发附件行、标签条）
- *   在 Main 阶段先于外层看到事件，吃掉贴边位移的同时登记一次；
- * - 与外层同源的仲裁器（轨迹页整屏换页在外、抽屉在内）在**进入横向时**登记一次
- *   （见 [SwipeMachine.engage]），不等到 `pull` 写入成功——否则「内层这帧没写、外层先接管」
- *   会留下同一段手势两个落点的窗口。
+ *   在 Main 阶段先于外层看到事件，吃掉贴边位移的同时登记一次（[SwipeBinder.open] 开新段
+ *   即清空登记）。
  *
- * 外层仲裁器看到「已被别人登记」即不再跟进，并放弃 `engaged`；登记按手势代次比较，
+ * 唯一仲裁器看到「已被别的节点登记」即不再跟进，并放弃 `engaged`；登记按手势代次比较，
  * 新的一段手势开新代次，旧登记自然失效。
+ *
+ * D4 之前仲裁器自己也在这里抢注（内层整窗页与外层抽屉各挂一台、先登记先得）；合并为
+ * 单台仲裁器后，仲裁侧的登记已删除——内层优先改由候选枚举顺序表达（见文件头第 8 条），
+ * 本登记处现在只服务横向行。
+ *
+ * D9 两条结构性收口：
+ * - **开段不依赖 downTime**。全应用只有一台仲裁器（D4），每段手势的按下只会触发一次
+ *   [open]，因此开段改为无条件开新代次，不再用「downTime 变化」判段——旧判法在
+ *   同一毫秒内先后两次按下会并成一段（串段）。
+ * - **登记处不强持有外部对象**。token 以 [java.lang.ref.WeakReference] 保存：现行唯一的
+ *   登记方是横向行（[rowToken] 是本单例自有的常量，由单例自身强持有、永不回收），
+ *   弱引用只是兜底——即使未来某调用方传入随组合生灭的对象，登记处也不会在导航或
+ *   重组后把它钉在堆上。token 在手势期内必然强可达（登记方由在场的组合与指针循环
+ *   引用），因此段内不会出现「弱引用被提前回收导致登记失效」；段外回收即视同无登记，
+ *   泄漏路径不存在。
  */
 internal object GestureScope {
-    private var lastDownTime = 0L
     private var sequence = 0
     private var claimedSeq = -1
-    private var claimedToken: Any? = null
+    private var claimedRef: WeakReference<Any>? = null
 
     /** 横向行共用的登记身份。 */
     val rowToken: Any = Any()
 
-    /** 按下时开启本段手势（同一时刻的多层仲裁器只开一次）。返回段号。 */
-    fun open(downTime: Long): Int {
-        if (downTime != lastDownTime) {
-            lastDownTime = downTime
-            sequence++
-            claimedSeq = -1
-            claimedToken = null
-        }
+    /** 按下时开启本段手势（无条件开新代次，见 D9 说明）。返回段号。 */
+    fun open(): Int {
+        sequence++
+        claimedSeq = -1
+        claimedRef = null
         return sequence
     }
 
     /** 当前段号：仅供没有仲裁器在场的横向行登记。 */
     fun current(): Int = sequence
 
-    /** 登记「本段横滑归本节点」，只认第一次。 */
+    /** 登记「本段横滑归本节点」，只认第一次。token 以弱引用保存（见 D9 说明）。 */
     fun claim(seq: Int, token: Any) {
         if (claimedSeq != seq) {
             claimedSeq = seq
-            claimedToken = token
+            claimedRef = WeakReference(token)
         }
     }
 
-    /** 本段是否已被**别的**节点登记（自己的登记不算）。 */
-    fun isClaimedByOther(seq: Int, token: Any): Boolean =
-        claimedSeq == seq && claimedToken !== token
+    /** 本段是否已被**别的**节点登记（自己的登记不算）。token 已不可达时视同无登记。 */
+    fun isClaimedByOther(seq: Int, token: Any): Boolean {
+        if (claimedSeq != seq) return false
+        val held = claimedRef?.get()
+        if (held == null) {
+            claimedSeq = -1
+            claimedRef = null
+            return false
+        }
+        return held !== token
+    }
 }
+
+/**
+ * 内层容器把自己的落点登记给唯一仲裁器的登记处（D4：仲裁只在一处）。
+ *
+ * 整窗页等内层容器不再自挂 [swipeArbiter]，而是把自己的 [SwipeBinder] 交到这里，由最外层
+ * （抽屉根节点）的唯一仲裁器统一判定。同一棵运行中的树上因此只有一台仲裁器、一个状态机。
+ *
+ * 只由宿主（SaltDrawer）创建并经 [LocalSwipeArbiter] 下发；内层在组合期 [attach]、
+ * 离开组合时 [detach]（DisposableEffect）。列表只在主线程读写：登记发生在组合期，
+ * 手势循环读它也在主线程（指针派发与组合同线程），无并发问题。
+ */
+internal class SwipeArbiterRegistry {
+    /** 内层落点；登记顺序即候选优先级（内层在前，见文件头第 8 条）。 */
+    val binders = mutableListOf<SwipeBinder>()
+
+    fun attach(binder: SwipeBinder) {
+        binders.remove(binder)
+        binders.add(binder)
+    }
+
+    fun detach(binder: SwipeBinder) {
+        binders.remove(binder)
+    }
+}
+
+/**
+ * 供内层容器上交落点。无宿主（独立使用 SaltFullPane、外层没有仲裁器）时为 null，
+ * 内层回退为自挂仲裁器——挂载点在运行期每棵树仍然恰好一个。
+ */
+internal val LocalSwipeArbiter = staticCompositionLocalOf<SwipeArbiterRegistry?> { null }
 
 /**
  * 仲裁器的运行期载体：连接与指针循环共用同一份状态。
@@ -192,6 +246,56 @@ class SwipeBinder {
     internal var childX = false
 
     /**
+     * 横向认领期间「纵向饥饿」：把子滚动链派发的 y 位移一并领走（含 fling 走的
+     * `SideEffect` 派发），内容因此冻结在原位。
+     *
+     * 为什么需要（用户口径与椒盐同构）：**上一段手势的 fling 还在跑时另起横滑**——
+     * 那条 fling 协程不是指针拖拽，`change.consume()`（D7）拦不住它；foundation 的
+     * `startDragImmediately` 只在新 DOWN 处接管拖拽，横滑认领后列表拖拽并不起手，
+     * fling 的动画位移每帧照常经 `dispatchPreScroll` 派发并推动内容。593 实测
+     * （h42_P1_*）：认领后内容继续漂移 219px/23 帧对。认领即置位（[SwipeMachine.engage]），
+     * 让位/改判纵向/抬手即清除——改判纵向后列表自己的拖拽以更高优先级中断旧 fling，
+     * 纵向位移立即恢复给内容区。
+     *
+     * 对「越界回弹」（P2）无影响：回弹走本效果自己的 settle 动画，不派发滚动位移；
+     * 抬手后的 pager 吸附 x 也不受影响（x 仍只认 `UserInput`，第四十批根因不回潮）。
+     */
+    internal var freezeY = false
+
+    /**
+     * 被饥饿过的「旧 fling」还活着：抬手之后仍要继续饿它的 `SideEffect` 派发，直到这条
+     * fling 自己结束（清理点只有两处：`onPostFling` 与下一次 [open]）。
+     *
+     * 与 [freezeY] 的分工（§4.1 源码定位的根因）：
+     * - [freezeY] 是**手势期**的饥饿，范围＝本段手势；抬手、让位、改判纵向就清。
+     * - [holdFlingY] 是**那条 fling 的生命期**。饥饿只挡位移、不停止 `applyToFling` 里的
+     *   衰减动画，如果抬手时随 [freezeY] 一起放行，这条还没跑完的 fling 会把剩余行程
+     *   一次性补回内容区——现象就是「横滑当场停住、随后内容又自己上下滑走一段」。
+     *   实测（h43_P1）：竖甩 7.6px/ms 时剩余行程可达 2.6k px。
+     *
+     * 只饿 `SideEffect`，不饿 `UserInput`，因此抬手后的下一次纵向跟手不受影响；旧 fling
+     * 结束时 `onPostFling` 把它的余速按 `Velocity.Zero` 收口（本层不吃、也不外抛），
+     * 不会再起第二段惯性。
+     */
+    internal var holdFlingY = false
+
+    /**
+     * 本段手势「已横向认领、且没有改判纵向」：抬手时把子节点的**纵向速度**收掉，不让它起
+     * 第二段纵向惯性。
+     *
+     * 为什么单靠位移饥饿不够（§4.1 真机实测，`log_h43_P1_r1_tilt.txt` 时间线）：
+     * 上一段 fling 还在跑时按下，foundation 会 `startDragImmediately`——子列表的拖拽**当场起手**，
+     * 它的 `VelocityTracker` 照常吃每一帧位移。我们在 `onPreScroll` 里饿掉的是**位移**，
+     * 饿不掉速度：抬手时子列表把这整段手势的 y 速度拿去起 fling。
+     * 实测斜滑 dy=150 / 400ms → 抬手后立刻出现 `OB fling in v=(0.0, +374.9)`（正是 0.375px/ms），
+     * 内容又向下走 10px 才停——现象即「停住之后把横滑的斜量读走、重新上下滑」。
+     *
+     * 拦法：`onPreFling` 里把 y 全吃掉、x 原样放过（抽屉/pager 吸附与翻页照常）。
+     * 改判纵向时清掉本标志，纵向抬手仍按用户意图起惯性。
+     */
+    internal var holdReleaseY = false
+
+    /**
      * 横向认领点的滚动层挂钩：认领横向（含从冻结回到横向）时调用一次，让滚动层把按下时
      * 冻结在半途的越界位移「从当前位移续跑回弹」到 0。认领横向即放回弹，对齐椒盐 M3
      * （内容继续回弹到归零）；抽屉照开、内容照常归零。
@@ -207,17 +311,59 @@ class SwipeBinder {
         RubberBandOverscrollFactory.resumeFrozenSettles()
     }
 
+    /**
+     * 内层落点登记处（D4）。仅最外层仲裁器的 binder 持有（SaltDrawer 组合期赋值）；
+     * 为 null 或空时本仲裁器只判自己的落点。内层 binder 只承载 `spec`（逐次重组经
+     * [bind] 更新），其余运行态字段全部归唯一仲裁器。
+     */
+    internal var inner: List<SwipeBinder>? = null
+
+    /**
+     * 「本段手势的按下落在我的子树内」标记（D4）。内层容器用一条只观察按下的轻量
+     * 指针循环在 Initial 阶段置位；仲裁器在 [open]（Initial 阶段、先于内层观察者）统一
+     * 清零。按下不在内层子树内（抽屉面板、覆盖层、另一页）时该落点不参与本段仲裁——
+     * 旧结构里内层仲裁器根本收不到不在其子树内的事件，行为据此保持一致。
+     */
+    internal var downInside = false
+
+    /**
+     * 本段手势的候选落点快照（按下瞬间取一次，逐帧读快照）：内层在前、宿主自有落点
+     * 最后。`binder` 为 null 表示宿主自有落点（按下必然在其子树内，不做命中过滤）。
+     * `owner` 是该落点在按下瞬间的占有声明——xOwner 只在此时评估一次（浏览器页的
+     * `canScrollHorizontally` 等声明不得逐帧重调），与旧「按下时取一次」的口径一致。
+     */
+    internal class Candidate(val spec: SwipeSpec, val owner: XOwner, val binder: SwipeBinder?)
+
+    internal var candidates: List<Candidate> = emptyList()
+
+    /** 本段手势实际接管的候选；仲裁器用它区分 onRelease（接管方）与 onIdle（其余）。 */
+    internal var engagedSpec: SwipeSpec? = null
+
     /** 每次组合交入最新落点，返回自身便于链式写在 Modifier 前。 */
     fun bind(spec: SwipeSpec): SwipeBinder {
         this.spec = spec
         return this
     }
 
-    internal fun open(downTime: Long, owner: XOwner) {
-        seq = GestureScope.open(downTime)
-        this.owner = owner
+    internal fun open() {
+        seq = GestureScope.open()
+        // D4：候选快照。内层在前（枚举顺序＝优先级），宿主自有落点最后；
+        // downInside 一并清零（仲裁器的 Initial 观察先于内层观察者执行，清零后内层才会置位）
+        val innerList = inner ?: emptyList()
+        val list = ArrayList<Candidate>(innerList.size + 1)
+        for (b in innerList) {
+            b.downInside = false
+            b.spec?.let { list.add(Candidate(it, it.xOwner(), b)) }
+        }
+        spec?.let { list.add(Candidate(it, it.xOwner(), null)) }
+        candidates = list
+        engagedSpec = null
+        owner = XOwner.AUTO
         engaged = false
         childX = false
+        freezeY = false
+        holdFlingY = false
+        holdReleaseY = false
     }
 
     internal val connection: NestedScrollConnection = object : NestedScrollConnection {
@@ -239,6 +385,7 @@ class SwipeBinder {
          */
         override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
             var x = 0f
+            var y = 0f
             if (available.x != 0f) {
                 if (!engaged) {
                     childX = true
@@ -246,7 +393,19 @@ class SwipeBinder {
                     x = available.x
                 }
             }
-            return if (x == 0f) Offset.Zero else Offset(x, 0f)
+            // 纵向饥饿（freezeY / holdFlingY，见字段注释）。按来源分流：
+            // - UserInput：只在认领期间饿住（冻结跟手纵向），抬手/让位/改判纵向即还给内容区；
+            // - SideEffect：上一段手势的 fling。一旦被饿过就饿到这条 fling 结束（holdFlingY），
+            //   否则抬手那一刻剩余行程会整段回流，「停住之后内容又自己滑走」。
+            if (owner != XOwner.CHILD) {
+                if (source == NestedScrollSource.UserInput) {
+                    if (freezeY) y = available.y
+                } else if (freezeY || holdFlingY) {
+                    holdFlingY = true
+                    y = available.y
+                }
+            }
+            return if (x == 0f && y == 0f) Offset.Zero else Offset(x, y)
         }
 
         /**
@@ -282,7 +441,20 @@ class SwipeBinder {
          * 这里吃不掉它的速度；`engaged` 在抬手时已清零，因此这条分支只在「上一段 fling 收尾时
          * 新手势已按下」这类交错情形下生效，作用仅是避免外层再拿这段余速翻一页。
          */
+        /**
+         * 抬手前的纵向速度收口（见 [SwipeBinder.holdReleaseY]）。本层认领过横向、且这段手势
+         * 没有改判纵向时，y 一律归本层吃掉：子列表若按 `startDragImmediately` 起手过它的拖拽，
+         * 它的速度表里记着这段横滑的斜量，不吃掉就会在抬手瞬间变成一段纵向 fling。
+         * x 不碰：抽屉/pager 的吸附与翻页仍走各自的既有路径。
+         */
+        override suspend fun onPreFling(available: Velocity): Velocity {
+            if (!holdReleaseY || owner == XOwner.CHILD) return Velocity.Zero
+            return Velocity(0f, available.y)
+        }
+
         override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+            // 被饥饿的那条 fling 到此结束：解除饥饿闩，余速不外抛（Velocity.Zero 之下 y 全归本层）。
+            holdFlingY = false
             val x = if (engaged && available.x != 0f) available.x else 0f
             return if (x == 0f) Velocity.Zero else Velocity(x, 0f)
         }
@@ -308,8 +480,11 @@ private suspend fun PointerInputScope.swipeLoop(binder: SwipeBinder) {
     awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
         val spec = binder.spec ?: return@awaitEachGesture
-        binder.open(down.uptimeMillis, spec.xOwner())
-        spec.onDown()
+        // D4：open 同时做候选快照（内层在前）并清零内层的 downInside；内层的按下观察者
+        // 同在 Initial 阶段、且更靠内（父先子后），在本调用之后执行，置位对后续帧可见。
+        // D9：open 无条件开新代次——全应用一台仲裁器（D4），每段手势只会触发一次。
+        binder.open()
+        for (candidate in binder.candidates) candidate.spec.onDown(down.position.x)
 
         val slop = viewConfiguration.touchSlop
         val tracker = VelocityTracker().apply { addPosition(down.uptimeMillis, down.position) }
@@ -338,7 +513,10 @@ private suspend fun PointerInputScope.swipeLoop(binder: SwipeBinder) {
                 // 认领已在 engage 时登记，这里只写位移。已贴到端点时 pull 返回 false
                 // 而本层仍在接管：x 继续由本层扣住，不能让内容区在这段横滑的尾巴上
                 // 再做一次越界位移。
-                binder.spec?.pull(step)
+                // D4：位移写给本段实际接管的落点（engagedSpec），不是宿主自有落点——
+                // 整窗页接管时写它的 pull，抽屉接管时才写抽屉的。D4 调试期实测：
+                // 写 binder.spec 会让「轨迹页右拖收页」的位移误写进抽屉（trace 不收、抽屉被推出）。
+                binder.engagedSpec?.pull(step)
             }
             // 认领即消费：横向归本层的这段手势里，本事件不再交给别的检测器。
             // foundation 的 `Modifier.draggable`（SaltUI 的 `AnchoredDraggableKt.anchoredDraggable`
@@ -355,16 +533,21 @@ private suspend fun PointerInputScope.swipeLoop(binder: SwipeBinder) {
 
         val idle = upTime - lastMove > SwipeTuning.IDLE_GAP_MS
         try {
-            if (binder.engaged) {
-                binder.spec?.onRelease(if (idle) 0f else velocityX)
-            } else {
-                binder.spec?.onIdle()
+            // D4：接管方收口（onRelease），其余候选按未跟随收口（onIdle）——与旧双仲裁器
+            // 结构里「谁 engaged 谁收口、另一台 onIdle」的行为一致。
+            for (candidate in binder.candidates) {
+                if (binder.engaged && binder.engagedSpec === candidate.spec) {
+                    candidate.spec.onRelease(if (idle) 0f else velocityX)
+                } else {
+                    candidate.spec.onIdle()
+                }
             }
         } finally {
             // 手势结束（含被取消）：本层立即停止认领。抬手后的惯性、吸附动画、翻页都是内容区
             // 自己的事，这里若还亮着 engaged，`onPreScroll` 会把它们的位移整段吞掉
             // （第四十批根因：pager 松手后停在抬手时的偏移，只有下一次按下才恢复）。
             binder.engaged = false
+            binder.freezeY = false
         }
     }
 }
@@ -410,9 +593,10 @@ private class SwipeMachine {
         val ratio = if (absX + absY <= 0f) 0f else absX / (absX + absY)
         val fast = abs(velocityX) >= SwipeTuning.FAST_VELOCITY &&
             abs(velocityX) >= SwipeTuning.FAST_DOMINANCE * abs(velocityY)
-        // 距离门取累计 x：慢拖时窗口内可能不足一个 touchSlop，取窗口会永远进不了横向
-        val enterable = abs(totalX) >= slop && ratio >= SwipeTuning.ENTER_RATIO &&
-            !contested(binder)
+        // 距离门取累计 x：慢拖时窗口内可能不足一个 touchSlop，取窗口会永远进不了横向。
+        // 占有 contested（D4 前在此判本机 owner）现按候选逐个判（见 engageAny）：
+        // 全部候选被占有时 engageAny 清零 enterRun，与旧「被占即不计数」的口径一致。
+        val enterable = abs(totalX) >= slop && ratio >= SwipeTuning.ENTER_RATIO
 
         if (horizontal) {
             // 已被别的节点拿走（横向行贴边、内层整屏换页已接管）：本层让位，已走行程保留。
@@ -422,6 +606,8 @@ private class SwipeMachine {
                 horizontal = false
                 enterRun = 0
                 binder.engaged = false
+                binder.freezeY = false
+                binder.holdReleaseY = false
                 return null
             }
             // 冻结条件：方向比连续 N 帧跌破滞回下沿，且其后确实又走了纵向位移
@@ -439,6 +625,8 @@ private class SwipeMachine {
                 enterRun = 0
                 // 改判为纵向：纵向派发从未被本层截断，从当前位置接着跟手滚动；
                 // 被按下取消的旧惯性已不存在，本层不再做任何持有与复位（见文件头第 5 条）
+                binder.freezeY = false
+                binder.holdReleaseY = false   // 改判纵向：抬手按用户意图起纵向惯性
                 return null
             }
             return dx
@@ -456,13 +644,37 @@ private class SwipeMachine {
             // 第二帧恰是内容区首派发的那一帧，Main 阶段子先派发，childX 先置真、contested
             // 先生效，同帧竞速内容区必胜。慢速路径本来就是 2 帧，不受影响；认领首帧的
             // catchUp（把窗口内位移一次性补入）让这 16ms 的判定差在画面上不可见。
-            val fastBypass = fast && binder.owner != XOwner.AUTO
-            if (enterRun >= SwipeTuning.ENTER_FRAMES || fastBypass) {
-                return engage(binder, sumX)
+            val fastBypass = fast && binder.candidates.any { it.owner != XOwner.AUTO }
+            if (enterRun >= SwipeTuning.ENTER_FRAMES) {
+                return engageAny(binder, sumX, allowAuto = true)
+            }
+            if (fastBypass) {
+                return engageAny(binder, sumX, allowAuto = false)
             }
         } else {
             enterRun = 0
         }
+        return null
+    }
+
+    /**
+     * 逐候选落点尝试进入横向（D4：内层在前，枚举顺序＝优先级）。候选先过命中过滤
+     * （[SwipeBinder.downInside]：按下不在其子树内不参与本段仲裁）与 contested（占有声明
+     * ＋观测＋行登记），再在 [engage] 里判 canTake；被拒就试下一个——旧双仲裁器结构里
+     * 「内层 canTake 拒绝 → 内层留在待定，外层同帧以同样的帧数证据自己进入」的行为，
+     * 合并后由「继续试下一个候选」表达。全部被拒才退回待定并清零帧数。
+     *
+     * [allowAuto] = false 为速度旁路路径（B7）：只试非 AUTO 落点。
+     */
+    private fun engageAny(binder: SwipeBinder, sumX: Float, allowAuto: Boolean): Float? {
+        for (candidate in binder.candidates) {
+            if (!allowAuto && candidate.owner == XOwner.AUTO) continue
+            if (candidate.binder != null && !candidate.binder.downInside) continue
+            if (contested(binder, candidate.owner)) continue
+            val result = engage(binder, candidate, sumX)
+            if (result != null) return result
+        }
+        enterRun = 0
         return null
     }
 
@@ -482,15 +694,14 @@ private class SwipeMachine {
      * 越界位移从当前值续跑回弹到 0——抽屉照开、内容照常归零（椒盐同构，见文件头第 5 条）。
      * 默认实现群发放行回弹（见挂钩注释）；无冻结位移时为无操作。
      *
-     * 进入横向的同时登记本段手势（[GestureScope.claim]，文件头第 8 条）：登记先于位移写入，
-     * 外层不可能在同一帧抢在内层前面接管；被登记为别人之后本层会在 [frame] 里放弃 `engaged`。
+     * D4 之前进入横向的同时还向 [GestureScope] 登记本段手势（仲裁器抢注互斥）；合并为单台
+     * 仲裁器后登记已删——内层优先由 [engageAny] 的枚举顺序表达，不再存在登记竞速。
      */
-    private fun engage(binder: SwipeBinder, sumX: Float): Float? {
-        val spec = binder.spec
+    private fun engage(binder: SwipeBinder, candidate: SwipeBinder.Candidate, sumX: Float): Float? {
+        val spec = candidate.spec
         // 方向取本帧窗口位移；窗口恰好为 0 时用本段累计，保证「哪一边」总有答案
         val direction = if (sumX != 0f) sumX else totalX
-        if (spec == null || !spec.canTake(direction)) {
-            enterRun = 0
+        if (!spec.canTake(direction)) {
             return null
         }
         horizontal = true
@@ -498,19 +709,18 @@ private class SwipeMachine {
         leaveRun = 0
         leaveY = 0f
         binder.engaged = true
-        // R1 手势归属锁定：进入横向的同时就登记本段手势的唯一落点，而不是等 pull 写入成功。
-        // 内层在 Main 阶段先于外层派发，因此内层（轨迹页）先登记；外层（抽屉）同一帧
-        // 就会看到「已被别人登记」，不会出现「内层还没写、外层先接管」的那一帧。
-        // 这里不写位移，退回待定不会让画面回跳。
-        GestureScope.claim(binder.seq, binder)
+        binder.engagedSpec = spec
+        binder.owner = candidate.owner
+        binder.freezeY = true
+        binder.holdReleaseY = true
         binder.onHorizontalClaimed()
         val catchUp = if (entered || binder.childX) 0f else sumX
         entered = true
         return catchUp
     }
 
-    /** 本段横向是否已被别人拿走：内容区占有（声明或观测）或别的节点已登记。 */
-    private fun contested(binder: SwipeBinder): Boolean = when (binder.owner) {
+    /** 本段横向是否已被别人拿走：该落点声明占有（CHILD）、或内容区观测占有（AUTO）、或横向行已登记。 */
+    private fun contested(binder: SwipeBinder, owner: XOwner): Boolean = when (owner) {
         XOwner.CHILD -> true
         XOwner.FREE -> false
         XOwner.AUTO -> binder.childX

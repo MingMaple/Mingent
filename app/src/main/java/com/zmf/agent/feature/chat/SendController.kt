@@ -23,6 +23,7 @@ import com.zmf.agent.capability.tools.ToolContext
 import com.zmf.agent.capability.tools.displayName
 import com.zmf.agent.capability.tools.file.present.PresentArtifacts
 import com.zmf.agent.core.AppForeground
+import com.zmf.agent.core.fs.PathGate
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.model.BusySendMode
 import com.zmf.agent.core.model.ABORTED_BEFORE_DISPATCH
@@ -31,6 +32,8 @@ import com.zmf.agent.core.model.ChatMessage
 import com.zmf.agent.core.model.ImageMeta
 import com.zmf.agent.core.model.PermissionLevel
 import com.zmf.agent.core.model.ProducedArtifact
+import com.zmf.agent.core.model.imageNeedsPrecheck
+import com.zmf.agent.core.model.staleNoticeImages
 import com.zmf.agent.core.notify.Notifier
 import com.zmf.agent.core.store.Goal
 import com.zmf.agent.core.store.GoalPhase
@@ -885,7 +888,13 @@ class SendController(
         val targets = LinkedHashSet<String>()
         for (image in sendable.take(MAX_IMAGES)) targets.add(image.relPath)
         for (message in messagesOf(sessionId)) {
-            if (message.role != "user" || message.images.isEmpty() || message.imageDataUrls.isNotEmpty()) continue
+            // 只有用户真实附件值得读盘校验：系统代发通知（含工具图片回填）引用的图失效时
+            // 静默不带，不走「这一张不发」的拦截（见 ChatMessage.imageNeedsPrecheck）
+            if (!message.imageNeedsPrecheck() || message.images.isEmpty() ||
+                message.imageDataUrls.isNotEmpty()
+            ) {
+                continue
+            }
             // 已卸载的图不参与本次发送，文件即使丢失或被替换也不该弹窗
             targets.addAll(message.images.filterNot { it in message.imageOffload })
         }
@@ -1082,6 +1091,24 @@ class SendController(
                             imageMeta = m.imageMeta.filterNot { it.path in skipImages }
                         )
                     }
+                }
+                // 工具图片回填这类系统代发消息引用的图，可能已被后续工具（`delete_file`）删掉。
+                // 这类引用既不该阻塞发送（不是用户附件），也不该每轮让 Files 通道因为一张读不到
+                // 的历史图整份退回内联 base64：摘掉引用，只留一行日志；工具卡本身仍按工具输出呈现。
+                for ((idx, m) in turnMessages.withIndex()) {
+                    val stale = m.staleNoticeImages { rel -> PathGate.resolve(root, rel).isFile }
+                    if (stale.isEmpty()) continue
+                    turnMessages[idx] = m.copy(
+                        images = m.images.filterNot { it in stale },
+                        imageOffload = m.imageOffload.filterNot { it in stale },
+                        imageMeta = m.imageMeta.filterNot { it.path in stale }
+                    )
+                    FileLog.log(
+                        "chat",
+                        "工具等系统代发消息的图片已失效，摘除历史引用（不阻断发送）：" +
+                            stale.joinToString("、"),
+                        sessionId = turnSessionId
+                    )
                 }
                 // 关键：base64 是请求期临时数据，绝不写回 Session 的 turnMessages 对象——
                 // 否则历史每轮积累下来，组装请求 JSONObject 时会 OOM（实测 288MB 分配失败）。
@@ -1865,8 +1892,10 @@ class SendController(
      * 不在这里读图片内容：主线程调用，几十 MB 的读盘会明显卡顿；
      * 字节数相同的替换由 [preflightImages] 在同一遍读盘中按 sha256 比对后拦截。
      *
-     * 范围同时覆盖本次待发图片与历史 user 消息引用的图片：两者都会进入本轮请求前缀。
-     * 已卸载（`imageOffload`）的图不在此列——它们已永久改为占位文本，不再读盘。
+     * 范围只覆盖**用户真实附件**（本次待发图片与历史 user 消息引用的图片），两者都会进入本轮请求前缀。
+     * 系统代发的通知（工具图片回填等）不在此列：它们不是用户附件，用户没有「跳过这张」这个可理解的选项，
+     * 失效时由 [startTurn] 静默摘掉引用，不弹窗阻断发送。
+     * 已卸载（`imageOffload`）的图同样不在列——它们已永久改为占位文本，不再读盘。
      */
     private fun unusableImages(root: File, sessionId: String, images: List<PendingFile>): List<String> {
         val recorded = HashMap<String, ImageMeta>()
@@ -1878,10 +1907,13 @@ class SendController(
         for (message in messagesOf(sessionId)) {
             // 与 digestPlan / encodeImages 同口径：已进 imageOffload 的图永远不会再读盘发送，
             // 文件丢失也不弹窗（卸载是持久决策，见 ChatMessage.imageOffload）
-            if (message.role == "user") candidates.addAll(message.images.filterNot { it in message.imageOffload })
+            if (!message.imageNeedsPrecheck()) continue
+            candidates.addAll(message.images.filterNot { it in message.imageOffload })
         }
         return candidates.filter { rel ->
-            val file = File(root, rel)
+            // 与 provider 同口径解析路径：绝对路径按原样，相对路径接在会话工作区根下。
+            // 拿根目录去拼绝对路径会拼出一个必然不存在的路径，把「文件在、却被判缺失」当成本次缺陷的同类
+            val file = PathGate.resolve(root, rel)
             val meta = recorded[rel]
             !file.isFile || (meta != null && meta.bytes > 0L && file.length() != meta.bytes)
         }
@@ -1925,7 +1957,7 @@ class SendController(
      */
     private fun encodeOne(root: File, rel: String, recorded: ImageMeta?, encode: Boolean = true): EncodedImage? =
         runCatching {
-            val bytes = File(root, rel).readBytes()
+            val bytes = PathGate.resolve(root, rel).readBytes()
             val sha = sha256(bytes)
             if (recorded != null && recorded.sha256 != sha) {
                 FileLog.log(

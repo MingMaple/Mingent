@@ -5,6 +5,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,6 +13,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -27,6 +29,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.text.font.FontWeight
@@ -45,7 +49,9 @@ data class TabStripItem(
     val key: String,
     val label: String,
     /** 已消费的条目淡化显示（计划页中为「已执行 / 已作废」）。 */
-    val muted: Boolean = false
+    val muted: Boolean = false,
+    /** 尾部按钮换成终止（方框字形）：助手前台占用的标签用它取代关闭叉号，点击即终止。 */
+    val stop: Boolean = false
 )
 
 /**
@@ -61,6 +67,9 @@ data class TabStripItem(
  * @param onClose 点条目上的「×」时调用，只关闭不切换
  * @param horizontalPadding 条带左右留白，默认 16dp 与页面内容边对齐
  * @param maxItemWidth 单枚条目的最大宽度；顶栏内联时由可用宽度均分得出，见 [TabHeaderRow]
+ * @param itemWidth 单枚条目的**定宽**（宽度自适应口径）：给出时每枚条目按它取宽——
+ *   空间充足时条目较长、条目多时按均分压缩、下限由调用方钳好（96dp 最小长度）；
+ *   null 保持按内容收窄、只受 [maxItemWidth] 限制的旧口径（计划页等按内容变化的条目）
  */
 @Composable
 fun TabStrip(
@@ -70,7 +79,8 @@ fun TabStrip(
     onClose: (String) -> Unit,
     modifier: Modifier = Modifier,
     horizontalPadding: Dp = 16.dp,
-    maxItemWidth: Dp = 190.dp
+    maxItemWidth: Dp = 190.dp,
+    itemWidth: Dp? = null
 ) {
     val scroll = rememberScrollState()
     // 每枚条目在滚动内容中的位置：自动滚动据此判断是否可见
@@ -109,14 +119,17 @@ fun TabStrip(
             .blockHorizontalAtEdge(scroll)
             .horizontalScroll(scroll)
             .padding(horizontal = horizontalPadding),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+        // 压缩：条目间距 8→6dp，同等宽度下多容纳一枚条目
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         items.forEach { item ->
             TabChip(
                 label = item.label,
                 selected = item.key == selectedKey,
                 muted = item.muted,
+                stop = item.stop,
                 maxWidth = maxItemWidth,
+                exactWidth = itemWidth,
                 modifier = Modifier.onGloballyPositioned { coords ->
                     bounds[item.key] = TabBounds(
                         x = coords.positionInParent().x,
@@ -151,8 +164,12 @@ private fun TabChip(
     label: String,
     selected: Boolean,
     muted: Boolean,
-    /** 整枚条目的宽度上限；文本区的上限由它减去内距与 × 的热区得出。 */
+    /** 尾部按钮显示终止方框而非叉号：助手前台占用的标签。 */
+    stop: Boolean,
+    /** 整枚条目的宽度上限；文本区的上限由它减去内距与尾部按钮的热区得出。 */
     maxWidth: Dp,
+    /** 定宽：给出时整枚条目按它取宽（标签条宽度自适应），文本区按它减内距与热区截断。 */
+    exactWidth: Dp?,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
     onClose: () -> Unit
@@ -172,17 +189,21 @@ private fun TabChip(
             else -> onSurface.copy(alpha = if (dark) 0.08f else 0.06f)
         },
         modifier = modifier
-            .widthIn(max = maxWidth)
+            .then(
+                if (exactWidth != null) Modifier.width(exactWidth) else Modifier.widthIn(max = maxWidth)
+            )
             .saltRowClickable(shape, onClick = onClick)
     ) {
         Row(
-            modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
+            modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
                 text = label,
-                // 12dp 左内距 + 26dp 的 × 热区 + 4dp 右内距
-                modifier = Modifier.widthIn(max = (maxWidth - 42.dp).coerceAtLeast(48.dp)),
+                // 10dp 左内距 + 26dp 的 × 热区 + 4dp 右内距；定宽按同一式子截断
+                modifier = Modifier.widthIn(
+                    max = ((exactWidth ?: maxWidth) - 40.dp).coerceAtLeast(48.dp)
+                ),
                 fontSize = 13.sp,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                 maxLines = 1,
@@ -195,11 +216,25 @@ private fun TabChip(
                     .saltRowClickable(RoundedCornerShape(13.dp), onClick = onClose),
                 contentAlignment = Alignment.Center
             ) {
-                Text(
-                    text = "×",
-                    fontSize = 13.sp,
-                    color = content.copy(alpha = 0.7f)
-                )
+                if (stop) {
+                    // 终止按钮：方框外形（与「×」同光学尺寸），颜色取警告档——语义是「解除占用」，
+                    // 与关闭叉号区分，也不复用会话页输入区停止键的配色
+                    val stopInk = UiColors.warning
+                    Canvas(modifier = Modifier.size(10.dp)) {
+                        val stroke = 1.6.dp.toPx()
+                        drawRoundRect(
+                            color = stopInk,
+                            cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
+                            style = Stroke(width = stroke)
+                        )
+                    }
+                } else {
+                    Text(
+                        text = "×",
+                        fontSize = 13.sp,
+                        color = content.copy(alpha = 0.7f)
+                    )
+                }
             }
         }
     }

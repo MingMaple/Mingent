@@ -262,7 +262,7 @@ private fun ChatColumn(
     val subAgentRunning = subAgentEntries.count { it.state == SubAgentRegistry.RUNNING }
     val window = LocalUiWindow.current
     val scope = rememberCoroutineScope()
-    // 已打开的预览标签数：为 0 时顶栏不出现入口（与计划、网页同一口径）。
+    // 预览页的标签总数（文件标签页与管理页合计）：为 0 时顶栏不出现入口（与计划、网页同一口径）。
     // 读快照状态列表的 size 即建立订阅，标签增删会自动重组，无需额外状态。
     val previewCount = PreviewTabs.count
     // 取 16dp 而非 24dp：模糊后仍需辨认下方文字轮廓，24dp 会使整屏变为纯色
@@ -317,7 +317,9 @@ private fun ChatColumn(
                             viewModel.reloadPlans()
                             page = AppPage.PLAN
                         },
-                        browserOpen = BrowserState.alive,
+                        // 顶栏网页图标判据：存在至少一个**非静默**标签（静默占用不点亮入口）；
+                        // 管理标签页是用户可见页，计入
+                        browserOpen = BrowserState.visibleAlive,
                         // 从主页进入浏览页没有来路：返回即回主页（若上次是从预览页进来的，来路已作废）
                         onBrowserClick = {
                             ui.browserReturnPage.value = null

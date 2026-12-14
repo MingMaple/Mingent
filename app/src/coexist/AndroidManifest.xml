@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  共存版（coexist）专属组件。
+
+  为什么单开一个 source set：会话清单索引的导出入口必须「构建期可用、正式包不可触发」。
+  AGP 只把本变体自己的 manifest 与代码合并进 coexist 变体，因此 release 包里既没有这个类、
+  也没有这条 <receiver> 声明，外部可触发面为 0。同理，debug 变体也没有（只合并 src/debug）。
+  exported=true 是 `adb shell am broadcast -n` 能送达的必要条件；实际执行另有 action 与口令双门槛
+  （见 SessionInventoryReceiver.ACTION / TOKEN），且本组件只读会话文件。
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <receiver
+            android:name=".debug.SessionInventoryReceiver"
+            android:exported="true" />
+        <receiver
+            android:name=".debug.WebDebugReceiver"
+            android:exported="true" />
+    </application>
+</manifest>

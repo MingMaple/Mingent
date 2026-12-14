@@ -66,6 +66,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zmf.agent.capability.runtime.ChatPortSession
 import com.zmf.agent.core.model.ChatMessage
+import com.zmf.agent.core.model.isSystemNotice
 import com.zmf.agent.uikit.common.saltRowClickable
 import com.zmf.agent.uikit.components.FoldToggle
 import com.zmf.agent.uikit.theme.Palette
@@ -180,10 +181,14 @@ fun FloatingChatWindow(
     // 两个维度都参与才能实现「窗口尺寸变化后重新贴底」。
     var messageAreaSize by remember { mutableStateOf(IntSize.Zero) }
 
-    // 仅选取用户与 AI 两类正常气泡：工具消息与系统提示在小窗中无法展开，直接跳过
+    // 仅选取用户与 AI 两类正常气泡：工具消息与系统提示在小窗中无法展开，直接跳过。
+    // 与主页同一套判据：系统转交通知与工具图片回填都不是用户发言，小窗同样不画成用户气泡
     val shown = ArrayList<ChatMessage>()
     for (message in messages) {
-        if ((message.role == "user" || message.role == "assistant") && message.content.isNotBlank()) {
+        if ((message.role == "user" || message.role == "assistant") &&
+            message.content.isNotBlank() &&
+            !message.isSystemNotice()
+        ) {
             shown.add(message)
         }
     }

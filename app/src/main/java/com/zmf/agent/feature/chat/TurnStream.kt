@@ -58,6 +58,7 @@ import com.zmf.agent.uikit.common.BoundedScrollColumn
 import com.zmf.agent.uikit.common.Chevron
 import com.zmf.agent.uikit.common.saltRowClickable
 import com.zmf.agent.uikit.common.ChevronKind
+import java.io.File
 import com.zmf.agent.uikit.common.ChevronSize
 import com.zmf.agent.uikit.layout.LocalUiWindow
 import com.zmf.agent.uikit.theme.UiColors
@@ -487,7 +488,9 @@ private fun ProcessGroupBlock(
     toolOutcomes: Map<String, Boolean>,
     thinkColor: Color,
     bubbleColor: Color,
-    cardColor: Color
+    cardColor: Color,
+    imageRoot: File? = null,
+    onImageClick: ((List<String>, Int) -> Unit)? = null
 ) {
     // 默认收起，运行中也一样（DSH 的 disclosure 初值恒为收起）：过程不该在生成期间占满屏幕，
     // 实时进展由组头那行「正在做什么 · 最新一句」承担。
@@ -505,7 +508,9 @@ private fun ProcessGroupBlock(
                 toolOutcomes = toolOutcomes,
                 thinkColor = thinkColor,
                 bubbleColor = bubbleColor,
-                cardColor = cardColor
+                cardColor = cardColor,
+                imageRoot = imageRoot,
+                onImageClick = onImageClick
             )
         }
     }
@@ -525,7 +530,9 @@ internal fun TurnLiveStream(
     toolOutcomes: Map<String, Boolean>,
     thinkColor: Color,
     bubbleColor: Color,
-    cardColor: Color
+    cardColor: Color,
+    imageRoot: File? = null,
+    onImageClick: ((List<String>, Int) -> Unit)? = null
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         blocks.forEachIndexed { index, block ->
@@ -540,7 +547,9 @@ internal fun TurnLiveStream(
                         toolOutcomes = toolOutcomes,
                         thinkColor = thinkColor,
                         bubbleColor = bubbleColor,
-                        cardColor = cardColor
+                        cardColor = cardColor,
+                        imageRoot = imageRoot,
+                        onImageClick = onImageClick
                     )
                 }
 
@@ -605,7 +614,11 @@ internal fun TurnStream(
      * 按块双击回调（消息下标, 块下标）：仅当本条正在被朗读时由调用方传入，
      * 供「双击某段从该段重听」使用；null 时正文气泡不挂双击手势，行为零变化。
      */
-    onBodyDoubleTap: ((Int, Int) -> Unit)? = null
+    onBodyDoubleTap: ((Int, Int) -> Unit)? = null,
+    /** 工作区根：工具卡据此把输出里提到的图片画成缩略图附件行；null 时不画。 */
+    imageRoot: File? = null,
+    /** 点工具卡的附件缩略图打开查看器；null 表示不可点。 */
+    onImageClick: ((List<String>, Int) -> Unit)? = null
 ) {
     val gap = if (inPanel) 6.dp else 8.dp
     Column(verticalArrangement = Arrangement.spacedBy(gap)) {
@@ -648,12 +661,16 @@ internal fun TurnStream(
                             toolName = segment.call.name,
                             arguments = segment.call.arguments,
                             output = output,
-                            ok = toolOutcomes[segment.call.id],
+                            // 重进会话后内存里的成败表是空的，回落读结果消息自身记下的成败：
+                            // 编辑类的「+N -M」据此在失败时省略，不会把一次失败算成改动。
+                            ok = toolOutcomes[segment.call.id] ?: result?.toolOk,
                             containerColor = cardColor,
                             detailText = askDetail,
                             copyText = askDetail,
                             // 中止后补写的合成结果：状态词显示「已中止」，不再误报「完成」
-                            aborted = result?.toolAborted == true
+                            aborted = result?.toolAborted == true,
+                            imageRoot = imageRoot,
+                            onImageClick = onImageClick
                         )
                     }
                 }

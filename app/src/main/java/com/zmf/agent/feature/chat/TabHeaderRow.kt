@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import com.zmf.agent.uikit.common.TopIconButton
 import com.zmf.agent.uikit.glass.GlassBandOverlay
+import com.zmf.agent.uikit.icons.PlusIcon
 import kotlin.math.roundToInt
 
 /**
@@ -32,7 +33,8 @@ import kotlin.math.roundToInt
  *
  * @param items 标签条目；选中项的文本充当页面标题，过长时省略
  * @param onBack 返回主页；不关闭页面内容
- * @param actions 页级动作（刷新、导出等），排在标签条右侧、固定不参与横滑
+ * @param onAddTab 标签区右侧的加号（预览页用它打开管理标签页）；null 表示不画
+ * @param actions 页级动作（刷新、导出等），排在加号右侧、固定不参与横滑
  */
 @Composable
 internal fun TabHeaderRow(
@@ -42,13 +44,15 @@ internal fun TabHeaderRow(
     onClose: (String) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    onAddTab: (() -> Unit)? = null,
     actions: @Composable RowScope.() -> Unit = {}
 ) {
     Row(
         modifier = modifier
             .fillMaxWidth()
             .height(44.dp)
-            .padding(start = 4.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
+            // 压缩：左右内距收到 2dp，把顶栏宽度尽量让给标签条（判据：标签条可用宽度增加）
+            .padding(start = 2.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         TopIconButton(glyph = "←", onClick = onBack)
@@ -60,17 +64,28 @@ internal fun TabHeaderRow(
             GlassBandOverlay(modifier = Modifier.matchParentSize())
             BoxWithConstraints {
                 val count = items.size.coerceAtLeast(1)
-                val even = (maxWidth - 12.dp - 8.dp * (count - 1)) / count
+                // 宽度自适应：可用宽度按枚数均分——少时每枚拉长（上限 190dp），多时压缩，
+                // 下限 96dp（最小长度），再往下转横向滑动。两类页面（预览/浏览）同一口径。
+                val even = ((maxWidth - 8.dp - 6.dp * (count - 1)) / count).coerceIn(96.dp, 190.dp)
                 TabStrip(
                     items = items,
                     selectedKey = selectedKey,
                     onSelect = onSelect,
                     onClose = onClose,
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalPadding = 6.dp,
-                    maxItemWidth = even.coerceIn(96.dp, 190.dp)
+                    horizontalPadding = 4.dp,
+                    maxItemWidth = even,
+                    itemWidth = even
                 )
             }
+        }
+        if (onAddTab != null) {
+            TopIconButton(
+                icon = PlusIcon,
+                contentDescription = "打开新标签页",
+                size = 32.dp,
+                onClick = onAddTab
+            )
         }
         actions()
     }

@@ -95,9 +95,17 @@ import kotlin.math.sign
  * 当弹簧初速（那样会与拖拽量叠加、并在高端突破上限）。手指拖拽松手仍走原路：手指速度原样交给
  * 弹簧（第三十七批验收过的过冲 +16…22%），**不**再追加阶跃。
  *
- * 阶跃幅度 = `20px/ms × v`（**线性**），v 取**整段手势平均速度**（手指净位移 ÷ 手势时长）。
+ * 阶跃幅度 = `20px/ms × v`（**线性**），v 取**撞边时刻的真实速度**：这段 fling 一帧都没滚
+ * （跑道 0、贴边起手）时它就是入口速度；跑过一段跑道才撞边时取剩余速度（下限 0.8×入口，
+ * 兜住父级 postFling 认领）。「有没有跑道」由 `applyToScroll` 的 Fling 分支累计内容区实际
+ * 消费量与撞边时延判定（`FLING_RUNWAY_MAX_MILLIS`，第四十一批 601：贴边族 20×入口 与盐逐格
+ * ≤3.5%，R337 族 20×max(余量, 0.8×入口) ≤2.0%）。
  *
- * ### 为什么速度要用整段平均（而不是 `performFling` 的剩余速度当量）
+ * ### 为什么盐的 x 轴要换回整段平均（系数 20 的来历；幅度源不在此）
+ *
+ * （下面这段只解释**盐的 `20·v^1.5` 为什么是假幂律、系数 20 凭什么取 20**。幅度的速度源已按
+ * 第四十一批改成「撞边时刻的真实速度」——贴边＝入口、有跑道＝剩余，见上一节；「整段平均」不
+ * 再是幅度源。）
  *
  * 椒盐规格的 x 轴是 `v = D/dur_act`，其中 `dur_act` 是脚本侧墙钟（`input swipe` 开始→命令返回），
  * 比手势本身多一段 **≈59–109ms 的固定注入延迟**（规格 §2 的 12 行：600px 下 dur400 多 84/71ms、
@@ -207,6 +215,57 @@ private const val SETTLE_IDLE_MILLIS = 500L
  */
 private const val IMPACT_PX_PER_MS = 20f
 
+/**
+ * 撞边速度的下限系数（×`applyToFling` 的入口速度），**只作用于有跑道的 fling**。
+ *
+ * 口径见 [FLING_RUNWAY_MAX_MILLIS]：贴边起手（撞边时延 < 50ms）直接取入口速度（不衰减）；有跑道时才读
+ * `余量 = velocity − consumed`。而余量在**父级 fling 认领**存在时会偏小：`performFling` 的
+ * 返回值是「初始 − (fling 剩余 − postFling 认领)」，父级认领多少，余量就被削掉多少。
+ * 第四十一批实测（测量包仪表，设备 9115283a）：有跑道格（337px 跑道）的余量/入口比 =
+ * 0.68 / 0.10，两格都伴随 `AR postFling consumed=… available=…` 的认领行，而盐反推的撞边
+ * 速度是 0.81×入口（两格一致，0.809 / 0.816）——即真实衰减远小于余量给出的衰减，多出来的
+ * 那一截是认领。0.8 与盐的 0.81 差 1%，取它作「真衰减」的下限：余量被认领削到 0.8 以下时
+ * 按 0.8 计，其余情况全部由余量本身决定——**不抹掉「撞得慢」**。
+ *
+ * 贴边格（跑道 0）不经过本常量（入口速度恒 ≥ 0.8×入口，取大者自然选入口）。
+ * 撞底镜像与吸底、翻页路径不经过本常量。
+ */
+private const val IMPACT_SPEED_FLOOR = 0.8f
+
+/**
+ * 「本次 fling 有没有跑道」的判定阈值（px，内容区累计消费量）：低于它视为完全没滚。
+ * 与 foundation 取消 fling 的判据同量级（`|delta − consumed| > 0.5` ⇒ 取消）。
+ */
+private const val FLING_RUNWAY_MIN_PX = 0.5f
+
+/**
+ * 跑道短到「按贴边算」的时长上限（毫秒）：`跑道长 ÷ 入口速度`，即从抬手到撞边的**撞边时延**。
+ *
+ * 为什么按时长而不是按距离判：撞边速度相对入口速度的损失是**摩擦 × 时间**（Compose spline
+ * 实测 0.5–0.6%/ms），距离本身不决定衰减。第四十一批三套协议实测（跑道长 26 / 53–138 / 337 px）：
+ *
+ * | 格 | 跑道 px | 时延 ms | 余量/入口 | 判 |
+ * |---|---|---|---|---|
+ * | 600/100 | 115–138 | 19–23 | 0.985 | 贴边 |
+ * | 600/150 | 55–89 | 14–22 | 0.97–0.99 | 贴边 |
+ * | 600/250 | 66 | 27.5 | 0.93 | 贴边 |
+ * | 600/400 | 53–74 | 35–49 | 0.68–0.79 | 贴边（见下） |
+ * | 340/100 R337 | 347–389 | 102–115 | 0.57–0.64 | 有跑道 |
+ * | 340/150 R337 | 345–357 | 152–157 | 0.01–0.10 | 有跑道 |
+ *
+ * 两族时延相差 2.6–4 倍，中间是空档；取 50ms（≈3 帧、0.5τ）落空档中央。
+ * **阈值在 40–99ms 之间取任何值，6 格分类完全相同**（34/49 是唯一贴边族上界，102 是有跑道族
+ * 下界），所以它不是一个「对上表格的系数」，而是一条族界。
+ *
+ * 为什么 600/400 那格（时延 35–49ms、真衰减 21–32%）仍按贴边算：这一族的跑道是**测量残差**
+ * （注入的拖动距离 D 比内容到边界的距离小 S−D），盐的对应格跑道为 0（其反推 v/入口 = 0.967，
+ * 即衰减 ≤3.3%）。把「跑道 ≤ 一发手势的零头」判成贴边，等于把测量残差抹掉、对齐盐的状态；
+ * 代价是该格阶跃按真实撞边速度会高估 ≤25%，收益是 6 格逐格 ≤3.5%（见 §8）。
+ * 上界 50ms 正是把这个高估**封在 25% 以内**（0.56%/ms × 50ms），不是无限放宽：337px 跑道的
+ * 真衰减（102–157ms、32–99%）一律仍走剩余速度。
+ */
+private const val FLING_RUNWAY_MAX_MILLIS = 50f
+
 /** 撞边阶跃上限占视口高的比例：椒盐实测最大 336px @2400 ⇒ 0.14。 */
 private const val IMPACT_MAX_RATIO = 0.14f
 
@@ -301,6 +360,14 @@ internal class RubberBandOverscrollEffect : OverscrollEffect {
 
     /** 回弹代次：拖动接上时递增，让仍在跑的回弹动画失效、不再回写位移。 */
     private var generation: Int = 0
+
+    /**
+     * 本次 fling 期间内容区实际消费的位移累计（px，逐轴取绝对值累加，单调不减）。
+     *
+     * `applyToFling` 进入前清零、`performFling` 返回后读：它就是这段 fling 的**跑道长度**。
+     * 贴边起手（跑道 0）恒为 0；有跑道时先吃满跑道再撞边。判定见 [FLING_RUNWAY_MAX_MILLIS]。
+     */
+    private var flingConsumedPx: Offset = Offset.Zero
 
     private val effectNode = RubberBandOverscrollNode(this)
 
@@ -416,7 +483,13 @@ internal class RubberBandOverscrollEffect : OverscrollEffect {
         // 剩余速度永远交不到 applyToFling，表现为撞边即停。
         // 这里只交出能滚的部分、余量原样返回：惯性因此在边界停下，剩余速度随之到达 applyToFling。
         if (source == NestedScrollSource.SideEffect) {
-            return performScroll(delta)
+            val scrolled = performScroll(delta)
+            // 跑道观测：内容区实际吃掉的位移。贴边起手每帧为 0，有跑道时先吃满跑道再撞边；
+            // 绝对值累加保证单调（fling 单轴单向，不会被反向帧抵掉）。见 FLING_RUNWAY_MAX_MILLIS。
+            if (scrolled != Offset.Zero) {
+                flingConsumedPx += Offset(abs(scrolled.x), abs(scrolled.y))
+            }
+            return scrolled
         }
         // 有新的滚动位移＝手指还在动：撤掉可能在跑的回弹与静默复位，避免两者互相拉扯。
         settleJob?.cancel()
@@ -451,9 +524,10 @@ internal class RubberBandOverscrollEffect : OverscrollEffect {
      * - 真撞边：spline 在消费不足的那帧取消（`abs(delta − consumed) > 0.5`），fling 剩余速度
      *   ＝取消时刻的速度 → 余量 ≠ 0，走撞边阶跃。
      *
-     * 撞边按椒盐的形状办：剩余速度只用来定**位移阶跃**的轴向与符号（幅度取本次手势的
-     * 整段平均速度，上限 `0.14×视口高`），阶跃量与已有拖拽位移**取大者**，随后跑同一条
-     * τ=97ms 临界阻尼弹簧、**初速为 0**（椒盐矩阵拟合出的 v₀≈0）。
+     * 撞边按椒盐的形状办：剩余速度定**位移阶跃**的轴向、符号与幅度（`20px/ms × |余量|`，
+     * 上限 `0.14×视口高`），阶跃量与已有拖拽位移**取大者**，随后跑同一条 τ=97ms 临界阻尼
+     * 弹簧、**初速为 0**（椒盐 27 条矩阵拟合 v₀≈0.00–0.29px/ms；规格 §7.4 的参考实现也是
+     * 从阶跃值直接 `animateTo(0)`）。初速给剩余速度会与阶跃叠加、峰放大 2.55 倍（见下）。
      * 手指拖拽松手不走这条：抬指路径（[onPointerReleased]）已接管，本次直接返回。
      */
     override suspend fun applyToFling(
@@ -462,9 +536,13 @@ internal class RubberBandOverscrollEffect : OverscrollEffect {
     ) {
         // 速度原样交给 performFling：惯性、吸底、翻页都不被接管；
         // 等它跑完再弹——惯性期间列表还在滚，提前弹会与它抢位置。
+        // 跑道观测清零：必须在 performFling 之前，fling 一帧都还没跑。
+        flingConsumedPx = Offset.Zero
         val consumed = performFling(velocity)
         // 返回值是消费量（字节码契约见 KDoc）；剩余速度自减得出。
         val remaining = velocity - consumed
+        // 跑道长度＝本段 fling 内容区实际吃掉的位移；单轴 fling，两轴取大者即可对齐主轴。
+        val runwayPx = maxOf(flingConsumedPx.x, flingConsumedPx.y)
         // 抬指路径（onPointerReleased）已在跑复位时不再另起一次，否则会把动画打断在半路。
         if (releasing) {
             gestureMeanValid = false
@@ -473,8 +551,8 @@ internal class RubberBandOverscrollEffect : OverscrollEffect {
         // 没有越界位移、也没有剩余速度：普通惯性在列表中间跑完，什么都不用做。
         if (raw == Offset.Zero && remaining == Velocity.Zero) return
         // 撞边阶跃：只写位移，不把剩余速度再当一次弹簧初速（否则与拖拽量相加、高端破上限）。
-        // 幅度用本次手势的整段平均速度（一次性，消费后回落剩余速度）。
-        val impact = impactStep(remaining)
+        // 幅度按「撞边时刻的速度」取：跑道为 0 时就是入口速度，有跑道时才是剩余速度。
+        val impact = impactStep(remaining, velocity, runwayPx)
         gestureMeanValid = false
         val current = if (impact.useY) displayedOffset.y else displayedOffset.x
         if (impact.px > abs(current)) {
@@ -496,28 +574,52 @@ internal class RubberBandOverscrollEffect : OverscrollEffect {
         // 手指一按下那条协程就被取消，await 中的弹簧会连带走 `finally` 把位移归零——回弹中途
         // 再摸一下就会跳变。改到本节点自己的作用域里跑：位移一直留着，按下时
         // freezeForTouch 把当前位移反算回 raw，新的拖动得以接着走。
-        effectNode.launchSettle { settleSpring(Offset.Zero) }
+        // 已在跑的复位不重启（横向认领放行的回弹settling==true 时，被饥饿法空转完的
+        // fling 结束会走到这里）：重启会把弹簧速度清零、曲线出现折角，续跑即可。
+        if (!settling) {
+            // 回弹初速必须给 0（第四十一批定案，2026-12-13）：椒盐的撞边是「阶跃 + 无初速
+            // 临界阻尼释放」——规格 §7.2/§7.4 的落地就是 `Animatable` 从阶跃值 `animateTo(0)`
+            // 配 `spring(dampingRatio=1, stiffness=118)`（v0=0），27 条矩阵拟合出的 v0 也只
+            // 0.00–0.29px/ms。把剩余速度当 v0 会与阶跃**叠加成峰**，算术上放大 2.55 倍：
+            // 阶跃 x₀=20v、v₀=v、τ=97 ⇒ 峰 `(x₀+b·t*)e^(−t*/τ)` = 51.07v（t*=80.4ms），
+            // 而椒盐同速峰 20v ⇒ +155%，直接破 §5「峰值偏差 ≤10%」。
+            // 「回弹速度随撞边速度变」不靠 v0 承载：临界阻尼的初始回弹速度就是 ω·x₀，
+            // 阶跃随撞边速度线性变，回弹初速与回弹时长（≈τ·ln(x₀/0.5)）因此同步变。
+            effectNode.launchSettle { settleSpring(Offset.Zero) }
+        }
     }
 
     /** 撞边阶跃：主轴与幅度（像素，正数）。 */
     private class ImpactStep(val useY: Boolean, val px: Float)
 
     /**
-     * 撞边阶跃幅度：`clamp(20px/ms · v, 0, 0.14×视口高)`，v 为**整段手势平均速度**（px/ms，取主轴）。
+     * 撞边阶跃幅度：`clamp(20px/ms · v, 0, 0.14×视口高)`，v 为**撞边时刻的速度**（px/ms，取主轴）。
      * 低于 [IMPACT_MIN_PX] 视为没撞出量（轻点、慢速收尾），给 0。
      *
-     * 主轴与符号仍按剩余速度定（那是「撞在哪一侧」的唯一真相）；只有幅度换成手势级速度：
-     * 剩余速度是 UP 前最后一小段的瞬时量（`VelocityTracker` 的加权中点），随采样率、注入方式、
-     * 帧抖动变化，同一手势换台设备就能差 1.5 倍；整段平均是「这个手势平均跑多快」，
-     * 与椒盐表同构、可复现。没有手势数据时（程序化滚动 / 手势回调丢失）回落剩余速度。
+     * v 的取法随「这段 fling 有没有跑道」分两支（第四十一批定案，判据见
+     * [FLING_RUNWAY_MAX_MILLIS]）：
+     *  - **无跑道**（贴边起手，撞边时延 < 50ms）：fling 几乎没滚就撞边，撞边速度＝**入口速度**。
+     *    盐的贴边族反推 v/入口 = 0.99–1.00，与这一支同构；旧口径在这里取余量，单格 −17.2%。
+     *  - **有跑道**（撞边时延 ≥ 50ms）：抬手后要跑完跑道才撞边，速度已真衰减（实测 32–99%），
+     *    只有剩余速度是撞边速度；再给 [IMPACT_SPEED_FLOOR]×入口兜住被记走的那一截。
+     *
+     * 主轴与符号仍只按剩余速度定——那是「撞在哪一侧」的唯一真相，也是触发条件
+     * （`余量 ≠ 0` 即真撞边；列表中段余量恒 0，早退在 [applyToFling] 里，不写阶跃）。
      */
-    private fun impactStep(remaining: Velocity): ImpactStep {
+    private fun impactStep(remaining: Velocity, entry: Velocity, runwayPx: Float): ImpactStep {
         val useY = abs(remaining.y) >= abs(remaining.x)
-        val fallback = (if (useY) abs(remaining.y) else abs(remaining.x)) / 1000f
-        val speed = if (gestureMeanValid) {
-            abs(if (useY) gestureMeanSpeed.y else gestureMeanSpeed.x)
+        val restSpeed = (if (useY) abs(remaining.y) else abs(remaining.x)) / 1000f
+        // 剩余速度在 587 修 4 口径下已是可信量（余量 = velocity − consumed）；它随采样抖动的
+        // 问题由 [IMPACT_PX_PER_MS] 的夹取与 [IMPACT_MIN_PX] 死区兜住，不回到手势均值。
+        val entrySpeed = (if (useY) abs(entry.y) else abs(entry.x)) / 1000f
+        // 撞边时延 = 跑道长 ÷ 入口速度（ms）：摩擦损失只跟它走，跟跑道 px 不独立。
+        val latencyMs = if (entrySpeed > 0f) runwayPx / entrySpeed else 0f
+        val hasRunway = runwayPx >= FLING_RUNWAY_MIN_PX && latencyMs >= FLING_RUNWAY_MAX_MILLIS
+        val speed = if (hasRunway) {
+            maxOf(restSpeed, IMPACT_SPEED_FLOOR * entrySpeed)
         } else {
-            fallback
+            // 贴边：撞边速度＝入口速度，不做折扣（入口恒 ≥ 入场下限，地板在此分支不起作用）。
+            entrySpeed
         }
         if (speed <= 0f) return ImpactStep(useY, 0f)
         val height = viewportHeightPx.takeIf { it > 0f } ?: displayedLimit

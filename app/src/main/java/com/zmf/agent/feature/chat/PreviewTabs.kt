@@ -7,8 +7,11 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 
-/** 一条预览标签：地址即身份，同一个路径不会开出第二条。 */
-internal data class PreviewTab(val path: String)
+/** 管理标签页的保留键：以路径里不会出现的字符开头，落盘与文件打开逻辑都按它排除。 */
+const val MANAGE_KEY = "\u0000manage"
+
+/** 一条预览标签：地址即身份，同一个路径不会开出第二条；[manage] 标记管理标签页。 */
+internal data class PreviewTab(val path: String, val manage: Boolean = false)
 
 /**
  * 预览标签的进程级持有者：已打开的文件、当前选中项、各自的版本与已读文本。
@@ -53,8 +56,11 @@ internal object PreviewTabs {
     /** 当前标签；选中项刚被关掉时退回最后一条。 */
     val active: PreviewTab? get() = tabs.firstOrNull { it.path == activePath } ?: tabs.lastOrNull()
 
-    /** 顶栏入口的显隐依据：没有任何标签就不占位。 */
+    /** 顶栏入口的显隐依据：标签总数（文件标签页与管理页合计）为零就不占位。 */
     val count: Int get() = tabs.size
+
+    /** 管理标签页是否在场；文件页关闭的连带规则以它为准。 */
+    val manageOpen: Boolean get() = tabs.any { it.manage }
 
     /** 已记录的版本；没有记录时返回 -1，供界面做 `remember` 的键。 */
     fun versionOf(path: String?): Long = path?.let { versions[key(it)] } ?: -1L
@@ -71,13 +77,25 @@ internal object PreviewTabs {
     fun open(path: String) {
         if (tabs.none { it.path == path }) {
             if (tabs.size >= MAX_TABS) {
-                val dropped = tabs.removeAt(0)
+                // 淘汰最早打开的一条文件标签；管理页是控制页，不参与淘汰
+                val dropped = tabs.first { !it.manage }
+                tabs.remove(dropped)
                 versions.remove(key(dropped.path))
                 PreviewTextCache.drop(owner, dropped.path)
             }
             tabs.add(PreviewTab(path))
         }
         activePath = path
+        save()
+    }
+
+    /**
+     * 打开（或聚焦）管理标签页：键为 [MANAGE_KEY]，从控制台进入文件管理与标签区加号共用这一个入口。
+     * 已在名单里时只聚焦；落盘时跳过它，重新进 App 不自动恢复管理页。
+     */
+    fun openManage() {
+        if (tabs.none { it.manage }) tabs.add(PreviewTab(MANAGE_KEY, manage = true))
+        activePath = MANAGE_KEY
         save()
     }
 
@@ -101,8 +119,9 @@ internal object PreviewTabs {
         open(path)
     }
 
-    /** 系统返回：退回上一层预览；没有来路时返回 false，由调用方回主页。 */
+    /** 系统返回：先退管理页的目录栈（粒度最细），再退跨标签的来路；都没有时返回 false，由调用方回主页。 */
     fun back(): Boolean {
+        if (active?.manage == true && FileBrowserState.back()) return true
         while (trail.isNotEmpty()) {
             val previous = trail.removeAt(trail.lastIndex)
             // 来路已被关闭时继续往上找，不停在一个不存在的标签上
@@ -115,16 +134,27 @@ internal object PreviewTabs {
         return false
     }
 
-    /** 关掉一条标签；关掉当前项时落到原位置的下一项，没有则退回最后一条。 */
+    /**
+     * 关掉一条标签；关掉当前项时落到原位置的下一项，没有则退回最后一条。
+     *
+     * 连带规则（用户口径，与 DSH 不同——DSH 靠浏览页与文件页并存实现同效）：
+     * - 没有管理页时关掉**最后一个文件标签页**：直接打开管理标签页，不退回主页；
+     * - 关掉管理页且再无文件标签页：标签清单变空，页面层据此退回主页，顶栏入口随之消失。
+     */
     fun close(path: String) {
         val index = tabs.indexOfFirst { it.path == path }
         if (index < 0) return
+        val closingManage = tabs[index].manage
         tabs.removeAt(index)
         versions.remove(key(path))
         PreviewTextCache.drop(owner, path)
         trail.removeAll { it == path }
         if (activePath == path) {
             activePath = tabs.getOrNull(index)?.path ?: tabs.lastOrNull()?.path
+        }
+        if (!closingManage && tabs.none { it.manage }) {
+            openManage()
+            return
         }
         save()
     }
@@ -141,6 +171,18 @@ internal object PreviewTabs {
         if (known == version) return false
         versions[k] = version
         return known != null
+    }
+
+    /** 重读一条文件标签：清版本记录与正文缓存，界面据此重建来源并重新读盘。管理页没有文件正文，不动。 */
+    fun refresh(path: String) {
+        if (path == MANAGE_KEY) return
+        versions.remove(key(path))
+        PreviewTextCache.drop(owner, path)
+    }
+
+    /** 重新读取：全部文件标签重读；管理页的目录清单重列由 [FileBrowserState.reload] 承担。 */
+    fun refreshAll() {
+        for (tab in tabs.toList()) refresh(tab.path)
     }
 
     /**
@@ -181,16 +223,15 @@ internal object PreviewTabs {
         tabs.addAll(load(context, sessionId).map { PreviewTab(it) })
     }
 
-    /**
-     * 删除会话：它挂起的标签清单、磁盘上的清单键与正文缓存一并清掉；
-     * 若删的正是当前持有者（先删后切的场景），当前表也整表清空。
-     */
+    /** 删除会话：它挂起的标签清单、磁盘上的清单键与正文缓存一并清掉；
+     * 若删的正是当前持有者（先删后切的场景），当前表也整表清空。 */
     fun forgetSession(context: Context, sessionId: String) {
         if (sessionId.isEmpty()) return
         parked.remove(sessionId)
         val ctx = appContext ?: context.applicationContext
         prefs(ctx).edit().remove(KEY_PREFIX + sessionId).apply()
         PreviewTextCache.clearSession(sessionId)
+        FileBrowserState.forget(sessionId)
         if (sessionId == owner) {
             tabs.clear()
             trail.clear()
@@ -211,9 +252,12 @@ internal object PreviewTabs {
     private fun save() {
         val context = appContext ?: return
         if (owner.isEmpty()) return
-        // 路径里不含换行，直接用换行分隔即可，不需要 JSON
+        // 路径里不含换行，直接用换行分隔即可，不需要 JSON；管理页是控制页，不落盘
         prefs(context).edit()
-            .putString(KEY_PREFIX + owner, tabs.joinToString("\n") { it.path })
+            .putString(
+                KEY_PREFIX + owner,
+                tabs.filterNot { it.manage }.joinToString("\n") { it.path }
+            )
             .apply()
     }
 }

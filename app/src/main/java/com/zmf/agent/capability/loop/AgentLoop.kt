@@ -19,6 +19,7 @@ import com.zmf.agent.infra.llm.ProviderCatalog
 import com.zmf.agent.infra.llm.ToolSpec
 import com.zmf.agent.infra.llm.UsageBuckets
 import com.zmf.agent.core.log.FileLog
+import com.zmf.agent.core.log.Lvl
 import com.zmf.agent.core.llm.CacheAudit
 import com.zmf.agent.capability.tools.displayName
 import com.zmf.agent.core.model.ChatMessage
@@ -26,6 +27,8 @@ import com.zmf.agent.core.model.ImageMeta
 import com.zmf.agent.core.model.ORIGIN_JOB
 import com.zmf.agent.core.model.ORIGIN_RECOVERY
 import com.zmf.agent.core.model.ORIGIN_SUBAGENT
+import com.zmf.agent.core.model.ORIGIN_TOOL_IMAGE
+import com.zmf.agent.core.model.TOOL_IMAGE_NOTICE_PREFIX
 import com.zmf.agent.core.model.ToolCall
 import com.zmf.agent.capability.subagent.SubAgentNotices
 import com.zmf.agent.capability.tools.ToolContext
@@ -37,6 +40,19 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+
+/**
+ * 工具行原文截断上限（裁定 E：不去原文、按长度截断，上限值取 120 字）。
+ *
+ * 依据：120 字足以识别「哪个工具、什么形态的参数」（约等于工具名 + 参数首层结构），
+ * 是会话落盘折叠预算头部保留量（4096 字，_Docs/上下文与落盘.md §1.3）的约 3%；
+ * 调研判据 8 的「均值 ≤120 B/行」按去原文口径设计，与裁定 E 冲突时按裁定保留截断原文，
+ * 全文仍按 sid 在 `sessions/<sid>.jsonl` 取（同一事实只在 JSONL 存全文）。
+ */
+private const val TOOL_LOG_TEXT_CAP = 120
+
+/** 失败结果里提取稳定错误码（如 `E_SERVICE_UNAVAILABLE`）写进 `code=` 字段；成功行留空。 */
+private val TOOL_LOG_CODE = Regex("""\[(E_[A-Z0-9_]+)""")
 
 /** 循环过程中的界面回调；AgentLoop 本身不碰 Compose。 */
 interface AgentUi {
@@ -696,6 +712,8 @@ class AgentLoop(
                         withContext(Dispatchers.IO) { registry.execute(call, toolContext) }
                     }
                     toolMillis += (System.nanoTime() - toolStartedAt) / 1_000_000
+                    // 本段工具墙钟（并发段重叠只计一次）：接进工具行的 dur_ms 字段（调研 4.3）
+                    val batchMillis = (System.nanoTime() - toolStartedAt) / 1_000_000
                     for ((index, call) in batch.calls.withIndex()) {
                         val raw = results[index]
                         // 超长输出不整段写入上下文：落盘后仅返回「头 + 省略 + 尾 + 文件路径」，
@@ -714,12 +732,19 @@ class AgentLoop(
                         } else {
                             raw
                         }
+                        // 工具行 = 检索键 + 结论（裁定 E：args/result 保留原文但截断到 TOOL_LOG_TEXT_CAP；
+                        // 全文只在会话 JSONL，轨迹页从 messages 现推，日志不再存第三份全文）
                         FileLog.log(
+                            Lvl.INFO,
                             "tool",
-                            call.name + " " + (if (result.ok) "ok" else "fail") +
-                                " args=" + call.arguments.take(300) + " -> " + result.text.take(300),
                             sessionId = toolContext.sessionId
-                        )
+                        ) {
+                            val code = if (result.ok) "" else TOOL_LOG_CODE.find(result.text)?.groupValues?.get(1) ?: ""
+                            call.name + " ok=" + result.ok + " dur_ms=" + batchMillis +
+                                " code=" + code +
+                                " args=" + call.arguments.take(TOOL_LOG_TEXT_CAP) +
+                                " result=" + result.text.take(TOOL_LOG_TEXT_CAP)
+                        }
                         ui.onToolFinished(call, result)
                         messages.add(
                             toolInsertAt++,
@@ -733,11 +758,14 @@ class AgentLoop(
                         )
                         if (result is ToolResult.Ok && result.imageDataUrls.isNotEmpty()) {
                             // 该消息只承载图片：不写 usage，programmatic=true 使其不参与轮次统计。
+                            // origin 标明来源，界面因此不把它画成用户气泡——图片本身由工具卡呈现
+                            // （与 DSH 的 `tool.call.images` 同构），这条消息只负责把图片交给模型。
                             imageFollowUps.add(
                                 ChatMessage(
                                     role = "user",
                                     programmatic = true,
-                                    content = "[图片] 工具 " + call.name + " 返回的图片",
+                                    origin = ORIGIN_TOOL_IMAGE,
+                                    content = TOOL_IMAGE_NOTICE_PREFIX + call.name + " 返回的图片",
                                     images = result.imagePaths,
                                     imageDataUrls = result.imageDataUrls
                                 )

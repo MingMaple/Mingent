@@ -135,6 +135,7 @@ fun Modifier.saltCardRow(
 fun TopIconButton(
     glyph: String,
     enabled: Boolean = true,
+    size: Dp = 40.dp,
     fontSize: TextUnit = 20.sp,
     glyphOffsetY: Dp = 0.dp,
     onClick: () -> Unit
@@ -142,7 +143,7 @@ fun TopIconButton(
     val color = MaterialTheme.colorScheme.onSurface
     Box(
         modifier = Modifier
-            .size(40.dp)
+            .size(size)
             .saltRowClickable(RoundedCornerShape(10.dp), enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
@@ -169,12 +170,13 @@ fun TopIconButton(
     icon: ImageVector,
     contentDescription: String,
     enabled: Boolean = true,
+    size: Dp = 40.dp,
     onClick: () -> Unit
 ) {
     val color = MaterialTheme.colorScheme.onSurface
     Box(
         modifier = Modifier
-            .size(40.dp)
+            .size(size)
             .saltRowClickable(RoundedCornerShape(10.dp), enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center
     ) {

@@ -49,6 +49,24 @@ import kotlinx.coroutines.launch
  */
 class MainActivity : ComponentActivity() {
 
+    companion object {
+        /**
+         * 最近一次配置变化（旋转、字号、深浅色等，见 manifest 的 configChanges）的时刻。
+         *
+         * 组合会因配置变化被拆除重建，浏览页的 `DisposableEffect` 随之触发 onDispose；
+         * 那一次并不代表「用户离开浏览页」，据此不能拆视频全屏（否则旋转一发生全屏就被拆，
+         * 表现为点了全屏只转了屏、画面回网页）。时间窗内视为配置变化引起，跳过拆除。
+         */
+        @Volatile
+        var lastConfigChangeAt: Long = 0L
+            private set
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        lastConfigChangeAt = android.os.SystemClock.uptimeMillis()
+    }
+
     /** 从通知进入时需要切换到的会话；null 表示本次不是从通知进入。 */
     private var notificationSessionId by mutableStateOf<String?>(null)
 
@@ -142,6 +160,7 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
 
     /**
      * 窗口底色取当前主题的页面背景色，避免启动与切页时露出系统默认底色。
@@ -264,6 +283,8 @@ class MainActivity : ComponentActivity() {
             // 日志改为异步队列后，崩溃前必须先将队列刷出，否则最后数十行（通常包含线索）会随进程丢失
             runCatching { com.zmf.agent.core.log.FileLog.flush(2000L) }
             runCatching { appendCrashLog(thread, error) }
+            // 崩溃现场保留 7 天（裁定 B）：写入后立即裁掉更旧的块并压回 256KB 以内
+            runCatching { com.zmf.agent.core.log.FileLog.trimCrashLog(this) }
             previous?.uncaughtException(thread, error)
         }
     }

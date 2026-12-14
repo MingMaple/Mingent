@@ -4,6 +4,8 @@ import com.zmf.agent.uikit.icons.UnitGlyph
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,6 +46,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.zmf.agent.core.model.PermissionLevel
@@ -57,12 +60,16 @@ import com.zmf.agent.uikit.theme.Palette
 import com.zmf.agent.uikit.theme.UiColors
 
 /**
- * 「＋」浮窗：附件 / 指令 / 上下文 / 命令 / 技能，每行「图标 + 名字 + 英文 + 右侧说明」。
+ * 「＋」浮窗：添加 / 指令 / 上下文 / 命令，每行「图标 + 名字 + 英文 + 右侧说明」。
  *
  * 说明放右边而不是第二行：用户是来挑一个动作，不是来读文档；38dp 的行高让键盘弹起时整块还能落在可视区。
  * [filter] 给斜杠指令复用：以 "/" 开头的输入直接过滤这张面板，命中的行才留，空组连灰标题都不画
  * 绘制空标题等于告诉用户「此处本有内容，只是未匹配」，属于冗余信息。
  * [slashMode] 才亮出 /plan、/goal 这类模板：它们只在斜杠语境下有意义，＋ 菜单里出现会误导。
+ *
+ * 非斜杠路径总高恒定（[PANEL_BODY_H]，与内容条数无关）：默认可见恰为「添加」「指令」两段标题
+ * 加六个子项，SKILL 指令与「上下文」段在其下方，上滑可见；总高不随后者出现而变化。
+ * 斜杠过滤沿用自适应高度：命中寥寥时固定高度只会留一整块空卡，观感倒退。
  */
 @Composable
 fun ComposerCommandPanel(
@@ -76,74 +83,146 @@ fun ComposerCommandPanel(
     filter: String = "",
     modifier: Modifier = Modifier
 ) {
+    val entries = buildPanelEntries(skills = skills, slashMode = slashMode, filter = filter)
+    PanelCard(modifier = modifier) {
+        if (slashMode) {
+            PanelEntryList(
+                entries = entries,
+                planMode = planMode,
+                activeGoal = activeGoal,
+                onPick = onPick,
+                onPickSkill = onPickSkill,
+                onPickTemplate = onPickTemplate
+            )
+        } else {
+            // 外层钉死总高，内层弹性滚动：weight 之外的行落进滚动层，不参与父级测量（与 QuestionPanel 同构）
+            Column(modifier = Modifier.height(PANEL_BODY_H)) {
+                // 打开即置顶由组合生命周期保证：面板关闭即离开组合，重开时新建 ScrollState，起点恒为 0
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    PanelEntryList(
+                        entries = entries,
+                        planMode = planMode,
+                        activeGoal = activeGoal,
+                        onPick = onPick,
+                        onPickSkill = onPickSkill,
+                        onPickTemplate = onPickTemplate
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** 面板条目的纯数据模型：行计划与渲染共用一份顺序，单测可直接断言默认态与 SKILL 排布。 */
+internal sealed class PanelEntry {
+    /** 段标题行。 */
+    data class Title(val text: String) : PanelEntry()
+
+    /** 功能键行。 */
+    data class Command(val entry: PanelCommand) : PanelEntry()
+
+    /** SKILL 指令行：注册序即显示序。 */
+    data class Skill(val name: String) : PanelEntry()
+
+    /** 斜杠模板行（仅斜杠语境）。 */
+    data class Template(val entry: SlashTemplate) : PanelEntry()
+}
+
+/**
+ * 行计划：添加（含控制台）→ 指令（含 SKILL 指令，注册序）→ 上下文 → 命令（仅斜杠）。
+ *
+ * 顺序只在这一处定义；渲染与单测都读这一份，避免「计划说一套、界面画一套」。
+ */
+internal fun buildPanelEntries(
+    skills: List<String>,
+    slashMode: Boolean,
+    filter: String
+): List<PanelEntry> = buildList {
     val attach = ATTACH_COMMANDS.filter { it.matches(filter) }
     val directives = DIRECTIVE_COMMANDS.filter { it.matches(filter) }
     val contexts = CONTEXT_COMMANDS.filter { it.matches(filter) }
     val templates = if (slashMode) SLASH_TEMPLATES.filter { it.matches(filter) } else emptyList()
     val skillHits = skills.filter { skillMatches(it, filter) }
 
-    PanelCard(modifier = modifier) {
-        if (attach.isNotEmpty()) {
-            SectionTitle(text = "附件")
-            attach.forEach { entry ->
-                CommandRow(
-                    glyph = entry.glyph,
-                    title = entry.title,
-                    english = entry.english,
-                    desc = entry.desc,
-                    dot = entry.command == ComposerCommand.ADD_PLAN && planMode ||
-                        entry.command == ComposerCommand.ADD_GOAL && activeGoal
-                ) {
-                    onPick(entry.command)
-                }
+    if (attach.isNotEmpty()) {
+        add(PanelEntry.Title(PANEL_SECTION_ADD))
+        attach.forEach { add(PanelEntry.Command(it)) }
+    }
+    if (directives.isNotEmpty() || skillHits.isNotEmpty()) {
+        add(PanelEntry.Title(PANEL_SECTION_DIRECTIVE))
+        directives.forEach { add(PanelEntry.Command(it)) }
+        skillHits.forEach { add(PanelEntry.Skill(it)) }
+    }
+    if (contexts.isNotEmpty()) {
+        add(PanelEntry.Title(PANEL_SECTION_CONTEXT))
+        contexts.forEach { add(PanelEntry.Command(it)) }
+    }
+    if (templates.isNotEmpty()) {
+        add(PanelEntry.Title("命令"))
+        templates.forEach { add(PanelEntry.Template(it)) }
+    }
+}
+
+/** 按行计划渲染整块内容；高度策略（恒定或自适应）由调用方的容器决定。 */
+@Composable
+private fun PanelEntryList(
+    entries: List<PanelEntry>,
+    planMode: Boolean,
+    activeGoal: Boolean,
+    onPick: (ComposerCommand) -> Unit,
+    onPickSkill: (String) -> Unit,
+    onPickTemplate: (String) -> Unit
+) {
+    entries.forEach { entry ->
+        when (entry) {
+            is PanelEntry.Title -> SectionTitle(text = entry.text)
+            is PanelEntry.Command -> CommandRow(
+                glyph = entry.entry.glyph,
+                title = entry.entry.title,
+                english = entry.entry.english,
+                desc = entry.entry.desc,
+                dot = entry.entry.command == ComposerCommand.ADD_PLAN && planMode ||
+                    entry.entry.command == ComposerCommand.ADD_GOAL && activeGoal
+            ) {
+                onPick(entry.entry.command)
             }
-        }
-        if (directives.isNotEmpty()) {
-            SectionTitle(text = "指令")
-            directives.forEach { entry ->
-                CommandRow(
-                    glyph = entry.glyph,
-                    title = entry.title,
-                    english = entry.english,
-                    desc = entry.desc
-                ) {
-                    onPick(entry.command)
-                }
-            }
-        }
-        if (contexts.isNotEmpty()) {
-            SectionTitle(text = "上下文")
-            contexts.forEach { entry ->
-                CommandRow(
-                    glyph = entry.glyph,
-                    title = entry.title,
-                    english = entry.english,
-                    desc = entry.desc
-                ) {
-                    onPick(entry.command)
-                }
-            }
-        }
-        if (templates.isNotEmpty()) {
-            SectionTitle(text = "命令")
-            templates.forEach { entry ->
-                TemplateRow(title = entry.title, desc = entry.desc) {
-                    onPickTemplate(entry.insert)
-                }
-            }
-        }
-        // 没有任何技能时整组消失：一张技能空面板只会占掉对话框上方的高度
-        if (skillHits.isNotEmpty()) {
-            SectionTitle(text = "技能")
-            skillHits.forEach { name ->
-                SkillRow(name = name, onClick = { onPickSkill(name) })
+            is PanelEntry.Skill -> SkillRow(name = entry.name, onClick = { onPickSkill(entry.name) })
+            is PanelEntry.Template -> TemplateRow(title = entry.entry.title, desc = entry.entry.desc) {
+                onPickTemplate(entry.entry.insert)
             }
         }
     }
 }
 
+/** 加号面板的段标题字样：「附件」按用户口径更名「添加」，其余两段维持原名。 */
+internal const val PANEL_SECTION_ADD = "添加"
+internal const val PANEL_SECTION_DIRECTIVE = "指令"
+internal const val PANEL_SECTION_CONTEXT = "上下文"
+
+/** 段标题行固定高：12sp 文字 + 上下内距 5/1；口径同 CommandRow，字号变化不改变行高。 */
+internal val PANEL_TITLE_H = 22.dp
+
+/** 功能键与 SKILL 行的固定高：与 CommandRow、SkillRow 的 height(38.dp) 同源。 */
+internal val PANEL_ROW_H = 38.dp
+
+/**
+ * 加号面板正文恒定高：恰容纳 2 个段标题 + 6 个子项（文件、目标、计划、控制台、压缩、下载日志）。
+ * 其余内容（SKILL 指令、「上下文」段）在视口之下，上滑可见；面板总高不随内容条数变化。
+ */
+internal val PANEL_BODY_H = PANEL_TITLE_H * 2 + PANEL_ROW_H * 6
+
+/**
+ * 总高恒定的机械验收入口：任意内容量下返回同一常量。
+ * [contentRowCount] 只用于在单测里表达「两种不同内容条数」，函数有意不读它。
+ */
+internal fun composerPanelBodyHeight(contentRowCount: Int): Dp = PANEL_BODY_H
+
 /** 面板里的一行：命令 + 图标 + 中文 + 英文 + 右侧说明；斜杠过滤就比这几个字段，不用另建索引。 */
-private data class PanelCommand(
+internal data class PanelCommand(
     val command: ComposerCommand,
     val glyph: PanelGlyph,
     val title: String,
@@ -165,7 +244,7 @@ private fun skillMatches(name: String, filter: String): Boolean =
  *
  * 面板不替用户执行：/plan 之后的那半句、/goal 的子命令都需由用户继续输入。
  */
-private data class SlashTemplate(val title: String, val desc: String, val insert: String)
+internal data class SlashTemplate(val title: String, val desc: String, val insert: String)
 
 private fun SlashTemplate.matches(filter: String): Boolean =
     filter.isEmpty() ||
@@ -182,7 +261,9 @@ private val SLASH_TEMPLATES = listOf(
 private val ATTACH_COMMANDS = listOf(
     PanelCommand(ComposerCommand.ADD_FILE, PanelGlyph.FILE, "文件", "file", "附加文件到当前会话"),
     PanelCommand(ComposerCommand.ADD_GOAL, PanelGlyph.GOAL, "目标", "goal", "设置或查看长期任务目标"),
-    PanelCommand(ComposerCommand.ADD_PLAN, PanelGlyph.PLAN, "计划", "plan", "进入或退出计划模式")
+    PanelCommand(ComposerCommand.ADD_PLAN, PanelGlyph.PLAN, "计划", "plan", "进入或退出计划模式"),
+    // 控制台按用户口径排在「计划」下方；动作接手点在 ChatComposerArea 的 onComposerCommand
+    PanelCommand(ComposerCommand.CONSOLE, PanelGlyph.CONSOLE, "控制台", "console", "工作区文件、浏览器与新建终端")
 )
 
 private val DIRECTIVE_COMMANDS = listOf(
@@ -684,15 +765,27 @@ internal fun PanelCard(
     }
 }
 
-/** 分组标题：一行 12sp 淡色字，不加分割线，靠留白分组。 */
+/**
+ * 分组标题：一行 12sp 淡色字，不加分割线，靠留白分组。
+ *
+ * 外层固定 [PANEL_TITLE_H]：字号变化只改字不改变行高，面板恒定高的算式才守得住。
+ */
 @Composable
 private fun SectionTitle(text: String) {
-    Text(
-        text = text,
-        modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 5.dp, bottom = 1.dp),
-        fontSize = 12.sp,
-        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f)
-    )
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(PANEL_TITLE_H),
+        contentAlignment = Alignment.CenterStart
+    ) {
+        Text(
+            text = text,
+            modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 5.dp, bottom = 1.dp),
+            fontSize = 12.sp,
+            lineHeight = 14.sp,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f)
+        )
+    }
 }
 
 /** 一条「＋」菜单项：左图标、中文、英文小字，右侧说明占满剩余宽度并右对齐。 */

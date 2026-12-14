@@ -74,6 +74,7 @@ import com.zmf.agent.uikit.common.blockTapsOnly
 import com.zmf.agent.uikit.common.saltRowClickable
 import com.zmf.agent.uikit.common.stableStatusBarPadding
 import com.zmf.agent.uikit.components.salt.SaltSwitch
+import com.zmf.agent.uikit.gesture.blockHorizontalAtEdge
 import com.zmf.agent.uikit.components.salt.SettingsTitleBar
 import com.zmf.agent.uikit.theme.Motion
 import com.zmf.agent.uikit.theme.Palette
@@ -1012,10 +1013,13 @@ private fun ModelRowEditor(
             )
         }
         FormLabel(text = "推理等级")
+        val levelScroll = rememberScrollState()
         Row(
+            // 推理等级 chip 行推到头不再让位外层（抽屉接不上整段横滑），余量就地消费（D10）
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
+                .blockHorizontalAtEdge(levelScroll)
+                .horizontalScroll(levelScroll),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             ProviderCatalog.THINKING_LEVEL_ORDER.forEach { level ->

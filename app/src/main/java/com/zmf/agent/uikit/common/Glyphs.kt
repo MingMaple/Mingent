@@ -7,7 +7,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -31,7 +33,7 @@ import com.zmf.agent.uikit.theme.Motion
  */
 
 /** 面板线稿的种类；其他页面绘制同一图标时仅使用该枚举，不重复描摹路径。 */
-enum class PanelGlyph { FILE, FOLDER, GOAL, PLAN, COMPACT, SHIELD, EXPORT, CONTEXT, SKILL, SLASH, WARNING }
+enum class PanelGlyph { FILE, FOLDER, GOAL, PLAN, CONSOLE, COMPACT, SHIELD, EXPORT, CONTEXT, SKILL, SLASH, WARNING }
 
 /**
  * 按 [glyph] 画一枚线稿图标。
@@ -105,6 +107,34 @@ fun GlyphIcon(glyph: PanelGlyph, size: Dp, tint: Color) {
         PanelGlyph.GOAL -> UnitGlyph(iconSize = size) {
             drawCircle(color = tint, radius = 5.6f, center = Offset(9f, 9f), style = iconStroke())
             drawCircle(color = tint, radius = 1.9f, center = Offset(9f, 9f), style = iconStroke())
+        }
+
+        // 控制台：终端窗口线稿——圆角外框 + 提示符「›」+ 命令行下划线
+        PanelGlyph.CONSOLE -> UnitGlyph(iconSize = size) {
+            drawRoundRect(
+                color = tint,
+                topLeft = Offset(2.8f, 3.2f),
+                size = Size(12.4f, 11.6f),
+                cornerRadius = CornerRadius(2f, 2f),
+                style = iconStroke()
+            )
+            drawPath(
+                path = iconPath {
+                    moveTo(5.6f, 7.2f)
+                    lineTo(7.8f, 9f)
+                    lineTo(5.6f, 10.8f)
+                },
+                color = tint,
+                style = iconStroke()
+            )
+            drawPath(
+                path = iconPath {
+                    moveTo(9.4f, 11f)
+                    lineTo(12.4f, 11f)
+                },
+                color = tint,
+                style = iconStroke()
+            )
         }
 
         PanelGlyph.SKILL -> UnitGlyph(iconSize = size) {
