@@ -1,11 +1,13 @@
 package com.zmf.agent.app.graph
 
 import android.content.Context
+import com.zmf.agent.capability.download.DownloadControlImpl
 import com.zmf.agent.capability.notify.NotifierAdapter
 import com.zmf.agent.capability.port.ToolEnv
 import com.zmf.agent.capability.port.ToolServices
 import com.zmf.agent.capability.runtime.ContextStatusBridge
 import com.zmf.agent.feature.chat.BrowserAutomation
+import com.zmf.agent.feature.chat.WebDataAutomation
 import com.zmf.agent.feature.schedule.ScheduleRunner
 import com.zmf.agent.app.llm.ProviderImageGenerator
 
@@ -30,6 +32,10 @@ object AppGraph {
         )
         // 网页控制端口：浏览页在组合时建立租赁，此处只装配端口引用
         ToolEnv.attach { it.copy(webControl = BrowserAutomation) }
+        // 浏览器数据与标签管理端口：复用 web 管理页的存储与浏览器状态
+        ToolEnv.attach { it.copy(webData = WebDataAutomation) }
+        // 下载控制端口：助手 download_file 与浏览器下载共用同一份记录与多连接下载引擎
+        ToolEnv.attach { it.copy(downloadControl = DownloadControlImpl) }
         // 会话间投递端口：send_message 经此向其他会话投递消息并取得节点
         ScheduleRunner.installDelivery(app)
         ToolEnv.attach { it.copy(delivery = ScheduleRunner) }

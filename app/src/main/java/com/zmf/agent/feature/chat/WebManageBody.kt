@@ -1,6 +1,5 @@
 package com.zmf.agent.feature.chat
 
-import android.app.DownloadManager
 import android.content.Context
 import android.webkit.WebStorage
 import androidx.activity.compose.BackHandler
@@ -40,6 +39,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -52,6 +53,8 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.zmf.agent.uikit.common.NoticeCenter
 import com.zmf.agent.uikit.common.SaltConfirmDialog
 import com.zmf.agent.uikit.common.SaltMenuPopover
@@ -62,6 +65,11 @@ import com.zmf.agent.uikit.common.saltRowClickable
 import com.zmf.agent.uikit.components.salt.SaltSwitch
 import com.zmf.agent.uikit.icons.DshIcons
 import com.zmf.agent.uikit.theme.UiColors
+import com.zmf.agent.core.store.DownloadRecord
+import com.zmf.agent.core.store.DownloadStore
+import com.zmf.agent.infra.download.DownloadHub
+import com.zmf.agent.infra.download.DownloadPhase
+import com.zmf.agent.infra.download.EngineState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -103,7 +111,9 @@ internal fun WebManageBody(
     val sessionId = BrowserState.ownerSessionId
     val incognitoMode = remember { BrowserHolder.incognitoModeLabel }
 
-    val downloads = remember(epoch) { WebDownloadStore.entries(context) }
+    val downloads = remember(epoch) {
+        DownloadStore.entries(context).filter { it.scope == DownloadHub.SCOPE_BROWSER }
+    }
     val history = remember(epoch, sessionId) { WebHistoryStore.entries(context, sessionId) }
     val bookmarks = remember(epoch) { WebBookmarkStore.entries(context) }
     val cookieSites = remember(epoch, history) {
@@ -187,6 +197,10 @@ private fun LevelOne(
     // 本页是浏览器启动时的默认页（起始页），不是设置清单：
     // 顶部搜索/地址框是主入口，下面依次是书签快捷格、浏览数据三格、浏览器两格。
     var engine by remember { mutableStateOf(WebBrowserPrefs.searchEngine(context)) }
+    // 自定义引擎变更（增删）后本页重读引擎表；当前引擎若已被删则回落默认
+    val engineVersion = WebSearchEngines.version
+    val engines = remember(engineVersion) { WebSearchEngines.all(context) }
+    val currentEngine = engines.firstOrNull { it.id == engine.id } ?: WebSearchEngines.builtins.first()
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
@@ -194,12 +208,13 @@ private fun LevelOne(
     ) {
         item(key = "search") {
             WebSearchBar(
-                engine = engine,
+                engine = currentEngine,
+                engines = engines,
                 onPickEngine = {
                     engine = it
                     WebBrowserPrefs.setSearchEngine(context, it.id)
                 },
-                onSearch = { text -> openWebInput(context, text, engine) }
+                onSearch = { text -> openWebInput(context, text, currentEngine) }
             )
         }
 
@@ -617,7 +632,7 @@ private fun RowAction(text: String, color: Color, onClick: () -> Unit) {
 private fun DownloadPage(
     modifier: Modifier,
     context: Context,
-    entries: List<WebDownloadEntry>,
+    entries: List<DownloadRecord>,
     onChanged: () -> Unit,
     onBack: () -> Unit
 ) {
@@ -625,16 +640,23 @@ private fun DownloadPage(
     val selected = remember { mutableStateListOf<Long>() }
     var query by remember { mutableStateOf("") }
     var tick by remember { mutableIntStateOf(0) }
-    var statuses by remember { mutableStateOf<Map<Long, WebDownloadStatus?>>(emptyMap()) }
+    var statuses by remember { mutableStateOf<Map<Long, EngineState?>>(emptyMap()) }
+    // 本页展示的记录：每秒随进度刷新重读（自管任务完成时记录里的本地地址会变，父层 epoch 不会自动变）
+    var liveEntries by remember { mutableStateOf(entries) }
     var confirm by remember { mutableStateOf<PendingConfirm?>(null) }
-    var menuEntry by remember { mutableStateOf<WebDownloadEntry?>(null) }
+    var menuEntry by remember { mutableStateOf<DownloadRecord?>(null) }
     var menuRect by remember { mutableStateOf<Rect?>(null) }
 
-    // 页面可见期间每秒查一次进度；离开本页协程即取消，不留后台开销
-    LaunchedEffect(entries, tick) {
-        statuses = withContext(Dispatchers.IO) {
-            entries.associate { it.id to queryDownloadStatus(context, it.id) }
+    LaunchedEffect(entries) { liveEntries = entries }
+
+    // 页面可见期间每秒重读记录并算一次状态；离开本页协程即取消，不留后台开销
+    LaunchedEffect(tick) {
+        val (fresh, map) = withContext(Dispatchers.IO) {
+            val list = DownloadStore.entries(context).filter { it.scope == DownloadHub.SCOPE_BROWSER }
+            list to list.associate { it.id to downloadStateOf(context, it) }
         }
+        liveEntries = fresh
+        statuses = map
     }
     LaunchedEffect(Unit) {
         while (true) {
@@ -652,19 +674,61 @@ private fun DownloadPage(
         selected.clear()
     }
 
-    fun deleteRecords(targets: List<WebDownloadEntry>) {
+    fun deleteRecords(targets: List<DownloadRecord>) {
         if (targets.isEmpty()) return
-        WebDownloadStore.removeRecord(context, targets)
+        DownloadHub.removeRecord(context, targets)
         onChanged()
         val label = if (targets.size == 1) noticeName(targets.first().name) else "${targets.size} 项"
         NoticeCenter.undo("已删除下载记录 " + label) {
-            WebDownloadStore.restoreRecords(context, targets)
+            DownloadHub.restoreRecords(context, targets)
             onChanged()
         }
     }
 
+    fun resumeEntry(entry: DownloadRecord) {
+        DownloadHub.resume(context, entry.id)
+        onChanged()
+    }
+
+    fun retryEntry(entry: DownloadRecord) {
+        if (entry.managed) {
+            DownloadHub.resume(context, entry.id)
+        } else {
+            // 旧系统下载记录：用原地址与原名新建一个自管任务，再删掉旧记录
+            BrowserHolder.downloadAgain(context, entry.url, entry.name)
+            DownloadHub.removeRecord(context, listOf(entry))
+        }
+        onChanged()
+    }
+
+    fun cancelEntry(entry: DownloadRecord) {
+        confirm = PendingConfirm(
+            title = "取消下载",
+            message = "未完成的下载会被取消，已下载的部分不会保留。",
+            label = "取消下载"
+        ) {
+            DownloadHub.cancelAndRemove(context, listOf(entry))
+            onChanged()
+        }
+    }
+
+    fun deleteFile(entry: DownloadRecord) {
+        confirm = PendingConfirm(
+            title = "删除文件",
+            message = "文件会从设备删除且不可恢复，下载记录不受影响。",
+            label = "删除文件"
+        ) {
+            if (DownloadHub.deleteFile(context, entry)) {
+                NoticeCenter.info("已删除文件 " + noticeName(entry.name))
+                onChanged()
+            } else {
+                NoticeCenter.info("无法删除这个文件，请在系统「文件」中处理")
+            }
+        }
+    }
+
     fun deleteSelected() {
-        val targets = entries.filter { it.id in selected }
+        val targets = liveEntries.filter { it.id in selected }
         val hasRunning = targets.any { statuses[it.id]?.isRunning == true }
         if (hasRunning) {
             confirm = PendingConfirm(
@@ -672,7 +736,7 @@ private fun DownloadPage(
                 message = "其中有正在进行的下载，删除记录会同时取消任务；已下载到设备上的文件不受影响。",
                 label = "删除"
             ) {
-                WebDownloadStore.cancelAndRemove(context, targets)
+                DownloadHub.cancelAndRemove(context, targets)
                 exitSelection()
                 onChanged()
             }
@@ -682,8 +746,8 @@ private fun DownloadPage(
         }
     }
 
-    val showSearch = entries.size >= 20
-    val shown = entries.filter { e ->
+    val showSearch = liveEntries.size >= 20
+    val shown = liveEntries.filter { e ->
         val word = query.trim()
         word.isEmpty() || e.name.contains(word, ignoreCase = true) || e.url.contains(word, ignoreCase = true)
     }
@@ -698,18 +762,18 @@ private fun DownloadPage(
                 onBack = { if (selecting) exitSelection() else onBack() },
                 selecting = selecting,
                 selectedCount = selected.size,
-                allSelected = entries.isNotEmpty() && entries.all { it.id in selected },
+                allSelected = liveEntries.isNotEmpty() && liveEntries.all { it.id in selected },
                 onSelectAll = {
-                    if (entries.all { it.id in selected }) selected.clear()
+                    if (liveEntries.all { it.id in selected }) selected.clear()
                     else {
                         selected.clear()
-                        selected.addAll(entries.map { it.id })
+                        selected.addAll(liveEntries.map { it.id })
                     }
                 },
                 onDeleteSelected = { deleteSelected() }
             )
         }
-        if (entries.isEmpty()) {
+        if (liveEntries.isEmpty()) {
             item(key = "empty") { EmptyRow("还没有下载记录。在网页上下载文件后会列在这里。") }
         } else {
             if (showSearch) {
@@ -733,9 +797,11 @@ private fun DownloadPage(
                                 if (selecting) {
                                     if (entry.id in selected) selected.remove(entry.id) else selected.add(entry.id)
                                 } else if (status?.isDone == true) {
-                                    if (!openDownloadedFile(context, entry.id)) {
+                                    if (!openDownloadedFile(context, entry)) {
                                         NoticeCenter.info("无法打开这个文件，可能已被移除")
                                     }
+                                } else if (status?.isPaused == true || status?.isFailed == true) {
+                                    retryEntry(entry)
                                 }
                             },
                             onLongClick = {
@@ -746,23 +812,10 @@ private fun DownloadPage(
                                 }
                             },
                             onBounds = { menuRect = it },
-                            onOpen = { if (!openDownloadedFile(context, entry.id)) NoticeCenter.info("无法打开这个文件，可能已被移除") },
-                            onCancel = {
-                                confirm = PendingConfirm(
-                                    title = "取消下载",
-                                    message = "未完成的下载会被取消，已下载的部分不会保留。",
-                                    label = "取消下载"
-                                ) {
-                                    WebDownloadStore.cancelAndRemove(context, listOf(entry))
-                                    onChanged()
-                                }
-                            },
-                            onRetry = {
-                                BrowserHolder.downloadAgain(context, entry.url, entry.name)
-                                WebDownloadStore.removeRecord(context, listOf(entry))
-                                onChanged()
-                                NoticeCenter.info("已重新开始下载")
-                            }
+                            onOpen = { if (!openDownloadedFile(context, entry)) NoticeCenter.info("无法打开这个文件，可能已被移除") },
+                            onPause = { DownloadHub.pause(context, entry.id) },
+                            onResume = { resumeEntry(entry) },
+                            onRetry = { retryEntry(entry) }
                         )
                     }
                 }
@@ -770,34 +823,41 @@ private fun DownloadPage(
         }
     }
 
-    val target = menuEntry
+    // 菜单打开期间记录可能已变化（如下载完成）：用最新一份，避免「订阅时」的状态过时
+    val target = menuEntry?.let { m -> liveEntries.firstOrNull { it.id == m.id } ?: m }
     val anchor = menuRect
     if (target != null && anchor != null) {
         val status = statuses[target.id]
         SaltMenuPopover(anchor = anchor, onDismiss = { menuEntry = null }) {
             if (status?.isDone == true) {
-                SaltMenuRow("打开") { menuEntry = null; if (!openDownloadedFile(context, target.id)) NoticeCenter.info("无法打开这个文件，可能已被移除") }
+                SaltMenuRow("打开") { menuEntry = null; if (!openDownloadedFile(context, target)) NoticeCenter.info("无法打开这个文件，可能已被移除") }
                 SaltMenuRow("复制链接") { menuEntry = null; copyToClipboard(context, target.url); NoticeCenter.info("已复制下载链接") }
                 SaltMenuRow("分享文件") { menuEntry = null; if (!shareDownloadedFile(context, target)) NoticeCenter.info("无法分享这个文件") }
+                SaltMenuRow("删除文件") { menuEntry = null; deleteFile(target) }
             } else if (status?.isFailed == true) {
                 SaltMenuRow("重试") {
                     menuEntry = null
-                    BrowserHolder.downloadAgain(context, target.url, target.name)
-                    WebDownloadStore.removeRecord(context, listOf(target))
-                    onChanged()
+                    retryEntry(target)
                 }
                 SaltMenuRow("复制链接") { menuEntry = null; copyToClipboard(context, target.url); NoticeCenter.info("已复制下载链接") }
             } else if (status?.isRunning == true) {
+                SaltMenuRow("暂停下载") {
+                    menuEntry = null
+                    DownloadHub.pause(context, target.id)
+                }
                 SaltMenuRow("取消下载") {
                     menuEntry = null
-                    confirm = PendingConfirm(
-                        title = "取消下载",
-                        message = "未完成的下载会被取消，已下载的部分不会保留。",
-                        label = "取消下载"
-                    ) {
-                        WebDownloadStore.cancelAndRemove(context, listOf(target))
-                        onChanged()
-                    }
+                    cancelEntry(target)
+                }
+                SaltMenuRow("复制链接") { menuEntry = null; copyToClipboard(context, target.url); NoticeCenter.info("已复制下载链接") }
+            } else if (status?.isPaused == true) {
+                SaltMenuRow("继续下载") {
+                    menuEntry = null
+                    resumeEntry(target)
+                }
+                SaltMenuRow("取消下载") {
+                    menuEntry = null
+                    cancelEntry(target)
                 }
                 SaltMenuRow("复制链接") { menuEntry = null; copyToClipboard(context, target.url); NoticeCenter.info("已复制下载链接") }
             }
@@ -822,8 +882,8 @@ private fun DownloadPage(
 
 @Composable
 private fun DownloadRow(
-    entry: WebDownloadEntry,
-    status: WebDownloadStatus?,
+    entry: DownloadRecord,
+    status: EngineState?,
     timeLabel: String,
     selecting: Boolean,
     checked: Boolean,
@@ -831,23 +891,17 @@ private fun DownloadRow(
     onLongClick: () -> Unit,
     onBounds: (Rect) -> Unit,
     onOpen: () -> Unit,
-    onCancel: () -> Unit,
+    onPause: () -> Unit,
+    onResume: () -> Unit,
     onRetry: () -> Unit
 ) {
-    val supporting = when {
-        status == null -> "记录已失效，系统里没有这个下载任务"
-        status.isDone -> "已完成" + (if (status.total > 0) " · " + exportSizeText(status.total) else "") + " · " + timeLabel
-        status.isFailed -> "下载失败 · " + downloadFailReason(status.reason)
-        status.isRunning -> {
-            val pct = if (status.total > 0) (status.done * 100 / status.total).coerceIn(0, 100) else null
-            val amount = if (status.total > 0) {
-                exportSizeText(status.done) + " / " + exportSizeText(status.total)
-            } else {
-                exportSizeText(status.done)
-            }
-            (if (pct != null) "$pct% · " else "") + amount
-        }
-        else -> "等待中"
+    val supporting = when (status?.phase) {
+        null, DownloadPhase.MISSING -> "记录已失效，系统里没有这个下载任务"
+        DownloadPhase.DONE -> "已完成" + (if (status.total > 0) " · " + exportSizeText(status.total) else "") + " · " + timeLabel
+        DownloadPhase.FAILED -> "下载失败 · " + status.error.ifBlank { "未知错误" }
+        DownloadPhase.PENDING -> "等待中"
+        DownloadPhase.PAUSED -> progressText(status) + " · 已暂停"
+        DownloadPhase.RUNNING -> progressText(status)
     }
     var bounds by remember { mutableStateOf<Rect?>(null) }
     ListRow(
@@ -860,10 +914,12 @@ private fun DownloadRow(
         },
         modifier = Modifier.onGloballyPositioned { bounds = it.boundsInRoot() },
         trailing = {
-            when {
-                status?.isDone == true -> RowAction("打开", UiColors.accentFg, onOpen)
-                status?.isFailed == true -> RowAction("重试", UiColors.accentFg, onRetry)
-                status?.isRunning == true -> RowAction("取消", UiColors.subText, onCancel)
+            when (status?.phase) {
+                DownloadPhase.DONE -> RowAction("打开", UiColors.accentFg, onOpen)
+                DownloadPhase.FAILED -> RowAction("重试", UiColors.accentFg, onRetry)
+                DownloadPhase.RUNNING, DownloadPhase.PENDING -> RowAction("暂停", UiColors.subText, onPause)
+                DownloadPhase.PAUSED -> RowAction("继续", UiColors.accentFg, onResume)
+                else -> {}
             }
         }
     ) {
@@ -877,24 +933,22 @@ private fun DownloadRow(
         Text(
             text = supporting,
             fontSize = 11.sp,
-            color = if (status?.isFailed == true) MaterialTheme.colorScheme.error else UiColors.subText,
+            color = if (status?.phase == DownloadPhase.FAILED) MaterialTheme.colorScheme.error else UiColors.subText,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
     }
 }
 
-private fun downloadFailReason(reason: Int): String = when (reason) {
-    DownloadManager.ERROR_INSUFFICIENT_SPACE -> "设备空间不足"
-    DownloadManager.ERROR_DEVICE_NOT_FOUND -> "存储设备不可用"
-    DownloadManager.ERROR_HTTP_DATA_ERROR -> "网络数据错误"
-    DownloadManager.ERROR_UNHANDLED_HTTP_CODE -> "服务器返回了异常状态"
-    DownloadManager.ERROR_FILE_ALREADY_EXISTS -> "同名文件已存在"
-    DownloadManager.ERROR_FILE_ERROR -> "文件读写失败"
-    DownloadManager.ERROR_CANNOT_RESUME -> "无法续传"
-    DownloadManager.ERROR_TOO_MANY_REDIRECTS -> "重定向过多"
-    DownloadManager.ERROR_UNKNOWN -> "未知错误"
-    else -> "网络不可用"
+/** 进度说明：百分比（已知总量时）＋已下载 / 总量。 */
+private fun progressText(status: EngineState): String {
+    val pct = if (status.total > 0) (status.done * 100 / status.total).coerceIn(0, 100) else null
+    val amount = if (status.total > 0) {
+        exportSizeText(status.done) + " / " + exportSizeText(status.total)
+    } else {
+        exportSizeText(status.done)
+    }
+    return (if (pct != null) "$pct% · " else "") + amount
 }
 
 // ── 浏览记录页 ──
@@ -1217,6 +1271,7 @@ private fun BookmarkPage(
     var selecting by remember { mutableStateOf(false) }
     val selected = remember { mutableStateListOf<String>() }
     var query by remember { mutableStateOf("") }
+    var renameTarget by remember { mutableStateOf<WebBookmarkEntry?>(null) }
 
     BackHandler(enabled = selecting) {
         selecting = false
@@ -1297,7 +1352,12 @@ private fun BookmarkPage(
                             selecting = true
                         },
                         trailing = {
-                            if (!selecting) DeleteIconButton { delete(listOf(entry)) }
+                            if (!selecting) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    RowAction("编辑", UiColors.subText) { renameTarget = entry }
+                                    DeleteIconButton { delete(listOf(entry)) }
+                                }
+                            }
                         }
                     ) {
                         Text(
@@ -1319,6 +1379,119 @@ private fun BookmarkPage(
             }
         }
     }
+
+    renameTarget?.let { target ->
+        BookmarkEditDialog(
+            initialTitle = target.title,
+            onDismiss = { renameTarget = null },
+            onSave = { title ->
+                WebBookmarkStore.rename(context, target.url, title)
+                renameTarget = null
+                onChanged()
+            }
+        )
+    }
+}
+
+/** 书签标题编辑弹窗：留空时列表回落显示域名。 */
+@Composable
+private fun BookmarkEditDialog(
+    initialTitle: String,
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit
+) {
+    var title by remember { mutableStateOf(initialTitle) }
+    val focusRequester = remember { FocusRequester() }
+    val onSurface = MaterialTheme.colorScheme.onSurface
+    LaunchedEffect(Unit) { focusRequester.requestFocus() }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(0.88f),
+            shape = RoundedCornerShape(20.dp),
+            color = MaterialTheme.colorScheme.surface,
+            shadowElevation = 8.dp
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
+                Text(
+                    text = "编辑书签标题",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = onSurface
+                )
+                Spacer(Modifier.size(8.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(onSurface.copy(alpha = 0.06f))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    contentAlignment = Alignment.CenterStart
+                ) {
+                    BasicTextField(
+                        value = title,
+                        onValueChange = { title = it },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(focusRequester),
+                        singleLine = true,
+                        textStyle = TextStyle(fontSize = 14.sp, color = onSurface),
+                        cursorBrush = SolidColor(UiColors.accentFg),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { onSave(title) }),
+                        decorationBox = { inner ->
+                            Box {
+                                if (title.isEmpty()) {
+                                    Text(
+                                        text = "留空时显示域名",
+                                        fontSize = 14.sp,
+                                        color = onSurface.copy(alpha = 0.35f)
+                                    )
+                                }
+                                inner()
+                            }
+                        }
+                    )
+                }
+                Text(
+                    text = "留空时列表显示域名",
+                    modifier = Modifier.padding(start = 4.dp, top = 6.dp),
+                    fontSize = 11.sp,
+                    color = UiColors.subText,
+                    maxLines = 1,
+                    softWrap = false
+                )
+                Spacer(Modifier.size(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    Text(
+                        text = "取消",
+                        modifier = Modifier
+                            .saltRowClickable(RoundedCornerShape(8.dp)) { onDismiss() }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        fontSize = 13.sp,
+                        color = UiColors.subText
+                    )
+                    Spacer(Modifier.size(4.dp))
+                    Text(
+                        text = "保存",
+                        modifier = Modifier
+                            .saltRowClickable(RoundedCornerShape(8.dp)) { onSave(title) }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = UiColors.accentFg
+                    )
+                }
+            }
+        }
+    }
 }
 
 // ── 浏览器设置页 ──
@@ -1332,6 +1505,13 @@ private fun BrowserSettingsPage(
     var desktop by remember { mutableStateOf(WebBrowserPrefs.desktopMode(context)) }
     var dir by remember { mutableStateOf(WebBrowserPrefs.downloadDir(context)) }
     var engine by remember { mutableStateOf(WebBrowserPrefs.searchEngine(context)) }
+    var clearOnExit by remember { mutableStateOf(WebBrowserPrefs.clearOnExit(context)) }
+    var addEngineOpen by remember { mutableStateOf(false) }
+    // 自定义引擎增删后自增，引擎单选列表与自定义清单随之重读
+    val engineVersion = WebSearchEngines.version
+    val allEngines = remember(engineVersion) { WebSearchEngines.all(context) }
+    val customEngines = remember(engineVersion) { WebBrowserPrefs.customEngines(context) }
+    val currentEngine = allEngines.firstOrNull { it.id == engine.id } ?: WebSearchEngines.builtins.first()
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
@@ -1358,7 +1538,7 @@ private fun BrowserSettingsPage(
                         color = UiColors.subText
                     )
                     Spacer(Modifier.size(4.dp))
-                    WebSearchEngines.builtins.forEach { item ->
+                    allEngines.forEach { item ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -1372,9 +1552,9 @@ private fun BrowserSettingsPage(
                         ) {
                             Icon(
                                 imageVector = DshIcons.Check,
-                                contentDescription = if (engine.id == item.id) "已选中" else null,
+                                contentDescription = if (currentEngine.id == item.id) "已选中" else null,
                                 modifier = Modifier.size(14.dp),
-                                tint = if (engine.id == item.id) UiColors.accentFg else Color.Transparent
+                                tint = if (currentEngine.id == item.id) UiColors.accentFg else Color.Transparent
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
@@ -1383,6 +1563,81 @@ private fun BrowserSettingsPage(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                         }
+                    }
+                }
+            }
+        }
+        item(key = "customHeader") { SectionHeader("自定义搜索引擎") }
+        item(key = "customEngines") {
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                    if (customEngines.isEmpty()) {
+                        Text(
+                            text = "还没有自定义引擎。添加后可在同一份引擎列表里选用。",
+                            modifier = Modifier.padding(horizontal = 2.dp, vertical = 4.dp),
+                            fontSize = 11.sp,
+                            color = UiColors.subText
+                        )
+                    }
+                    customEngines.forEach { item ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 44.dp)
+                                .padding(horizontal = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = item.name,
+                                    fontSize = 13.sp,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = item.template,
+                                    fontSize = 11.sp,
+                                    color = UiColors.subText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Text(
+                                text = "删除",
+                                modifier = Modifier
+                                    .saltRowClickable(RoundedCornerShape(8.dp)) {
+                                        val snapshot = WebSearchEngines.removeCustom(context, item.id) ?: return@saltRowClickable
+                                        engine = WebBrowserPrefs.searchEngine(context)
+                                        NoticeCenter.undo("已删除引擎 " + noticeName(item.name)) {
+                                            WebBrowserPrefs.setCustomEngines(context, snapshot)
+                                        }
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                fontSize = 12.sp,
+                                color = UiColors.subText,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    Spacer(Modifier.size(4.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .saltRowClickable(RoundedCornerShape(10.dp)) { addEngineOpen = true }
+                            .heightIn(min = 40.dp)
+                            .padding(horizontal = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "＋ 添加搜索引擎",
+                            fontSize = 13.sp,
+                            color = UiColors.accentFg
+                        )
                     }
                 }
             }
@@ -1450,6 +1705,29 @@ private fun BrowserSettingsPage(
                 }
             }
         }
+        item(key = "s3") { SectionHeader("隐私") }
+        item(key = "clearOnExit") {
+            SettingSwitchCard(
+                title = "退出时清除数据",
+                detail = "关闭全部网页标签或从最近任务划掉应用时，清除 Cookie、网页存储、浏览记录与下载记录；书签与已下载的文件保留",
+                checked = clearOnExit
+            ) { on ->
+                clearOnExit = on
+                WebBrowserPrefs.setClearOnExit(context, on)
+                WebExitGuardService.sync(context, on)
+            }
+        }
+    }
+
+    if (addEngineOpen) {
+        WebEngineEditDialog(
+            onDismiss = { addEngineOpen = false },
+            onSave = { name, template ->
+                val added = WebSearchEngines.addCustom(context, name, template)
+                if (added != null) NoticeCenter.info("已添加引擎 " + noticeName(added.name))
+                added != null
+            }
+        )
     }
 }
 

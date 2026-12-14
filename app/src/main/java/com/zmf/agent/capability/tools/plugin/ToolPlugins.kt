@@ -1,9 +1,11 @@
 package com.zmf.agent.capability.tools.plugin
 
+import com.zmf.agent.capability.port.DownloadControl
 import com.zmf.agent.capability.port.ScreenCapture
 import com.zmf.agent.capability.port.ToolEnv
 import com.zmf.agent.capability.port.UserNotifier
 import com.zmf.agent.capability.port.WebControl
+import com.zmf.agent.capability.port.WebDataControl
 import com.zmf.agent.capability.prompt.PromptSection
 import com.zmf.agent.capability.tools.Tool
 import com.zmf.agent.capability.tools.agent.list_agents.ListAgentsTool
@@ -11,11 +13,18 @@ import com.zmf.agent.capability.tools.agent.send_message.SendMessageTool
 import com.zmf.agent.capability.tools.agent.subagent.TaskTool
 import com.zmf.agent.capability.tools.agent.subagent_fork.SubAgentForkTool
 import com.zmf.agent.capability.tools.browser.browser_click.BrowserClickTool
+import com.zmf.agent.capability.tools.browser.browser_bookmarks.BrowserBookmarksTool
+import com.zmf.agent.capability.tools.browser.browser_cookies.BrowserCookiesTool
+import com.zmf.agent.capability.tools.browser.browser_downloads.BrowserDownloadsTool
 import com.zmf.agent.capability.tools.browser.browser_extract.BrowserExtractTool
+import com.zmf.agent.capability.tools.browser.browser_history.BrowserHistoryTool
 import com.zmf.agent.capability.tools.browser.browser_open.BrowserOpenTool
 import com.zmf.agent.capability.tools.browser.browser_present.BrowserPresentTool
 import com.zmf.agent.capability.tools.browser.browser_scroll.BrowserScrollTool
+import com.zmf.agent.capability.tools.browser.browser_search.BrowserSearchTool
+import com.zmf.agent.capability.tools.browser.browser_settings.BrowserSettingsTool
 import com.zmf.agent.capability.tools.browser.browser_snapshot.BrowserSnapshotTool
+import com.zmf.agent.capability.tools.browser.browser_tabs.BrowserTabsTool
 import com.zmf.agent.capability.tools.browser.browser_type.BrowserTypeTool
 import com.zmf.agent.capability.tools.browser.browser_wait.BrowserWaitTool
 import com.zmf.agent.capability.tools.capture.screenshot.ScreenshotTool
@@ -62,6 +71,7 @@ import com.zmf.agent.capability.tools.system.shizuku.ShizukuTool
 import com.zmf.agent.capability.tools.task.todo_write.TodoTool
 import com.zmf.agent.capability.tools.web.web_fetch.WebTool
 import com.zmf.agent.capability.tools.web.web_search.WebSearchTool
+import com.zmf.agent.capability.tools.web.download_file.DownloadFileTool
 import com.zmf.agent.capability.tools.workspace.workspace_create.WorkspaceCreateTool
 import com.zmf.agent.capability.tools.workspace.workspace_delete.WorkspaceDeleteTool
 import com.zmf.agent.capability.tools.workspace.workspace_list.WorkspaceListTool
@@ -94,8 +104,35 @@ object ToolPlugins {
             prompt = "存在歧义且无法从工作区或历史中推断时，使用 ask_user_question 提出结构化问题；" +
                 "回答到达后继续执行，不得重复提问。"
         ),
+        ToolPlugin(
+            BrowserBookmarksTool(),
+            group = "browser",
+            requires = setOf(WebDataControl::class),
+            prompt = "查看、加入、改名或删除书签用 browser_bookmarks；删除需 confirm=true，" +
+                "非用户明确要求时先向用户确认。数据与浏览页书签页共用同一份。"
+        ),
         ToolPlugin(BrowserClickTool(), group = "browser", requires = setOf(WebControl::class)),
+        ToolPlugin(
+            BrowserCookiesTool(),
+            group = "browser",
+            requires = setOf(WebDataControl::class),
+            prompt = "查看、写入或删除站点 Cookie 用 browser_cookies；HttpOnly 项不在可读名单内。" +
+                "清空与批量删除前先向用户确认（confirm=true）。"
+        ),
+        ToolPlugin(
+            BrowserDownloadsTool(),
+            group = "browser",
+            requires = setOf(WebDataControl::class),
+            prompt = "查看浏览器下载并暂停、继续、重试、取消、删记录或删文件用 browser_downloads；" +
+                "删除文件与清空记录需 confirm=true，先向用户确认。"
+        ),
         ToolPlugin(BrowserExtractTool(), group = "browser", requires = setOf(WebControl::class)),
+        ToolPlugin(
+            BrowserHistoryTool(),
+            group = "browser",
+            requires = setOf(WebDataControl::class),
+            prompt = "查看或删除本会话浏览记录用 browser_history；清空与批量删除前先向用户确认（confirm=true）。"
+        ),
         ToolPlugin(
             BrowserOpenTool(),
             group = "browser",
@@ -111,8 +148,29 @@ object ToolPlugins {
             prompt = "browser_present 切换标签的静默与前台：让用户看到你在操作的页面用 foreground=true，" +
                 "页面不重建、进度保留；转静默用 foreground=false。静默期间标签对用户不可见。"
         ),
+        ToolPlugin(
+            BrowserSearchTool(),
+            group = "browser",
+            requires = setOf(WebDataControl::class, WebControl::class),
+            prompt = "需要在浏览页里按搜索引擎搜索或打开输入时用 browser_search；" +
+                "只做静态检索用 web_search。foreground=false 时结果标签转静默。"
+        ),
         ToolPlugin(BrowserScrollTool(), group = "browser", requires = setOf(WebControl::class)),
+        ToolPlugin(
+            BrowserSettingsTool(),
+            group = "browser",
+            requires = setOf(WebDataControl::class),
+            prompt = "查看或修改浏览器设置、清除浏览器数据用 browser_settings；清除类动作不可恢复，" +
+                "先向用户确认再以 confirm=true 发送。"
+        ),
         ToolPlugin(BrowserSnapshotTool(), group = "browser", requires = setOf(WebControl::class)),
+        ToolPlugin(
+            BrowserTabsTool(),
+            group = "browser",
+            requires = setOf(WebDataControl::class),
+            prompt = "管理标签用 browser_tabs：list 看 tab_id、active 与 silent；activate 切换；close 关闭；" +
+                "back / forward / reload 页内导航。静默占用的标签先用 browser_present 设为前台再切换。"
+        ),
         ToolPlugin(BrowserTypeTool(), group = "browser", requires = setOf(WebControl::class)),
         ToolPlugin(BrowserWaitTool(), group = "browser", requires = setOf(WebControl::class)),
         ToolPlugin(ContextStatusTool(), group = "context"),
@@ -214,6 +272,14 @@ object ToolPlugins {
         ToolPlugin(TodoTool(), group = "task"),
         ToolPlugin(WebTool(), group = "web"),
         ToolPlugin(WebSearchTool(), group = "web"),
+        ToolPlugin(
+            DownloadFileTool(),
+            group = "web",
+            requires = setOf(DownloadControl::class),
+            prompt = "把网址指向的文件下载到设备用 download_file：start 开始（url 必填，可给定 output_path 与 connections）；" +
+                "status 查进度；pause / resume / cancel 控制任务。省略 output_path 时落到公共「下载」目录。" +
+                "返回的 phase 为 done 表示完成，failed 表示失败并带 error；超时未完成时按返回的 id 用 status 继续查。"
+        ),
         ToolPlugin(WorkspaceCreateTool(), group = "workspace"),
         ToolPlugin(WorkspaceDeleteTool(), group = "workspace"),
         ToolPlugin(WorkspaceListTool(), group = "workspace"),

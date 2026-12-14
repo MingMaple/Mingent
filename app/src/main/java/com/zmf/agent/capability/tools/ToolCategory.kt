@@ -23,9 +23,11 @@ fun toolCategoryOf(name: String): ToolCategory = when (name) {
     "terminal", "job_start", "job_output", "job_list", "job_kill" -> ToolCategory.COMMAND
     "read_file", "write_file", "edit_file", "delete_file", "present", "apply_patch" -> ToolCategory.FILES
     "glob", "grep", "web_search" -> ToolCategory.SEARCH
-    "web_fetch" -> ToolCategory.WEB
+    "web_fetch", "download_file" -> ToolCategory.WEB
     "browser_open", "browser_snapshot", "browser_click", "browser_type",
-    "browser_scroll", "browser_extract", "browser_wait" -> ToolCategory.BROWSER
+    "browser_scroll", "browser_extract", "browser_wait", "browser_present",
+    "browser_tabs", "browser_history", "browser_bookmarks", "browser_cookies",
+    "browser_downloads", "browser_search", "browser_settings" -> ToolCategory.BROWSER
     "session_list", "session_create", "session_rename", "session_move", "session_archive",
     "session_delete", "session_update_settings", "session_search", "peer" -> ToolCategory.SESSION
     "workspace_list", "workspace_create", "workspace_rename", "workspace_set_root",

@@ -1,5 +1,7 @@
 package com.zmf.agent.feature.chat
 
+import com.zmf.agent.core.store.DownloadCodec
+import com.zmf.agent.core.store.DownloadRecord
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -28,7 +30,7 @@ class WebManageStoresTest {
     @Test
     fun `download round trip keeps id name url and time`() {
         val entries = listOf(
-            WebDownloadEntry(101L, "报告.pdf", "https://example.com/report.pdf", 42L)
+            DownloadRecord(101L, "报告.pdf", "https://example.com/report.pdf", 42L)
         )
         val decoded = DownloadCodec.decode(DownloadCodec.encode(entries))
         assertEquals(entries, decoded)

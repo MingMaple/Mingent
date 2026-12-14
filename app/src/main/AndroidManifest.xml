@@ -120,6 +120,11 @@
             android:name=".capability.runtime.TtsPlaybackService"
             android:exported="false" />
 
+        <!-- 退出清数据的任务移除监听：仅用于用户从最近任务划掉应用时触发清理，不常驻通知 -->
+        <service
+            android:name=".feature.chat.WebExitGuardService"
+            android:exported="false" />
+
         <!-- 悬浮球：TYPE_APPLICATION_OVERLAY 悬浮窗 -->
         <service
             android:name=".feature.float.FloatingBallService"

@@ -53,4 +53,31 @@ class WebSearchTest {
         val odd = WebSearchEngine("odd", "奇怪", "https://example.com/search?")
         assertEquals("https://example.com/search?abc", WebSearchEngines.searchUrl(odd, "abc"))
     }
+
+    @Test
+    fun customTemplateValidationRejectsBadInput() {
+        assertNull(WebSearchEngines.validateTemplate("https://example.com/s?q=%s"))
+        assertTrue(WebSearchEngines.validateTemplate("") != null)
+        assertTrue(WebSearchEngines.validateTemplate("example.com/s?q=%s") != null)
+        assertTrue(WebSearchEngines.validateTemplate("https://example.com/s") != null)
+        assertTrue(WebSearchEngines.validateTemplate("https://example.com/s?q= %s") != null)
+        assertTrue(WebSearchEngines.validateCustomName("  ") != null)
+        assertNull(WebSearchEngines.validateCustomName("示例搜索"))
+        assertTrue(WebSearchEngines.validateCustomName("一二三四五六七八九十一二三四五六七") != null)
+    }
+
+    @Test
+    fun customEngineCodecRoundTripAndDropsBadEntries() {
+        val list = listOf(WebSearchEngine("custom-1", "示例", "https://example.com/s?q=%s"))
+        assertEquals(list, CustomEngineCodec.decode(CustomEngineCodec.encode(list)))
+        val raw = """[{"id":"custom-1","name":"示例","template":"https://a/?q=%s"},""" +
+            """{"id":"other","name":"坏","template":"https://b/?q=%s"},""" +
+            """{"id":"custom-2","name":"","template":"https://c/?q=%s"}]"""
+        val decoded = CustomEngineCodec.decode(raw)
+        assertEquals(1, decoded.size)
+        assertEquals("custom-1", decoded.first().id)
+        assertTrue(CustomEngineCodec.decode(null).isEmpty())
+        assertTrue(CustomEngineCodec.decode("not json").isEmpty())
+    }
+
 }

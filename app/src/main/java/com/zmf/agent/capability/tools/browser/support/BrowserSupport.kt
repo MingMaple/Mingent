@@ -3,6 +3,7 @@ package com.zmf.agent.capability.tools.browser.support
 import com.zmf.agent.capability.port.DomResult
 import com.zmf.agent.capability.port.ToolEnv
 import com.zmf.agent.capability.port.WebControl
+import com.zmf.agent.capability.port.WebDataControl
 import com.zmf.agent.capability.tools.ToolResult
 import org.json.JSONObject
 
@@ -21,6 +22,9 @@ internal fun unavailable(): ToolResult =
 
 /** 当前提供浏览控制的端口；浏览页未打开时为 null。 */
 internal fun control(): WebControl? = ToolEnv.services().webControl
+
+/** 当前提供浏览数据与标签管理控制的端口；未装配时为 null。 */
+internal fun data(): WebDataControl? = ToolEnv.services().webData
 
 /** 端口结果与工具结果的边界：成功原样回传 payload，失败折算为带错误码的文本。 */
 internal fun DomResult.toToolResult(): ToolResult = when (this) {

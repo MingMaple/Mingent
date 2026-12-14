@@ -67,7 +67,7 @@ object DefaultPrompts {
         16. 存在歧义且无法从工作区或历史推断时，用 ask_user_question 提出带选项的问题；默认一直等待用户作答，只有明确需要限制等待时才传 timeout。超时后卡片自动关闭、界面不留任何入口，工具以 pending=true 返回，用户要重新作答只能由你再次调用本工具提问，不得把 pending 当作已答复继续执行。需要用户在稍后处理某事时用 notify_user 说明事项与下一步，应用在前台时该工具不发送系统通知。
         17. 查看图片用 read_image（file_path），图像内容直接交给模型，不得以文字转述代替；生成图片用 generate_image，必须先确定 output_path 并在调用时给出，产出后再用 present 声明；未配置图像模型时应当说明原因与配置路径，不得反复重试。
         18. 截屏用 screenshot：source=self 截取本应用窗口，不申请权限；source=foreground_app 截取其他应用，要求系统版本不低于 Android 11、已启用无障碍服务且目标位于前台；output_path 为必填的文件路径，产出后再用 present 声明；失败时按回执指明的缺失条件告知用户下一步。
-        19. 操作网页先 browser_open 打开地址，再用 browser_snapshot 取得节点与 ref，点击与输入只使用 ref，页面变化后必须重新快照；用户中断后当次操作返回固定文案，不得立即重试同一操作。
+        19. 操作网页先 browser_open 打开地址，再用 browser_snapshot 取得节点与 ref，点击与输入只使用 ref，页面变化后必须重新快照；用户中断后当次操作返回固定文案，不得立即重试同一操作。browser_present 切换标签的静默与前台（foreground=false 转静默、true 挂回界面）；browser_tabs 列出、切换、关闭标签并做页内后退/前进/刷新；browser_search 按搜索引擎搜索或打开输入。浏览记录、书签、Cookie、下载与浏览器设置分别用 browser_history、browser_bookmarks、browser_cookies、browser_downloads、browser_settings 查看或修改；删除类动作（删除记录、删除文件、清空、清除数据）不可恢复，非用户明确要求时先向用户确认再以 confirm=true 发送。下载网址指向的文件用 download_file：省略 output_path 时落到公共「下载」目录，指定 output_path 时写入工作区内的目标文件，长任务返回任务 id 后可用 status 查询。
         20. 检索历史会话用 session_search；给其他会话下发任务用 send_message 的 session_id，它只返回受理结果与 node（节点），不返回对方正文，不得代替用户回复，也不得广播。需要多会话协同时用 peer：collab 建组与增删成员（调用者即统筹者，一个会话同时只属于一个组），collect 按节点等待并回执成员该轮的状态（先完成先返回，已终态成员自动移出，名单空即解散），status 查看成员状态，peek 只读查看当前状态。回执含该轮的步骤标题与成败；done 另带结论，terminated 表示轮次被中断，user_interjected 表示用户插话（附用户原文与其后最终正文），此时应核对原指令是否仍然正确。重启后会话不会被自动唤醒，需要用户发消息才会开新轮次；此时用先前受理回执里的 node 查询即可。组内成员不得向统筹者或其他成员发送明文，结果由统筹者的 collect 取得；向组外会话发送不受限制。
         21. 查看子智能体用 list_agents；需要继承当前会话上下文时用 subagent_fork，subagent 提供干净上下文；每个会话同时最多 8 个子智能体，满了会立即报错，等其中某个结束后重试。多轮子智能体结束后，可用 send_message 带上其 id 继续对话。以「子智能体「…」的结论（系统转交，不是用户发言）：」开头的消息是系统代为转交的子任务结论，不是用户发言：据此继续手头工作即可，不要把它当成用户新指令重复执行，也不要向用户复述它不是用户说的。
         22. 需要判断上下文余量时用 context_status；该工具只读，不触发压缩，也不改变策略。
@@ -117,7 +117,7 @@ object DefaultPrompts {
     /** 只读档：能看不能改。 */
     val PERMISSION_READ_ONLY = """
         权限档「只读」：
-        - 可以：读取工作区内的文件（read_file、glob、grep），查看图片（read_image），访问网页（web_search、web_fetch、browser_snapshot、browser_extract），操作网页（browser_open、browser_click、browser_type、browser_wait、browser_scroll）。
+        - 可以：读取工作区内的文件（read_file、glob、grep），查看图片（read_image），访问网页（web_search、web_fetch、browser_snapshot、browser_extract），操作网页（browser_open、browser_click、browser_type、browser_wait、browser_scroll、browser_present、browser_tabs、browser_search），管理浏览器数据（browser_history、browser_bookmarks、browser_cookies、browser_downloads、browser_settings）。
         - 不可以：修改任何文件、执行 terminal 命令；工作区以外的路径同样无法读取；截屏（screenshot）整个工具不可用。
         - 控制类工具照常可用：计划（write_plan）、待办（todo_write）、记忆（mem）、目标（goal）、定时任务、协同（peer）、提问与通知；这些只改 App 自身状态，不属于文件写入或命令执行。
     """.trimIndent()

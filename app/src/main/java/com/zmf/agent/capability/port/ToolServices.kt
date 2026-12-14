@@ -15,7 +15,9 @@ data class ToolServices(
     val screenCapture: ScreenCapture? = null,
     val contextMetrics: ContextMetrics? = null,
     val imageGenerator: ImageGenerator? = null,
-    val webControl: WebControl? = null
+    val webControl: WebControl? = null,
+    val webData: WebDataControl? = null,
+    val downloadControl: DownloadControl? = null
 ) {
     /** 尚未装配的服务类型；[requires] 为空表示无跨层依赖。 */
     fun missing(requires: Set<KClass<out Any>>): List<String> {
@@ -28,6 +30,8 @@ data class ToolServices(
                 ContextMetrics::class -> contextMetrics
                 ImageGenerator::class -> imageGenerator
                 WebControl::class -> webControl
+                WebDataControl::class -> webData
+                DownloadControl::class -> downloadControl
                 else -> null
             }
             if (installed == null) type.simpleName ?: "未知服务" else null

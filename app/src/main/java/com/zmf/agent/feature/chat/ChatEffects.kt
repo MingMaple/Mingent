@@ -193,6 +193,27 @@ internal fun ChatAppEffects(
         PreviewTabs.switchTo(context, viewModel.currentSessionId)
     }
 
+    // 跨进程恢复标签：启动后首次进入某条会话时，从标签恢复表读回上次未关闭的普通网页标签；
+    // 管理页、无痕与静默占用的标签不恢复。本进程里已有标签的会话不再读盘。
+    LaunchedEffect(viewModel.startupReady, viewModel.currentSessionId) {
+        if (!viewModel.startupReady) return@LaunchedEffect
+        val id = viewModel.currentSessionId
+        if (id.isEmpty()) return@LaunchedEffect
+        if (BrowserState.tabsFor(id).isNotEmpty()) return@LaunchedEffect
+        val saved = WebTabStore.load(context, id) ?: return@LaunchedEffect
+        val urls = saved.urls.filter { BrowserHolder.isHttpUrl(it) }
+        if (urls.isEmpty()) {
+            WebTabStore.remove(context, id)
+            return@LaunchedEffect
+        }
+        // 恢复发生在进入会话的首帧：先注入应用 Context，WebView 才能在后台创建
+        BrowserHolder.ensureContext(context)
+        urls.forEach { BrowserHolder.openRestored(id, it) }
+        val tabs = BrowserState.tabsFor(id)
+        if (tabs.isEmpty()) return@LaunchedEffect
+        tabs.getOrNull(saved.active.coerceIn(0, tabs.lastIndex))?.let { BrowserState.activateFor(id, it.id) }
+    }
+
     // ── 界面格局持久化（D3，用户 2026-11-16）──
     // 结构随改随存、比对旧值：停在哪一页（限 PLAN / PREVIEW / BROWSER）、选中哪份计划、
     // 预览停在哪条标签、浏览页开着哪些地址。滚动位置与窗口几何一律不存（不追像素级恢复）。
@@ -266,9 +287,16 @@ internal fun ChatAppEffects(
                 }
             }
             AppPage.BROWSER -> {
-                // WebView 实例不落盘：按留下的地址重开标签；一个都开不出来就当作没有记录
-                saved.browserUrls.forEach { url -> BrowserHolder.open(context, url) }
-                if (BrowserState.tabs.isEmpty()) restored = null
+                // WebView 实例不落盘：标签恢复表为空时按旧格局记录里的地址重开；
+                // 一条都开不出来就当作没有记录
+                if (BrowserState.tabsFor(id).isEmpty()) {
+                    saved.browserUrls.forEach { url ->
+                        if (BrowserHolder.isHttpUrl(url)) {
+                            BrowserHolder.openRestored(id, url, activate = true)
+                        }
+                    }
+                }
+                if (BrowserState.tabsFor(id).isEmpty()) restored = null
             }
             else -> {}
         }
@@ -288,6 +316,7 @@ internal fun ChatAppEffects(
             viewModel.forgetPlanState(gone)
             PreviewTabs.forgetSession(context, gone)
             BrowserState.forgetSession(gone)
+            WebTabStore.remove(context, gone)
             // 子智能体：清掉该会话的并发计数与未转交的结论通知（正在跑的协程不受影响）
             SubAgentRunner.forgetSession(gone)
             SubAgentNotices.forgetSession(gone)
@@ -306,6 +335,8 @@ internal fun ChatAppEffects(
                     viewModel.persistForBackground("on-stop")
                     // 网页登录态随进程一起结束：退到后台时把 cookie 刷盘，再次进入仍登录
                     BrowserHolder.flushCookies()
+                    // 标签恢复表同步刷盘：退出前若还来不及写，下次启动就少了标签
+                    BrowserHolder.persistTabs(immediate = true)
                     // 界面格局再同步刷盘一次：值变时已写过，此处只兜住「状态变了但 effect 尚未执行」的窗口
                     persistLayout(
                         viewModel.currentSessionId,

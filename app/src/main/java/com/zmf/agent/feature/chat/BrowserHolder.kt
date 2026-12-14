@@ -2,7 +2,6 @@ package com.zmf.agent.feature.chat
 
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
@@ -20,6 +19,7 @@ import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.URLUtil
+import com.zmf.agent.infra.download.DownloadHub
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -156,7 +156,7 @@ internal object BrowserState {
     /** 标签归属的会话 id。 */
     private var owner by mutableStateOf("")
 
-    private class Parked(val tabs: MutableList<BrowserTab>, val activeId: Long?)
+    private class Parked(val tabs: MutableList<BrowserTab>, var activeId: Long?)
 
     /** 非当前会话的标签：会话 id → 那一套标签。只在切换会话时读写。 */
     private val parked = mutableMapOf<String, Parked>()
@@ -231,9 +231,32 @@ internal object BrowserState {
     /** 全部标签，含其他会话挂起的那些：深浅色切换必须作用到每一份 WebView。 */
     fun allTabs(): List<BrowserTab> = tabs + parked.values.flatMap { it.tabs }
 
+    /** 从挂起会话的标签表里移除并返回一个标签；同时修正该会话的活动位，空表整条删掉。 */
+    fun removeParkedTab(sessionId: String, tabId: Long): BrowserTab? {
+        val entry = parked[sessionId] ?: return null
+        val index = entry.tabs.indexOfFirst { it.id == tabId }
+        if (index < 0) return null
+        val tab = entry.tabs.removeAt(index)
+        if (entry.activeId == tabId) {
+            entry.activeId = entry.tabs.getOrNull(index)?.id ?: entry.tabs.lastOrNull()?.id
+        }
+        if (entry.tabs.isEmpty()) parked.remove(sessionId)
+        return tab
+    }
+
     /** 切到已经存在的标签；id 不在名单里时什么都不做。 */
     fun activate(id: Long) {
         if (tabs.any { it.id == id }) activeId = id
+    }
+
+    /** 切到指定会话的某个标签：当前会话直接改活动位，挂起会话改它自己那张表的活动位。 */
+    fun activateFor(sessionId: String, tabId: Long) {
+        if (sessionId.isEmpty() || sessionId == owner) {
+            if (tabs.any { it.id == tabId }) activeId = tabId
+            return
+        }
+        val entry = parked[sessionId] ?: return
+        if (entry.tabs.any { it.id == tabId }) entry.activeId = tabId
     }
 
     /**
@@ -243,6 +266,8 @@ internal object BrowserState {
      */
     fun switchTo(sessionId: String) {
         if (sessionId == owner) return
+        // 切走前先把当前标签清单落盘（跨进程恢复用）
+        BrowserHolder.persistTabs(immediate = true)
         if (owner.isNotEmpty()) parked[owner] = Parked(tabs.toList().toMutableList(), activeId)
         owner = sessionId
         val back = parked.remove(sessionId)
@@ -254,6 +279,34 @@ internal object BrowserState {
         tabs.addAll(back.tabs)
         activeId = back.activeId?.takeIf { id -> back.tabs.any { it.id == id } }
             ?: back.tabs.firstOrNull()?.id
+    }
+
+    /**
+     * 供跨进程恢复用的快照：会话 id → 可见普通网页标签的地址清单与活动项下标。
+     *
+     * 管理页、无痕标签与静默占用的标签不记（静默占用是助手会话的中间态，恢复时不该暴露给用户）；
+     * 地址优先取当前页（站内跳转后的位置），空白或非 http/https 时退回打开时的地址。
+     */
+    fun snapshotForPersist(): Map<String, WebTabCodec.Saved> {
+        val out = mutableMapOf<String, WebTabCodec.Saved>()
+        fun add(sessionId: String, list: List<BrowserTab>, active: Long?) {
+            if (sessionId.isBlank()) return
+            val visible = list.filter { !it.manage && !it.incognito && !isSilent(it.id) }
+            val urls = visible.map { tab ->
+                val current = tab.url
+                if (current.startsWith("http://") || current.startsWith("https://")) current else tab.originUrl
+            }.filter { it.startsWith("http://") || it.startsWith("https://") }
+            if (urls.isEmpty()) return
+            val activeUrl = visible.firstOrNull { it.id == active }?.let { tab ->
+                val current = tab.url
+                if (current.startsWith("http://") || current.startsWith("https://")) current else tab.originUrl
+            }
+            val activeIndex = urls.indexOf(activeUrl).takeIf { it >= 0 } ?: 0
+            out[sessionId] = WebTabCodec.Saved(urls, activeIndex)
+        }
+        if (owner.isNotEmpty()) add(owner, tabs, activeId)
+        parked.forEach { (sessionId, entry) -> add(sessionId, entry.tabs, entry.activeId) }
+        return out
     }
 
     /**
@@ -368,7 +421,46 @@ internal object BrowserHolder {
         // 调用点常持 Activity 上下文（Compose LocalContext），直接记录
         if (context is Activity) hostActivityRef = WeakReference(context)
         WebHistoryStore.attach(app)
-        WebDownloadStore.attach(app)
+    }
+
+    // ── 标签清单落盘（跨进程恢复） ──
+
+    /**
+     * 落盘用的主线程 Handler：页面内连续跳转时延迟合并写入。
+     *
+     * 延迟创建：BrowserHolder 是 object，若在初始化时就取主线程 Looper，
+     * 纯 JVM 单测里用到本对象的纯函数（如文件名去重）会因 Android 框架不可用而初始化失败。
+     */
+    private val persistHandler by lazy { Handler(Looper.getMainLooper()) }
+    private var persistTask: Runnable? = null
+
+    /**
+     * 把各会话的可见标签清单写入 [WebTabStore]（会话切换、打开/关闭标签与退后台时调用）。
+     *
+     * [immediate] 为真时立刻写（会话切换、退后台），否则延迟 400ms 合并页面内的连续变化。
+     */
+    fun persistTabs(immediate: Boolean = false) {
+        val app = appContext ?: return
+        persistTask?.let { persistHandler.removeCallbacks(it) }
+        val task = Runnable {
+            runCatching { WebTabStore.replaceAll(app, BrowserState.snapshotForPersist()) }
+                .onFailure { FileLog.log("browser", "标签落盘失败: " + it.message) }
+        }
+        persistTask = task
+        if (immediate) persistHandler.post(task) else persistHandler.postDelayed(task, 400)
+    }
+
+    /** 恢复标签触发的下载抑制表：地址 → 恢复时刻。恢复「下载链接」标签时不能把文件再下一次。 */
+    private val restoredDownloadGuard = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /**
+     * 跨进程恢复标签：与 [openInSession] 相同，但该地址在 20 秒内由页面触发的首次下载会被忽略，
+     * 避免恢复指向下载地址的标签时重复下载。
+     */
+    fun openRestored(sessionId: String, url: String, activate: Boolean = false): BrowserTab? {
+        restoredDownloadGuard[url] = System.currentTimeMillis()
+        persistHandler.postDelayed({ restoredDownloadGuard.remove(url) }, 20_000)
+        return openInSession(sessionId, url, byAgent = false, activate = activate)
     }
 
     // ── 视频全屏 ──
@@ -572,6 +664,7 @@ internal object BrowserHolder {
             loadTab(tab, url)
         }
         if (activate) BrowserState.activeId = tab.id
+        persistTabs()
     }
 
     /**
@@ -595,6 +688,7 @@ internal object BrowserHolder {
                 loadTab(tab, url)
             }
             if (activate) BrowserState.activeId = tab.id
+            persistTabs()
             return tab
         }
         val context = appContext ?: return null
@@ -605,6 +699,7 @@ internal object BrowserHolder {
             entry.add(tab)
             loadTab(tab, url)
         }
+        persistTabs()
         return tab
     }
 
@@ -682,6 +777,7 @@ internal object BrowserHolder {
         val tab = createTab(app, MANAGE_URL, manage = true) ?: return
         BrowserState.tabs.add(tab)
         BrowserState.activeId = tab.id
+        persistTabs()
     }
 
     /**
@@ -702,6 +798,7 @@ internal object BrowserHolder {
         BrowserState.tabs.add(tab)
         BrowserState.activeId = tab.id
         loadTab(tab, target)
+        persistTabs()
     }
 
     /** 关闭最后一个无痕标签后的存储清理：命名 Profile 或补偿法，按设备能力走一条。 */
@@ -762,10 +859,40 @@ internal object BrowserHolder {
         ) {
             appContext?.let { openManageTab(it) }
         }
+        // 退出清数据：用户关闭最后一个网页标签（不含管理页/静默/无痕）后清理
+        if (autoManage && !closing.incognito &&
+            BrowserState.tabs.none { !it.manage && !BrowserState.isSilent(it.id) }
+        ) {
+            appContext?.let { WebExitCleanup.clearIfEnabled(it) }
+        }
         // 登录态在内存里更新得比页面完成回调更晚：关标签时再刷一次盘，下一次启动仍登录
         flushCookies()
+        persistTabs()
         FileLog.log("browser", "关闭标签 " + id + "，剩 " + BrowserState.tabs.size + " 个")
     }
+
+    /**
+     * 关闭指定会话的某个标签：显示会话走 [close]（含提示条与连带清理），
+     * 挂起会话（不属于当前显示会话）就地移除并销毁其 WebView。
+     *
+     * @return 标签不存在时返回 false。
+     */
+    fun closeInSession(sessionId: String, tabId: Long): Boolean {
+        if (sessionId.isEmpty() || sessionId == BrowserState.ownerSessionId) {
+            if (BrowserState.tabs.none { it.id == tabId }) return false
+            close(tabId)
+            persistTabs(immediate = true)
+            return true
+        }
+        val tab = BrowserState.removeParkedTab(sessionId, tabId) ?: return false
+        BrowserState.setSilent(tabId, false)
+        destroyTab(tab)
+        persistTabs(immediate = true)
+        return true
+    }
+
+    /** 当前记录的应用级 Context（浏览页从未打开、也未注入过时为 null）。 */
+    fun contextOrNull(): Context? = appContext
 
     /**
      * 销毁一份标签的 WebView：与 [close] 的销毁段是同一套动作。
@@ -1119,24 +1246,32 @@ internal object BrowserHolder {
     }
 
     /**
-     * 供长按菜单「下载」复用的下载入口：与页面触发的下载**同一条路径**（系统 DownloadManager），
+     * 供长按菜单「下载」复用的下载入口：与页面触发的下载**同一条路径**（自管下载引擎），
      * 且同样写入下载清单（此前只写 DownloadListener 路径，长按下载在清单里看不到）。
      *
      * @return 是否成功入队；失败只记日志，不打断界面。
      */
     internal fun downloadUrl(context: Context, url: String) {
         ensureContext(context)
-        val id = startDownload(context, url, null, null, null)
-        if (id != null) {
-            WebDownloadStore.add(id, URLUtil.guessFileName(url, null, null), url)
-        }
+        DownloadHub.startPublic(
+            context = context,
+            url = url,
+            name = URLUtil.guessFileName(url, null, null),
+            mime = null,
+            subDir = WebBrowserPrefs.downloadDir(context)
+        )
     }
 
     /** 重试失败下载：用原地址与原文件名重新入队，并写回清单。 */
     internal fun downloadAgain(context: Context, url: String, name: String) {
         ensureContext(context)
-        val id = startDownloadWithName(context, url, null, null, null, name) ?: return
-        WebDownloadStore.add(id, name, url)
+        DownloadHub.startPublic(
+            context = context,
+            url = url,
+            name = name,
+            mime = null,
+            subDir = WebBrowserPrefs.downloadDir(context)
+        )
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -1192,13 +1327,23 @@ internal object BrowserHolder {
                 // 第三方 cookie 同样放行：OAuth 登录常涉及跨站跳转，拦截会停留在「授权成功但无法跳回」
                 runCatching { setAcceptThirdPartyCookies(web, true) }
             }
-            // 下载交给系统 DownloadManager：落到公共下载目录，完成后由系统通知提供「打开」入口；
-            // 下载记录同时写入 web 管理页的下载清单（记录的是系统下载 id，删除走 DownloadManager.remove）
+            // 下载交给自管下载引擎：落到公共下载目录，记录写进 web 管理页的下载清单（支持暂停与恢复）
             web.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
-                val id = startDownload(context, url, userAgent, contentDisposition, mimeType)
-                if (id != null) {
-                    WebDownloadStore.add(id, URLUtil.guessFileName(url, contentDisposition, mimeType), url)
+                // 恢复标签引发的下载不算用户操作：忽略一次，避免重复下载
+                val restoredAt = restoredDownloadGuard.remove(url)
+                if (restoredAt != null && System.currentTimeMillis() - restoredAt < 20_000) {
+                    FileLog.log("browser", "忽略恢复标签触发的下载：" + browserHostOf(url))
+                    return@setDownloadListener
                 }
+                ensureContext(context)
+                DownloadHub.startPublic(
+                    context = context,
+                    url = url,
+                    name = URLUtil.guessFileName(url, contentDisposition, mimeType),
+                    mime = mimeType,
+                    subDir = WebBrowserPrefs.downloadDir(context),
+                    userAgent = userAgent
+                )
             }
             val frame = FrameLayout(context)
             frame.addView(web, FrameLayout.LayoutParams(MATCH, MATCH))
@@ -1373,63 +1518,6 @@ internal object BrowserHolder {
         }
     }
 
-    /**
-     * 网页下载：交给系统 DownloadManager 落到公共下载目录。
-     *
-     * 文件名取自 Content-Disposition，重名追加序号而不覆盖；完成通知由系统显示并可直接打开。
-     * 只接受 http/https：`blob:`、`data:` 等内联协议无法交给 DownloadManager，记日志后忽略。
-     *
-     * @return 系统下载 id；入队失败或协议被拒时返回 null（管理页的下载清单按 id 删除）。
-     */
-    private fun startDownload(
-        context: Context,
-        url: String,
-        userAgent: String?,
-        contentDisposition: String?,
-        mimeType: String?
-    ): Long? = startDownloadWithName(context, url, userAgent, contentDisposition, mimeType, null)
-
-    /** 下载入队的共用实现：[forcedName] 非空时用它作文件名（重试沿用原名），否则按地址推断。 */
-    private fun startDownloadWithName(
-        context: Context,
-        url: String,
-        userAgent: String?,
-        contentDisposition: String?,
-        mimeType: String?,
-        forcedName: String?
-    ): Long? {
-        if (!isHttpUrl(url)) {
-            FileLog.log("browser", "忽略无法下载的链接协议: " + (Uri.parse(url).scheme ?: "未知"))
-            return null
-        }
-        val downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-        val subdir = WebBrowserPrefs.downloadDir(context)
-        val targetDir = if (subdir.isEmpty()) downloads else File(downloads, subdir)
-        val guessed = URLUtil.guessFileName(url, contentDisposition, mimeType)
-        val name = uniqueDownloadName(targetDir, forcedName?.takeIf { it.isNotBlank() } ?: guessed)
-        val request = DownloadManager.Request(Uri.parse(url))
-            .setTitle(name)
-            .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            .setDestinationInExternalPublicDir(
-                Environment.DIRECTORY_DOWNLOADS,
-                if (subdir.isEmpty()) name else subdir + "/" + name
-            )
-            .setAllowedOverMetered(true)
-            .setAllowedOverRoaming(true)
-        mimeType?.takeIf { it.isNotBlank() }?.let { request.setMimeType(it) }
-        userAgent?.takeIf { it.isNotBlank() }?.let { request.addRequestHeader("User-Agent", it) }
-        val id = runCatching {
-            val manager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            manager.enqueue(request)
-        }.getOrElse {
-            // 权限或系统服务异常时不打断浏览页，只留一行日志
-            FileLog.log("browser", "下载失败：" + browserHostOf(url) + "：" + (it.message ?: it.javaClass.simpleName))
-            return null
-        }
-        FileLog.log("browser", "下载已加入队列：" + name + " 来源 " + browserHostOf(url))
-        return id
-    }
-
     // ── 长按菜单 ──
 
     /**
@@ -1502,6 +1590,8 @@ internal object BrowserHolder {
         // 无法获取标题时浏览页会回退显示域名（见 BrowserTab.label），此处不填入占位文字
         val title = view.title
         if (!title.isNullOrBlank()) tab.title = title
+        // 地址变化后更新跨进程恢复用的清单（延迟合并，不阻塞页面回调）
+        persistTabs()
     }
 
     /**

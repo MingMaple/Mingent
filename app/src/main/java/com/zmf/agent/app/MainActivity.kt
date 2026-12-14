@@ -109,6 +109,12 @@ class MainActivity : ComponentActivity() {
         }
         // 工具跨层服务：产物登记、通知、上下文读数与生图；其余端口由界面绑定后补装
         runCatching { com.zmf.agent.app.graph.AppGraph.installTools(this) }
+        // 退出清数据：开关打开时启动任务移除监听（划掉最近任务时触发清理）
+        if (runCatching { com.zmf.agent.feature.chat.WebBrowserPrefs.clearOnExit(this) }.getOrDefault(false)) {
+            runCatching { com.zmf.agent.feature.chat.WebExitGuardService.sync(this, true) }
+        }
+        // 下载完成提示：浏览器下载与助手下载共用同一回调
+        runCatching { com.zmf.agent.feature.chat.registerDownloadNotice() }
         runCatching { ScheduleRunner.installBridge(this) }
         // 重排只读写任务表与闹钟，不参与首帧；放到后台执行，避免拖慢冷启动。
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
@@ -242,6 +248,18 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         runCatching { com.zmf.agent.core.log.FileLog.flush(300L) }
+    }
+
+    /**
+     * 退出时清除数据：Activity 真正结束（返回退出、非旋转重建）时兜底执行一次；
+     * 关闭全部网页标签与从最近任务划掉由 [com.zmf.agent.feature.chat.WebExitGuardService]
+     * 与 `BrowserHolder.close` 触发。切到后台再回来不清。
+     */
+    override fun onDestroy() {
+        if (isFinishing && !isChangingConfigurations) {
+            runCatching { com.zmf.agent.feature.chat.WebExitCleanup.clearIfEnabled(applicationContext) }
+        }
+        super.onDestroy()
     }
 
     /**

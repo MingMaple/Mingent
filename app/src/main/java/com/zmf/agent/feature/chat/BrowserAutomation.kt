@@ -11,6 +11,7 @@ import com.zmf.agent.capability.port.WebTabInfo
 import com.zmf.agent.core.log.FileLog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -19,6 +20,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
@@ -49,7 +51,7 @@ internal object BrowserAutomation : WebControl {
 
     private val UNAVAILABLE = DomResult.Failure(
         "E_BROWSER_UNAVAILABLE",
-        "网页控制尚未就绪：请在会话里打开一次网页后再试，或稍后重试"
+        "网页控制尚未就绪：应用上下文还没有初始化，请稍后重试"
     )
 
     private val ABORTED = DomResult.Failure("E_USER_ABORTED", "用户手动终止了此次页面操作")
@@ -111,6 +113,15 @@ internal object BrowserAutomation : WebControl {
         refs.decrementAndGet().coerceAtLeast(0)
     }
 
+    /**
+     * 端口是否可用：浏览页装配过、或本进程已有任何标签（含跨进程恢复回来的）、
+     * 或已注入过应用 Context（数据工具与静默建标签都会注入）即视为可用。
+     *
+     * 不再要求用户先打开一次浏览页：助手在冷启动后也应能静默建标签与转前台。
+     */
+    private fun ready(): Boolean =
+        installed || BrowserState.allTabs().isNotEmpty() || BrowserHolder.contextOrNull() != null
+
     /** 本轮收尾：解除全部租赁并收起提示条，供发送侧在回合结束时调用。 */
     fun release() {
         if (leased.isEmpty()) return
@@ -145,20 +156,28 @@ internal object BrowserAutomation : WebControl {
         if (scheme != "http" && scheme != "https") {
             return DomResult.Failure("E_SCHEME_REJECTED", "只允许打开 http 或 https 地址：" + target)
         }
-        if (!installed) return UNAVAILABLE
         // 静默态的建侧依赖：工具侧把应用 Context 递进来（浏览页可能从未装配）
-        appContext?.let { BrowserHolder.ensureContext(it) }
+        appContext?.let {
+            BrowserHolder.ensureContext(it)
+            installed = true
+        }
+        if (!ready()) return UNAVAILABLE
         val silent = sessionId.isNotEmpty() && sessionId != BrowserState.ownerSessionId
-        val tab: BrowserTab?
-        if (newTab) {
-            // 契约决定（调研汇总 §3.1）：建标签不再要求浏览页在前台。
-            // 非显示会话写进它自己的挂起表且不激活显示；显示会话的静默占用同样不跳页
-            tab = BrowserHolder.openInSession(sessionId, target, byAgent = true, activate = !silent)
-        } else {
-            // 站内导航只落在该会话自己的活动标签上
-            tab = BrowserState.activeFor(sessionId)
-            if (tab == null || tab.manage) return NO_SESSION_PAGE
-            runCatching { tab.web.loadUrl(target) }
+        // 标签的新建与 WebView 的加载必须发生在主线程：工具在 IO 线程执行，
+        // 直接在 IO 线程 new WebView 会因没有 Looper 失败
+        val tab: BrowserTab? = withContext(Dispatchers.Main) {
+            if (newTab) {
+                // 契约决定（调研汇总 §3.1）：建标签不再要求浏览页在前台。
+                // 非显示会话写进它自己的挂起表且不激活显示；显示会话的静默占用同样不跳页
+                BrowserHolder.openInSession(sessionId, target, byAgent = true, activate = !silent)
+            } else {
+                // 站内导航只落在该会话自己的活动标签上
+                val active = BrowserState.activeFor(sessionId)
+                if (active == null || active.manage) null else {
+                    runCatching { active.web.loadUrl(target) }
+                    active
+                }
+            }
         }
         val resolved = tab ?: return if (newTab) {
             DomResult.Failure("E_BROWSER_NO_CONTEXT", "无法创建页面：应用上下文尚未就绪，请稍后重试")
@@ -183,7 +202,7 @@ internal object BrowserAutomation : WebControl {
     }
 
     override suspend fun act(sessionId: String, tabId: String?, action: DomAction): DomResult {
-        if (!installed) return UNAVAILABLE
+        if (!ready()) return UNAVAILABLE
         val tab = resolveTab(sessionId, tabId) ?: return NO_SESSION_PAGE
         val state = stateOf(tab.id.toString())
         // 入队时记录世代号：排队期间若被终止，获得锁后直接丢弃
@@ -202,7 +221,7 @@ internal object BrowserAutomation : WebControl {
     }
 
     override suspend fun present(sessionId: String, tabId: String?, foreground: Boolean): DomResult {
-        if (!installed) return UNAVAILABLE
+        if (!ready()) return UNAVAILABLE
         val tab = resolveTab(sessionId, tabId) ?: return NO_SESSION_PAGE
         BrowserState.setSilent(tab.id, !foreground)
         if (foreground) {

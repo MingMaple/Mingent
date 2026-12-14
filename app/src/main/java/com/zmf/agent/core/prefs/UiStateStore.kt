@@ -88,6 +88,11 @@ object UiStateStore {
         prefs(context).edit().remove(KEY_PREFIX + sessionId).apply()
     }
 
+    /** 清空全部会话的界面格局（退出时清除数据用；下次启动不再恢复任何页面）。 */
+    fun clearAll(context: Context) {
+        prefs(context).edit().clear().apply()
+    }
+
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 }

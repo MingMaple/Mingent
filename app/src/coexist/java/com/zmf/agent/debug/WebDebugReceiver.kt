@@ -4,9 +4,15 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import com.zmf.agent.capability.tools.ToolContext
+import com.zmf.agent.capability.tools.plugin.ToolPlugins
+import com.zmf.agent.core.model.PermissionLevel
 import com.zmf.agent.feature.chat.BrowserAutomation
 import com.zmf.agent.feature.chat.BrowserHolder
 import com.zmf.agent.feature.chat.BrowserState
+import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
+import java.io.File
 
 /**
  * Web 租赁态的**调试触发面**（只在 coexist 变体里编译与声明）。
@@ -30,7 +36,9 @@ import com.zmf.agent.feature.chat.BrowserState
  *
  * 各 op：`open`（开新 web 标签并回执 tab id）、`lease`（建立只读租赁，等同助手 act），
  * `release`（解除全部租赁）、`silent`（转静默，标签撤出标签条）、`present`（静默转前台，
- * 同一 WebView 实例挂回标签条）。tab id 经 `adb logcat -s MingentWebDbg` 读取。
+ * 同一 WebView 实例挂回标签条）、`tool`（按工具名与 JSON 参数直接调用一次已装配的内置工具，
+ * 验证助手侧工具链路；如 `--es tool browser_settings --es args '{"action":"get"}'`）。
+ * tab id 与工具结果经 `adb logcat -s MingentWebDbg` 读取。
  *
  * 安全边界与 [SessionInventoryReceiver] 同构（四点）：
  * 1. 正式包没有这个类，也没有这条组件声明（`src/coexist/` 只并入 coexist 变体）；
@@ -85,6 +93,36 @@ class WebDebugReceiver : BroadcastReceiver() {
                     BrowserState.activate(it)
                 }
                 Log.i(TAG, "present tab=" + tab)
+            }
+            "tool" -> {
+                val toolName = intent.getStringExtra("tool").orEmpty()
+                // 参数优先取 Base64 形式（args64）：adb shell 的引号规则会吞掉 JSON 里的引号与花括号
+                val encoded = intent.getStringExtra("args64")
+                val decoded = encoded?.let {
+                    runCatching { String(android.util.Base64.decode(it, android.util.Base64.DEFAULT)) }.getOrNull()
+                }
+                val rawArgs = (decoded ?: intent.getStringExtra("args").orEmpty()).ifBlank { "{}" }
+                val tool = ToolPlugins.tools().firstOrNull { it.name == toolName }
+                if (tool == null) {
+                    Log.w(TAG, "tool 不存在或未装配：" + toolName)
+                    return
+                }
+                val args = runCatching { JSONObject(rawArgs) }.getOrElse {
+                    Log.w(TAG, "tool 参数不是合法 JSON：" + rawArgs)
+                    return
+                }
+                val appContext = context.applicationContext
+                // 工具里会切回主线程（Cookie 读写、标签导航）：不能在主线程上 runBlocking 等它，改到后台线程执行
+                Thread {
+                    val ctx = ToolContext(
+                        context = appContext,
+                        permission = PermissionLevel.FULL,
+                        workspaceRoot = File(appContext.filesDir, "workspace"),
+                        sessionId = BrowserState.ownerSessionId
+                    )
+                    val result = runBlocking { tool.invoke(args, ctx) }
+                    Log.i(TAG, "tool=" + toolName + " ok=" + result.ok + " text=" + result.text.take(3000))
+                }.start()
             }
             else -> Log.w(TAG, "未知 op：" + op)
         }

@@ -1,6 +1,5 @@
 package com.zmf.agent.feature.chat
 
-import android.app.DownloadManager
 import android.content.Context
 import android.content.SharedPreferences
 import android.webkit.CookieManager
@@ -8,25 +7,15 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * web 管理页的两张自记清单：下载与浏览记录。
+ * web 管理页的自记清单：浏览记录、Cookie 站点、书签、自定义引擎与标签恢复。
  *
- * 下载记录存系统 `DownloadManager` 的请求 id：删除走 `DownloadManager.remove(id)` 并删表项；
- * 浏览记录按会话分键，写入点在页面完成回调（`BrowserHolder` 的 `onPageFinished`）。
- * 两张表都以 JSON 文本落 SharedPreferences：条目少、无查询需求，引入数据库得不偿失。
- *
- * 编解码拆成 [HistoryCodec] 与 [DownloadCodec]：纯 JSON 逻辑，单元测试直接覆盖。
+ * 下载记录已迁到 `core/store/DownloadRecords.kt`（与助手下载共用）；这里只留浏览器数据与偏好。
+ * 各表都以 JSON 文本落 SharedPreferences：条目少、无查询需求，引入数据库得不偿失。
+ * 编解码拆成 [HistoryCodec]、[BookmarkCodec]、[CustomEngineCodec] 与 [WebTabCodec]：纯 JSON 逻辑，单元测试直接覆盖。
  */
 
 /** 一条浏览记录：地址、标题、访问时刻（epoch 毫秒）。 */
 internal data class WebHistoryEntry(val url: String, val title: String, val time: Long)
-
-/** 一条下载记录：系统下载 id、文件名、来源地址、入队时刻（epoch 毫秒）。 */
-internal data class WebDownloadEntry(
-    val id: Long,
-    val name: String,
-    val url: String,
-    val time: Long
-)
 
 /** 浏览记录的 JSON 编解码。 */
 internal object HistoryCodec {
@@ -52,36 +41,6 @@ internal object HistoryCodec {
                 val url = obj.optString("url")
                 if (url.isBlank()) return@mapNotNull null
                 WebHistoryEntry(url, obj.optString("title"), obj.optLong("time"))
-            }
-        }.getOrDefault(emptyList())
-    }
-}
-
-/** 下载记录的 JSON 编解码。 */
-internal object DownloadCodec {
-    fun encode(entries: List<WebDownloadEntry>): String {
-        val array = JSONArray()
-        entries.forEach {
-            array.put(
-                JSONObject()
-                    .put("id", it.id)
-                    .put("name", it.name)
-                    .put("url", it.url)
-                    .put("time", it.time)
-            )
-        }
-        return array.toString()
-    }
-
-    fun decode(raw: String?): List<WebDownloadEntry> {
-        if (raw.isNullOrBlank()) return emptyList()
-        return runCatching {
-            val array = JSONArray(raw)
-            (0 until array.length()).mapNotNull { i ->
-                val obj = array.optJSONObject(i) ?: return@mapNotNull null
-                val id = obj.optLong("id")
-                if (id <= 0L) return@mapNotNull null
-                WebDownloadEntry(id, obj.optString("name"), obj.optString("url"), obj.optLong("time"))
             }
         }.getOrDefault(emptyList())
     }
@@ -144,100 +103,12 @@ internal object WebHistoryStore {
         prefs(context).edit().remove(sessionId).apply()
     }
 
+    /** 清空全部会话的记录（退出时清除数据用）。 */
+    fun clearAll(context: Context) {
+        prefs(context).edit().clear().apply()
+    }
+
     /** 应用级 Context：由 [attach] 在拿到 Context 的调用点注入；未注入前写入静默丢弃。 */
-    @Volatile
-    private var appContext: Context? = null
-
-    fun attach(context: Context) {
-        appContext = context.applicationContext
-    }
-}
-
-/** 下载记录的落盘持有者：全局一张表（系统 DownloadManager 不分会话），新记录插在最前。 */
-internal object WebDownloadStore {
-    private const val PREFS_NAME = "web_downloads"
-
-    private fun prefs(context: Context): SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-
-    fun entries(context: Context): List<WebDownloadEntry> =
-        DownloadCodec.decode(prefs(context).getString("list", null))
-
-    fun add(id: Long, name: String, url: String) {
-        val context = appContext ?: return
-        val prefs = prefs(context)
-        val next = listOf(WebDownloadEntry(id, name, url, System.currentTimeMillis())) +
-            DownloadCodec.decode(prefs.getString("list", null))
-        prefs.edit().putString("list", DownloadCodec.encode(next)).apply()
-    }
-
-    /** 删除一条：同时移除系统下载与表项；系统侧删除失败只删表项，避免列表留下删不掉的行。 */
-    fun remove(context: Context, entry: WebDownloadEntry) {
-        val removed: Result<Int> = runCatching {
-            val manager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            manager.remove(entry.id)
-        }
-        removed.onFailure {
-            android.util.Log.w("browser", "系统下载删除失败 id=" + entry.id)
-        }
-        val prefs = prefs(context)
-        val next = DownloadCodec.decode(prefs.getString("list", null))
-            .filterNot { it.id == entry.id }
-        prefs.edit().putString("list", DownloadCodec.encode(next)).apply()
-    }
-
-    /** 只删清单记录，不动系统下载任务与已下载的文件（可撤销）。 */
-    fun removeRecord(context: Context, entries: List<WebDownloadEntry>) {
-        if (entries.isEmpty()) return
-        val ids = entries.map { it.id }.toSet()
-        val prefs = prefs(context)
-        val next = DownloadCodec.decode(prefs.getString("list", null)).filterNot { it.id in ids }
-        prefs.edit().putString("list", DownloadCodec.encode(next)).apply()
-    }
-
-    /** 撤销删除记录：按入队时刻倒序写回。 */
-    fun restoreRecords(context: Context, entries: List<WebDownloadEntry>) {
-        if (entries.isEmpty()) return
-        val prefs = prefs(context)
-        val current = DownloadCodec.decode(prefs.getString("list", null))
-        val merged = (current + entries)
-            .distinctBy { it.id }
-            .sortedByDescending { it.time }
-        prefs.edit().putString("list", DownloadCodec.encode(merged)).apply()
-    }
-
-    /** 取消系统下载任务并删记录（进行中的确认取消用，不可撤销）。 */
-    fun cancelAndRemove(context: Context, entries: List<WebDownloadEntry>) {
-        if (entries.isEmpty()) return
-        val manager = runCatching {
-            context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-        }.getOrNull()
-        entries.forEach { entry ->
-            runCatching { manager?.remove(entry.id) }
-                .onFailure { android.util.Log.w("browser", "系统下载取消失败 id=" + entry.id) }
-        }
-        removeRecord(context, entries)
-    }
-
-    /** 清空下载记录：进行中的任务先取消，记录全部移除；已下载到设备上的文件不动。 */
-    fun clearRecords(context: Context, entries: List<WebDownloadEntry>) {
-        val manager = runCatching {
-            context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-        }.getOrNull()
-        entries.forEach { entry ->
-            runCatching { manager?.remove(entry.id) }
-        }
-        prefs(context).edit().remove("list").apply()
-    }
-
-    /** 清空：全部记录连同系统下载项一起移除。 */
-    fun clear(context: Context) {
-        val prefs = prefs(context)
-        DownloadCodec.decode(prefs.getString("list", null)).forEach { remove(context, it) }
-        prefs.edit().remove("list").apply()
-    }
-
-    /** 应用级 Context：由 [attach] 注入，语义与 [WebHistoryStore.attach] 相同。 */
     @Volatile
     private var appContext: Context? = null
 
@@ -310,72 +181,6 @@ internal fun expireCookie(host: String, name: String) {
 /** 站点当前可见 Cookie 的条数（入口摘要与站点行的计数都用这一口径）。 */
 internal fun cookieCountOf(host: String): Int = cookiePairsOf(host).size
 
-/** 下载任务的状态快照：界面只读这一份，不直接碰系统列。 */
-internal data class WebDownloadStatus(
-    /** [DownloadManager.COLUMN_STATUS] 的值；null 表示系统里已没有这个任务。 */
-    val status: Int?,
-    val done: Long,
-    val total: Long,
-    val reason: Int
-) {
-    val isRunning: Boolean get() = status == DownloadManager.STATUS_RUNNING || status == DownloadManager.STATUS_PENDING || status == DownloadManager.STATUS_PAUSED
-    val isDone: Boolean get() = status == DownloadManager.STATUS_SUCCESSFUL
-    val isFailed: Boolean get() = status == DownloadManager.STATUS_FAILED
-}
-
-/** 查询系统下载任务的状态；任务已不在系统里返回 null。 */
-internal fun queryDownloadStatus(context: Context, id: Long): WebDownloadStatus? {
-    val manager = runCatching {
-        context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-    }.getOrNull() ?: return null
-    return runCatching {
-        manager.query(DownloadManager.Query().setFilterById(id))?.use { cursor ->
-            if (!cursor.moveToFirst()) return@use null
-            WebDownloadStatus(
-                status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)),
-                done = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)),
-                total = cursor.getLong(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)),
-                reason = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON))
-            )
-        }
-    }.getOrNull()
-}
-
-/** 已完成下载的打开入口；返回是否成功发起。 */
-internal fun openDownloadedFile(context: Context, id: Long): Boolean {
-    val manager = runCatching {
-        context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-    }.getOrNull() ?: return false
-    val uri = runCatching { manager.getUriForDownloadedFile(id) }.getOrNull() ?: return false
-    val mime = runCatching {
-        manager.getMimeTypeForDownloadedFile(id)
-    }.getOrNull()
-    val intent = android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
-        setDataAndType(uri, mime ?: "*/*")
-        addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-    return runCatching { context.startActivity(intent); true }.getOrDefault(false)
-}
-
-/** 分享已完成的下载文件（文件副本由系统下载提供者授权）。 */
-internal fun shareDownloadedFile(context: Context, entry: WebDownloadEntry): Boolean {
-    val manager = runCatching {
-        context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-    }.getOrNull() ?: return false
-    val uri = runCatching { manager.getUriForDownloadedFile(entry.id) }.getOrNull() ?: return false
-    val mime = runCatching { manager.getMimeTypeForDownloadedFile(entry.id) }.getOrNull() ?: "*/*"
-    val intent = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
-        type = mime
-        putExtra(android.content.Intent.EXTRA_STREAM, uri)
-        putExtra(android.content.Intent.EXTRA_SUBJECT, entry.name)
-        addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
-    }
-    val chooser = android.content.Intent.createChooser(intent, "分享文件").apply {
-        addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-    }
-    return runCatching { context.startActivity(chooser); true }.getOrDefault(false)
-}
-
 /** 一条书签：地址、标题与加入时刻（epoch 毫秒）。 */
 internal data class WebBookmarkEntry(val url: String, val title: String, val time: Long)
 
@@ -432,6 +237,18 @@ internal object WebBookmarkStore {
     fun contains(context: Context, url: String): Boolean =
         entries(context).any { it.url == url }
 
+    /** 重命名书签标题（按地址定位，加入时刻不变）；找不到返回 null。空标题写空串，界面回落域名。 */
+    fun rename(context: Context, url: String, title: String): WebBookmarkEntry? {
+        val prefs = prefs(context)
+        val current = BookmarkCodec.decode(prefs.getString("list", null))
+        val hit = current.firstOrNull { it.url == url } ?: return null
+        val updated = hit.copy(title = title.trim())
+        prefs.edit()
+            .putString("list", BookmarkCodec.encode(current.map { if (it.url == url) updated else it }))
+            .apply()
+        return updated
+    }
+
     /** 删除一条并返回它，供调用方在提示条里撤销写回。 */
     fun remove(context: Context, url: String): WebBookmarkEntry? {
         val prefs = prefs(context)
@@ -462,12 +279,14 @@ internal object WebBookmarkStore {
     }
 }
 
-/** 浏览器级偏好：电脑模式与下载目录（新标签页 → 浏览器设置里改）。 */
+/** 浏览器级偏好：电脑模式、下载目录、搜索引擎与退出清数据（新标签页 → 浏览器设置里改）。 */
 internal object WebBrowserPrefs {
     private const val PREFS_NAME = "web_browser_prefs"
     private const val KEY_DESKTOP = "desktop_mode"
     private const val KEY_DOWNLOAD_DIR = "download_subdir"
     private const val KEY_SEARCH_ENGINE = "search_engine"
+    private const val KEY_CUSTOM_ENGINES = "custom_engines"
+    private const val KEY_CLEAR_ON_EXIT = "clear_on_exit"
 
     /** 下载目录可选的两档：公共「下载」根，或其中的「Mingent」子目录。 */
     const val DOWNLOAD_DIR_ROOT = ""
@@ -493,11 +312,120 @@ internal object WebBrowserPrefs {
         prefs(context).edit().putString(KEY_DOWNLOAD_DIR, dir).apply()
     }
 
-    /** 当前搜索引擎（未知/未设回落到默认 百度）。 */
+    /** 当前搜索引擎（未知/未设回落到默认 百度；含自定义引擎）。 */
     fun searchEngine(context: Context): WebSearchEngine =
-        WebSearchEngines.byId(prefs(context).getString(KEY_SEARCH_ENGINE, null))
+        WebSearchEngines.byId(context, prefs(context).getString(KEY_SEARCH_ENGINE, null))
 
     fun setSearchEngine(context: Context, id: String) {
         prefs(context).edit().putString(KEY_SEARCH_ENGINE, id).apply()
+    }
+
+    /** 自定义搜索引擎表（按添加顺序）；读写都经 [WebSearchEngines.bump] 通知界面重读。 */
+    fun customEngines(context: Context): List<WebSearchEngine> =
+        CustomEngineCodec.decode(prefs(context).getString(KEY_CUSTOM_ENGINES, null))
+
+    fun setCustomEngines(context: Context, engines: List<WebSearchEngine>) {
+        prefs(context).edit().putString(KEY_CUSTOM_ENGINES, CustomEngineCodec.encode(engines)).apply()
+        // 若当前选中的引擎已被删除，回落到默认引擎，避免搜索框停在失效项上
+        val selected = prefs(context).getString(KEY_SEARCH_ENGINE, null)
+        val valid = engines.any { it.id == selected } || WebSearchEngines.builtins.any { it.id == selected }
+        if (!valid) prefs(context).edit().putString(KEY_SEARCH_ENGINE, WebSearchEngines.builtins.first().id).apply()
+        WebSearchEngines.bump()
+    }
+
+    /** 关闭全部网页标签 / 从最近任务划掉应用（退出）时是否清除 Cookie、网页存储、浏览记录与下载记录。 */
+    fun clearOnExit(context: Context): Boolean =
+        prefs(context).getBoolean(KEY_CLEAR_ON_EXIT, false)
+
+    fun setClearOnExit(context: Context, on: Boolean) {
+        prefs(context).edit().putBoolean(KEY_CLEAR_ON_EXIT, on).apply()
+    }
+}
+
+/**
+ * 标签恢复表的纯 JSON 编解码：会话 id → 地址清单与活动项下标。
+ *
+ * 只记可见的普通网页标签（管理页、无痕、静默占用不记）；旧地址不是 http/https 的丢弃。
+ */
+internal object WebTabCodec {
+    data class Saved(val urls: List<String>, val active: Int)
+
+    fun encode(table: Map<String, Saved>): String {
+        val root = JSONObject()
+        table.forEach { (sessionId, saved) ->
+            if (sessionId.isBlank() || saved.urls.isEmpty()) return@forEach
+            root.put(
+                sessionId,
+                JSONObject()
+                    .put("urls", JSONArray(saved.urls))
+                    .put("active", saved.active)
+            )
+        }
+        return root.toString()
+    }
+
+    fun decode(raw: String?): Map<String, Saved> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        return runCatching {
+            val root = JSONObject(raw)
+            val out = mutableMapOf<String, Saved>()
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val sessionId = keys.next()
+                val obj = root.optJSONObject(sessionId) ?: continue
+                val array = obj.optJSONArray("urls") ?: continue
+                val urls = (0 until array.length()).mapNotNull { i ->
+                    array.optString(i).takeIf { it.startsWith("http://") || it.startsWith("https://") }
+                }
+                if (urls.isEmpty()) continue
+                out[sessionId] = Saved(urls, obj.optInt("active", 0).coerceIn(0, urls.lastIndex))
+            }
+            out
+        }.getOrDefault(emptyMap())
+    }
+}
+
+/** 标签恢复表的落盘持有者：按会话 id 分条存，跨进程启动后恢复。 */
+internal object WebTabStore {
+    private const val PREFS_NAME = "web_tabs"
+
+    private fun prefs(context: Context): SharedPreferences =
+        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun load(context: Context, sessionId: String): WebTabCodec.Saved? {
+        if (sessionId.isBlank()) return null
+        return WebTabCodec.decode(prefs(context).getString(sessionId, null))[sessionId]
+    }
+
+    fun save(context: Context, sessionId: String, saved: WebTabCodec.Saved) {
+        if (sessionId.isBlank()) return
+        if (saved.urls.isEmpty()) {
+            prefs(context).edit().remove(sessionId).apply()
+            return
+        }
+        prefs(context).edit().putString(sessionId, WebTabCodec.encode(mapOf(sessionId to saved))).apply()
+    }
+
+    fun remove(context: Context, sessionId: String) {
+        if (sessionId.isBlank()) return
+        prefs(context).edit().remove(sessionId).apply()
+    }
+
+    /** 全表读取（调试与测试用）。 */
+    fun all(context: Context): Map<String, WebTabCodec.Saved> =
+        prefs(context).all.mapNotNull { (key, value) ->
+            val saved = WebTabCodec.decode(value as? String ?: return@mapNotNull null)[key]
+            saved?.let { key to it }
+        }.toMap()
+
+    /** 全表替换：清掉已不存在的会话，再写入当前快照（会话退出或标签清空时自然收缩）。 */
+    fun replaceAll(context: Context, table: Map<String, WebTabCodec.Saved>) {
+        val edit = prefs(context).edit().clear()
+        table.forEach { (sessionId, saved) ->
+            if (sessionId.isNotBlank() && saved.urls.isNotEmpty()) {
+                edit.putString(sessionId, WebTabCodec.encode(mapOf(sessionId to saved)))
+            }
+        }
+        edit.apply()
     }
 }
