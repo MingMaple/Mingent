@@ -146,7 +146,7 @@ class BackupController(private val appContext: Context) {
                     val failed = report.failed.size
                     backupNotice = buildString {
                         append("导入成功：").append(summary)
-                        // 三类可选项不一定在包里：勾了才有，且终端可能是「脚本」而非「已装环境」。
+                        // 三类可选项不一定在包里：勾了才有，且终端可能是「脚本」而不是「已装环境」。
                         // 只看 report.restored：导入按包内 sections 走，与当前勾选状态无关，
                         // 读配置会把这次没导入的项也算进来；未勾选时什么都不追加。
                         // 三项按实际恢复到的追加，与前面的数量项并列：勾了几项就报几项。

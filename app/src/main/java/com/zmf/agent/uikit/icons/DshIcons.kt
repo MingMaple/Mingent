@@ -113,7 +113,7 @@ val PlanIcon: ImageVector = dshIcon().apply {
 /**
  * 工作区分组用的文件夹：圆角外框与顶部小盖（左半段为平顶，经一道斜边落至右半段顶部），纯描边。
  *
- * 线宽取 1.4 而非 1：该图标与 14sp 半粗工作区名并排，线宽更细会弱于文字，
+ * 线宽取 1.4 而不是 1：该图标与 14sp 半粗工作区名并排，线宽更细会弱于文字，
  * 无法体现分组层级。viewBox 仍为 16×16，使用同一套 builder，颜色仍交由调用方 tint。
  */
 val FolderIcon: ImageVector = dshIcon().apply {
@@ -127,7 +127,7 @@ val FolderIcon: ImageVector = dshIcon().apply {
 /**
  * 关闭：两条交叉的斜线，16 网格。
  *
- * 线宽取 1.3 而非 1：这枚图标在浮层标题行以 14dp 呈现，按 16 网格等比缩到 0.875 倍后
+ * 线宽取 1.3 而不是 1：这枚图标在浮层标题行以 14dp 呈现，按 16 网格等比缩到 0.875 倍后
  * 1 的线宽只剩约 0.88dp，在浅底上偏细；1.3 缩后仍接近 1.1dp，与相邻 12sp 标题的分量相当。
  */
 val CloseIcon: ImageVector = dshIcon().apply {
@@ -248,7 +248,7 @@ object DshIcons {
                 "C5.2 6.1 6.1 5.2 7.2 5.2Z",
             width = ICON_STROKE
         )
-        // 核心方块取 5.2 单位：过小在 18dp 下会合并为一点，形似摄像头而非芯片
+        // 核心方块取 5.2 单位：过小在 18dp 下会合并为一点，形似摄像头而不是芯片
         strokePath("M9.4 9.4H14.6V14.6H9.4Z", width = ICON_STROKE)
         strokePath("M12 3.4V5.2", width = ICON_STROKE)
         strokePath("M12 18.8V20.6", width = ICON_STROKE)
@@ -476,5 +476,43 @@ object DshIcons {
         strokePath("M5.2 12a0.9 0.9 0 1 1-1.8 0a0.9 0.9 0 0 1 1.8 0", width = ICON_STROKE)
         strokePath("M12.9 12a0.9 0.9 0 1 1-1.8 0a0.9 0.9 0 0 1 1.8 0", width = ICON_STROKE)
         strokePath("M20.6 12a0.9 0.9 0 1 1-1.8 0a0.9 0.9 0 0 1 1.8 0", width = ICON_STROKE)
+    }.build()
+
+    // ── 工具卡与提问条目的图标：24 网格、1.8 线宽，仅描边，颜色交由调用方 tint。
+
+    /** 提问：圆圈内一个问号，与 DSH 提问条目的图标同义。 */
+    val Question: ImageVector = saltIcon24().apply {
+        strokePath(
+            "M12 3.4C16.75 3.4 20.6 7.25 20.6 12C20.6 16.75 16.75 20.6 12 20.6" +
+                "C7.25 20.6 3.4 16.75 3.4 12C3.4 7.25 7.25 3.4 12 3.4Z",
+            width = ICON_STROKE
+        )
+        strokePath(
+            "M9.2 9.4C9.2 7.9 10.3 6.9 12 6.9C13.6 6.9 14.8 7.9 14.8 9.4" +
+                "C14.8 10.5 14.1 11.2 13.2 11.8C12.4 12.3 12 12.8 12 13.7",
+            width = ICON_STROKE
+        )
+        fillPath(
+            "M12 15.9C12.55 15.9 13 16.35 13 16.9C13 17.45 12.55 17.9 12 17.9" +
+                "C11.45 17.9 11 17.45 11 16.9C11 16.35 11.45 15.9 12 15.9Z"
+        )
+    }.build()
+
+    /** 编辑：一支斜放的铅笔，表示写入或修改文件。 */
+    val Edit: ImageVector = saltIcon24().apply {
+        strokePath(
+            "M4.4 19.6L5.4 15.6L16.2 4.8C16.8 4.2 17.8 4.2 18.4 4.8L19.2 5.6" +
+                "C19.8 6.2 19.8 7.2 19.2 7.8L8.4 18.6L4.4 19.6Z",
+            width = ICON_STROKE
+        )
+        strokePath("M14.5 6.5L17.5 9.5", width = ICON_STROKE)
+    }.build()
+
+    /** 星芒：四角星，用于未归类的通用工具。 */
+    val Sparkle: ImageVector = saltIcon24().apply {
+        strokePath(
+            "M12 3.2L13.8 9.4L20 11.2L13.8 13L12 19.2L10.2 13L4 11.2L10.2 9.4Z",
+            width = ICON_STROKE
+        )
     }.build()
 }

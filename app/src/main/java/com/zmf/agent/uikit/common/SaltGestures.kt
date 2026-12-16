@@ -40,7 +40,7 @@ fun Modifier.saltLongPress(onLongPress: (Offset) -> Unit): Modifier {
                     } else if (abs(change.position.x - origin.x) > slop ||
                         abs(change.position.y - origin.y) > slop
                     ) {
-                        // 按位移而非直线距离判定：横向或纵向任一方向滑出均视为非长按，
+                        // 按位移而不是直线距离判定：横向或纵向任一方向滑出均视为非长按，
                         // 否则惯性停止时的手指微移会被误判为静止按住
                         held = false
                     }

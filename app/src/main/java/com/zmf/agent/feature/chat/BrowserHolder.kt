@@ -9,7 +9,6 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
@@ -22,12 +21,15 @@ import android.webkit.URLUtil
 import com.zmf.agent.infra.download.DownloadHub
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
+import com.zmf.agent.capability.subagent.SubAgentRegistry
 import androidx.webkit.ProfileStore
+import androidx.webkit.Profile
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import androidx.compose.runtime.getValue
@@ -68,12 +70,25 @@ internal class BrowserTab(
     val originUrl: String,
     /** web 管理标签页：正文是管理界面，不是网页；地址栏、刷新与转发对它没有意义。 */
     val manage: Boolean = false,
-    /** 无痕标签：存储走独立命名 Profile（或补偿法），页面完成不写浏览记录。 */
+    /** 无痕标签：设备支持 MULTI_PROFILE 时走会话命名 Profile；不支持时回退默认 Profile，页面完成不写浏览记录。 */
     val incognito: Boolean = false,
     /** 由助手经 browser_open 创建：工具侧据此区分「用户打开的标签」与「助手自己开的标签」。 */
-    val agentCreated: Boolean = false
+    val agentCreated: Boolean = false,
+    /** 标签归属会话 id：主会话为主会话自身，子智能体为隐藏子会话 id；标签表与标签动作按它定位。 */
+    val sessionId: String = "",
+    /** 实际绑定的命名 Profile；未绑定（不支持或失败）为空串。 */
+    val profileName: String = "",
+    /** 标签所属的 Web 作用域：子智能体标签为所属主会话 id；Profile、Cookie、下载与电脑模式按它定位。 */
+    val scopeId: String = ""
 ) {
     var url by mutableStateOf("")
+    /**
+     * 最近一次主文档请求头里的 Cookie 名称，供页面完成后合并识别登录 Cookie。
+     *
+     * 由 `shouldInterceptRequest` 写入，页面完成时与 CookieManager 名称、脚本可读名称合并比较。
+     */
+    @Volatile
+    var mainRequestCookieNames: List<String> = emptyList()
     var title by mutableStateOf("")
     var loading by mutableStateOf(false)
     /** 加载进度（0–100）：界面只在 1..99 时画进度条。 */
@@ -103,7 +118,7 @@ internal class BrowserTab(
  * 但 8 个标签仍各自持有 JS 上下文、合成层与缓存，手机上 8 份已较多），
  * 超出上限时先关闭最旧且非当前的标签。
  *
- * 状态置于 object 而非 ViewModel：WebView 为进程级资源，与 ViewModel（随 Activity 销毁）具有两套
+ * 状态置于 object 而不是 ViewModel：WebView 为进程级资源，与 ViewModel（随 Activity 销毁）具有两套
  * 生命周期，最终会出现「标签仍在、页面已销毁」。此处状态全部由 WebView 自身的回调写入，UI 只读。
  *
  * **网页随会话切换**：每个会话拥有各自的一套标签。切走时将当前会话的标签「挂起」至 [BrowserState.parked]，
@@ -156,7 +171,15 @@ internal object BrowserState {
     /** 标签归属的会话 id。 */
     private var owner by mutableStateOf("")
 
-    private class Parked(val tabs: MutableList<BrowserTab>, var activeId: Long?)
+    private class Parked(
+        val tabs: MutableList<BrowserTab>,
+        var activeId: Long?,
+        var incognitoActive: Boolean = false
+    )
+
+    /** 当前显示会话的用户无痕选择态：打开时用户新建标签全部为无痕。 */
+    var incognitoActive by mutableStateOf(false)
+        private set
 
     /** 非当前会话的标签：会话 id → 那一套标签。只在切换会话时读写。 */
     private val parked = mutableMapOf<String, Parked>()
@@ -168,6 +191,22 @@ internal object BrowserState {
      */
     fun parkedEntryFor(sessionId: String): MutableList<BrowserTab> =
         parked.getOrPut(sessionId) { Parked(mutableListOf(), null) }.tabs
+
+    /** 指定会话的用户无痕选择态；未挂起的会话为关闭。 */
+    fun incognitoActiveFor(sessionId: String): Boolean {
+        if (sessionId.isBlank() || sessionId == owner) return incognitoActive
+        return parked[sessionId]?.incognitoActive ?: false
+    }
+
+    /** 设置指定会话的用户无痕选择态。 */
+    fun setIncognitoActive(sessionId: String, on: Boolean) {
+        if (sessionId.isBlank() || sessionId == owner) {
+            incognitoActive = on
+            return
+        }
+        val entry = parked.getOrPut(sessionId) { Parked(mutableListOf(), null) }
+        entry.incognitoActive = on
+    }
 
     /** 当前标签：activeId 对应的那份；id 失效（刚被关掉）时退回第一份。 */
     val active: BrowserTab? get() = tabs.firstOrNull { it.id == activeId } ?: tabs.firstOrNull()
@@ -207,6 +246,25 @@ internal object BrowserState {
         if (sessionId.isEmpty() || sessionId == owner) return tabs
         return parked[sessionId]?.tabs.orEmpty()
     }
+
+    /**
+     * 指定 Web 作用域下的全部标签：主会话与所属子智能体各标签表合并后的副本。
+     *
+     * 用于按作用域判断无痕标签存活、刷新电脑模式 UA 等共享状态；标签表的键与标签归属仍保持原始会话 id。
+     */
+    fun tabsInScope(sessionId: String): List<BrowserTab> {
+        val scope = webScopeOf(sessionId)
+        val out = mutableListOf<BrowserTab>()
+        if (owner.isNotEmpty() && tableScope(owner, tabs) == scope) out.addAll(tabs)
+        parked.forEach { (sid, entry) ->
+            if (tableScope(sid, entry.tabs) == scope) out.addAll(entry.tabs)
+        }
+        return out
+    }
+
+    /** 标签表所属的 Web 作用域：优先取表内标签创建时记下的作用域，空表回退解析表键。 */
+    private fun tableScope(sessionId: String, list: List<BrowserTab>): String =
+        list.firstOrNull { it.scopeId.isNotBlank() }?.scopeId ?: webScopeOf(sessionId)
 
     /** 指定会话的活动标签；该会话没有打开浏览页时返回 null（不回落到显示会话）。 */
     fun activeFor(sessionId: String): BrowserTab? {
@@ -268,41 +326,50 @@ internal object BrowserState {
         if (sessionId == owner) return
         // 切走前先把当前标签清单落盘（跨进程恢复用）
         BrowserHolder.persistTabs(immediate = true)
-        if (owner.isNotEmpty()) parked[owner] = Parked(tabs.toList().toMutableList(), activeId)
+        if (owner.isNotEmpty()) parked[owner] = Parked(tabs.toList().toMutableList(), activeId, incognitoActive)
         owner = sessionId
         val back = parked.remove(sessionId)
         tabs.clear()
         if (back == null) {
             activeId = null
+            incognitoActive = false
             return
         }
         tabs.addAll(back.tabs)
         activeId = back.activeId?.takeIf { id -> back.tabs.any { it.id == id } }
             ?: back.tabs.firstOrNull()?.id
+        incognitoActive = back.incognitoActive
     }
 
     /**
-     * 供跨进程恢复用的快照：会话 id → 可见普通网页标签的地址清单与活动项下标。
+     * 供跨进程恢复用的快照：会话 id → 可见标签清单与活动项下标。
      *
-     * 管理页、无痕标签与静默占用的标签不记（静默占用是助手会话的中间态，恢复时不该暴露给用户）；
-     * 地址优先取当前页（站内跳转后的位置），空白或非 http/https 时退回打开时的地址。
+     * 记录用户可见的非静默标签：普通网页、管理页与无痕页；静默占用是助手会话的中间态，
+     * 不记。地址优先取当前页（站内跳转后的位置），空白或非 http/https 时退回打开时的地址。
      */
     fun snapshotForPersist(): Map<String, WebTabCodec.Saved> {
         val out = mutableMapOf<String, WebTabCodec.Saved>()
         fun add(sessionId: String, list: List<BrowserTab>, active: Long?) {
             if (sessionId.isBlank()) return
-            val visible = list.filter { !it.manage && !it.incognito && !isSilent(it.id) }
-            val urls = visible.map { tab ->
-                val current = tab.url
-                if (current.startsWith("http://") || current.startsWith("https://")) current else tab.originUrl
-            }.filter { it.startsWith("http://") || it.startsWith("https://") }
-            if (urls.isEmpty()) return
-            val activeUrl = visible.firstOrNull { it.id == active }?.let { tab ->
-                val current = tab.url
-                if (current.startsWith("http://") || current.startsWith("https://")) current else tab.originUrl
+            val visible = list.filter { !isSilent(it.id) }
+            val savedTabs = visible.mapNotNull { tab ->
+                if (tab.manage) {
+                    WebTabCodec.SavedTab("", manage = true)
+                } else {
+                    val current = tab.url
+                    val url = if (current.startsWith("http://") || current.startsWith("https://")) {
+                        current
+                    } else {
+                        tab.originUrl
+                    }
+                    url.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+                        ?.let { WebTabCodec.SavedTab(it, incognito = tab.incognito) }
+                }
             }
-            val activeIndex = urls.indexOf(activeUrl).takeIf { it >= 0 } ?: 0
-            out[sessionId] = WebTabCodec.Saved(urls, activeIndex)
+            if (savedTabs.isEmpty()) return
+            val activeIndex = visible.indexOfFirst { it.id == active }.takeIf { it >= 0 } ?: 0
+            val urls = savedTabs.filterNot { it.manage }.map { it.url }
+            out[sessionId] = WebTabCodec.Saved(urls, activeIndex, savedTabs)
         }
         if (owner.isNotEmpty()) add(owner, tabs, activeId)
         parked.forEach { (sessionId, entry) -> add(sessionId, entry.tabs, entry.activeId) }
@@ -310,19 +377,67 @@ internal object BrowserState {
     }
 
     /**
-     * 删除会话时销毁它名下的全部标签：挂起的那一套直接销毁；
-     * 若删的正是当前持有者（先删后切的场景），当前表也整表清空。
+     * 指定会话是否存在用户可见的标签：顶栏图标判据。
+     *
+     * 当前会话读实时表；挂起的会话读内存表；本进程尚未进入的会话才查磁盘恢复表。
+     * 这样切换会话的首帧就能给出正确结果，不用等恢复协程跑完再闪一下图标。
+     */
+    fun hasVisibleTabsFor(sessionId: String, persisted: (String) -> Boolean): Boolean {
+        if (sessionId.isEmpty()) return false
+        if (sessionId == owner) return tabs.any { !isSilent(it.id) }
+        val entry = parked[sessionId] ?: return persisted(sessionId)
+        return entry.tabs.any { !isSilent(it.id) }
+    }
+
+    /**
+     * 删除会话时清理它名下的 Web 状态。
+     *
+     * 删除子智能体会话时只销毁它自己标签表里的标签与待处理下载，不碰共享 Profile 与作用域数据。
+     * 删除主会话（或归属无法解析的会话）时销毁该作用域内全部标签表（含子会话挂起的标签），
+     * 再清理作用域 Profile、Cookie 站点记录、登录 Cookie 名称表与待处理下载；其他主会话不受影响。
      */
     fun forgetSession(sessionId: String) {
         if (sessionId.isEmpty()) return
+        val decision = webScopeCleanup(sessionId)
+        if (decision.isChild) {
+            forgetTabsOfTable(sessionId)
+            BrowserHolder.clearPendingDownloadsForOwner(sessionId)
+            pruneSilentIds()
+            return
+        }
+        // 登记表已被清理时仍可按标签创建时记下的作用域找回子会话标签表
+        val tableKeys = linkedSetOf<String>()
+        val scope = decision.scopeId
+        decision.memberSessionIds.forEach { member ->
+            if (member == owner && owner.isNotEmpty()) tableKeys.add(owner)
+            if (parked.containsKey(member)) tableKeys.add(member)
+        }
+        if (owner.isNotEmpty() && tableScope(owner, tabs) == scope) tableKeys.add(owner)
+        parked.forEach { (sid, entry) ->
+            if (tableScope(sid, entry.tabs) == scope) tableKeys.add(sid)
+        }
+        tableKeys.forEach { key -> forgetTabsOfTable(key) }
+        pruneSilentIds()
+        BrowserHolder.deleteSessionProfiles(scope)
+        BrowserHolder.clearScopeWebStores(scope)
+        BrowserHolder.clearPendingDownloads(scope)
+        BrowserHolder.clearPendingDownloadsForOwner(sessionId)
+    }
+
+    /** 销毁一张标签表：挂起表直接移除并销毁；若它正是当前显示表，整表清空并归还归属。 */
+    private fun forgetTabsOfTable(sessionId: String) {
         parked.remove(sessionId)?.tabs?.forEach { BrowserHolder.destroyTab(it) }
         if (sessionId == owner) {
             tabs.toList().forEach { BrowserHolder.destroyTab(it) }
             tabs.clear()
             activeId = null
+            incognitoActive = false
             owner = ""
         }
-        // 被删会话名下若有静默占用的标签，其静默记录一并清掉：标签已销毁，集合不能留悬空 id
+    }
+
+    /** 丢弃已不存在于任何标签表里的静默占用记录，避免销毁标签后留下悬空 id。 */
+    private fun pruneSilentIds() {
         silentIds.value = silentIds.value.filterNot { id ->
             parked.values.none { p -> p.tabs.any { it.id == id } } &&
                 tabs.none { it.id == id }
@@ -345,9 +460,6 @@ internal object BrowserHolder {
 
     /** 标签页在标签条上的显示名：用户口径统一叫「新标签页」（委派件 §9.3 的「管理页」即此页）。 */
     internal const val MANAGE_LABEL = "新标签页"
-
-    /** 无痕窗口的命名 Profile：与默认存储隔离，关掉最后一个无痕标签时删除。 */
-    private const val INCOGNITO_PROFILE = "incognito"
 
     /** 电脑模式 UA：桌面 Chrome 形态，让站点不再返回移动版页面。 */
     private const val DESKTOP_UA =
@@ -457,10 +569,15 @@ internal object BrowserHolder {
      * 跨进程恢复标签：与 [openInSession] 相同，但该地址在 20 秒内由页面触发的首次下载会被忽略，
      * 避免恢复指向下载地址的标签时重复下载。
      */
-    fun openRestored(sessionId: String, url: String, activate: Boolean = false): BrowserTab? {
+    fun openRestored(
+        sessionId: String,
+        url: String,
+        activate: Boolean = false,
+        incognito: Boolean = false
+    ): BrowserTab? {
         restoredDownloadGuard[url] = System.currentTimeMillis()
         persistHandler.postDelayed({ restoredDownloadGuard.remove(url) }, 20_000)
-        return openInSession(sessionId, url, byAgent = false, activate = activate)
+        return openInSession(sessionId, url, byAgent = false, activate = activate, incognito = incognito)
     }
 
     // ── 视频全屏 ──
@@ -542,14 +659,123 @@ internal object BrowserHolder {
 
     // ── 无痕窗口 ──
 
-    /** 设备是否支持 MULTI_PROFILE：决定无痕走命名 Profile 还是补偿法。 */
-    private val profileSupported: Boolean =
+    /** 运行时能力：支持 MULTI_PROFILE 时按会话启用 Cookie 与无痕隔离。 */
+    internal var profileSupported by mutableStateOf(detectProfileSupport())
+        private set
+
+    private fun detectProfileSupport(): Boolean =
         runCatching { WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE) }
             .getOrDefault(false)
 
-    /** 无痕隔离方式的名字：管理页的说明行据此展示。 */
-    internal val incognitoModeLabel: String
-        get() = if (profileSupported) "独立存储（命名 Profile）" else "退出即清 Cookie 与存储（隔离级别较低）"
+    /** 进入浏览器或设置页时重新检测 WebView 能力，覆盖运行期间 WebView 提供方更新的场景。 */
+    internal fun refreshProfileSupport() {
+        val next = detectProfileSupport()
+        if (next != profileSupported) profileSupported = next
+    }
+
+    /** 不支持会话隔离时的统一提示文案。 */
+    internal const val ISOLATION_UNAVAILABLE_NOTICE = "WebView 不支持会话隔离，Cookie 与无痕共享"
+
+    /** Web 作用域的普通命名 Profile 名称；子智能体与所属主会话同名，非安全字符替换为下划线。 */
+    internal fun sessionProfileName(sessionId: String): String =
+        "session_" + profileKey(webScopeOf(sessionId))
+
+    /** Web 作用域的统一无痕 Profile 名称；作用域内主会话与全部子智能体共用。 */
+    internal fun incognitoProfileName(sessionId: String): String =
+        "incognito_" + profileKey(webScopeOf(sessionId))
+
+    private fun profileKey(sessionId: String): String =
+        sessionId.ifBlank { "default" }.replace(Regex("[^A-Za-z0-9_.-]"), "_")
+
+    private fun profileFor(sessionId: String, incognito: Boolean, create: Boolean): Profile? {
+        if (!profileSupported) return null
+        val name = if (incognito) incognitoProfileName(sessionId) else sessionProfileName(sessionId)
+        return runCatching {
+            val store = ProfileStore.getInstance()
+            if (create) store.getOrCreateProfile(name) else store.getProfile(name)
+        }.onFailure { FileLog.log("browser", "命名 Profile 获取失败: " + it.message) }.getOrNull()
+    }
+
+    /** 指定会话所属 Web 作用域对应的 Cookie 管理器；不支持命名 Profile 时回退默认 Profile。 */
+    internal fun cookieManagerFor(sessionId: String, incognito: Boolean = false): CookieManager =
+        profileFor(sessionId, incognito, create = true)?.cookieManager ?: CookieManager.getInstance()
+
+    /** 指定会话所属 Web 作用域对应的网页存储；不支持命名 Profile 时回退默认 Profile。 */
+    internal fun webStorageFor(sessionId: String, incognito: Boolean = false): WebStorage =
+        profileFor(sessionId, incognito, create = true)?.webStorage ?: WebStorage.getInstance()
+
+    /** 删除指定会话的普通或统一无痕 Profile；删除失败时延迟重试，避免 WebView 尚未释放。 */
+    private fun deleteProfileWithRetry(name: String, attempt: Int = 0) {
+        if (!profileSupported) return
+        val removed = runCatching { ProfileStore.getInstance().deleteProfile(name) }
+            .onFailure { FileLog.log("browser", "删除 Profile 失败: " + it.message) }
+            .getOrDefault(false)
+        if (!removed && attempt < 3) {
+            Handler(Looper.getMainLooper()).postDelayed({ deleteProfileWithRetry(name, attempt + 1) }, 500L)
+        }
+    }
+
+    /** 删除某个 Web 作用域的普通与无痕 Profile；只在主会话删除时调用，子会话删除不调用。 */
+    internal fun deleteSessionProfiles(sessionId: String) {
+        if (!profileSupported || sessionId.isBlank()) return
+        val scope = webScopeOf(sessionId)
+        deleteProfileWithRetry(sessionProfileName(scope))
+        deleteProfileWithRetry(incognitoProfileName(scope))
+    }
+
+    /** 清理一个 Web 作用域的 Cookie 站点清单与登录 Cookie 名称表（主会话删除时调用）。 */
+    internal fun clearScopeWebStores(sessionId: String) {
+        val ctx = appContext ?: return
+        val scope = webScopeOf(sessionId)
+        WebCookieHostStore.clear(ctx, scope)
+        WebLoginCookieStore.clearScope(ctx, scope)
+        // 标签恢复表同样按作用域收尾：子会话键不再残留，避免主会话删除后留下孤儿地址
+        WebTabStore.remove(ctx, scope)
+        SubAgentRegistry.childSessionIdsOf(scope).forEach { child -> WebTabStore.remove(ctx, child) }
+    }
+
+    /** 助手页面内被工作区权限拦截的待下载请求：由助手取地址后改用 download_file 写入工作区。 */
+    internal data class PendingDownload(
+        /** Web 作用域（所属主会话 id），查询与清空按它归并。 */
+        val sessionId: String,
+        val tabId: Long,
+        val url: String,
+        val name: String,
+        val mime: String,
+        val time: Long,
+        /** 触发下载的标签归属会话 id（子智能体为其隐藏子会话 id），用于子会话删除时只清自己的待处理下载。 */
+        val ownerSessionId: String = sessionId
+    )
+
+    private val pendingDownloadList = java.util.concurrent.CopyOnWriteArrayList<PendingDownload>()
+
+    /** 指定 Web 作用域的待处理下载（主会话与所属子智能体共用）。 */
+    internal fun pendingDownloads(sessionId: String): List<PendingDownload> =
+        pendingDownloadList.filter { it.sessionId == webScopeOf(sessionId) }
+
+    /** 清空一个 Web 作用域的全部待处理下载（主会话删除或按作用域清理）。 */
+    internal fun clearPendingDownloads(sessionId: String) {
+        val scope = webScopeOf(sessionId)
+        pendingDownloadList.removeIf { it.sessionId == scope }
+    }
+
+    /** 只清某个标签归属会话（子智能体隐藏子会话）自己触发的待处理下载，不波及主会话与其他子会话。 */
+    internal fun clearPendingDownloadsForOwner(ownerSessionId: String) {
+        pendingDownloadList.removeIf { it.ownerSessionId == ownerSessionId }
+    }
+
+    /** 助手动作的公共下载许可：短时记录，下载回调按标签取用后清除。 */
+    private val agentDownloadPolicy = java.util.concurrent.ConcurrentHashMap<Long, Pair<Boolean, Long>>()
+
+    internal fun markAgentAction(tabId: Long, allowPublicDownload: Boolean) {
+        agentDownloadPolicy[tabId] = allowPublicDownload to (System.currentTimeMillis() + 15_000L)
+    }
+
+    private fun takeAgentDownloadPolicy(tabId: Long): Boolean? {
+        val entry = agentDownloadPolicy.remove(tabId) ?: return null
+        if (System.currentTimeMillis() > entry.second) return null
+        return entry.first
+    }
 
     /**
      * 当前是否深色：由界面在主题变化时告知，新建标签时也要用上。
@@ -584,18 +810,19 @@ internal object BrowserHolder {
     /** 首次建标签时记下的设备默认 UA（去掉 `; wv`），关掉电脑模式时用来还原。 */
     private var defaultUserAgent: String? = null
 
-    /** 当前应使用的 UA：电脑模式用桌面 UA，否则用设备默认移动 UA。 */
-    private fun userAgentFor(context: Context): String =
-        if (WebBrowserPrefs.desktopMode(context)) DESKTOP_UA
+    /** 当前应使用的 UA：按标签所属会话的电脑模式取桌面或移动 UA。 */
+    private fun userAgentFor(context: Context, sessionId: String): String =
+        if (WebBrowserPrefs.desktopMode(context, sessionId)) DESKTOP_UA
         else defaultUserAgent ?: FALLBACK_MOBILE_UA
 
-    /** 电脑模式（桌面 UA）：全局开关，已开的标签立即应用并重载，之后新建的标签沿用。 */
-    fun setDesktopMode(context: Context, on: Boolean) {
+    /** 电脑模式（桌面 UA）：按 Web 作用域保存，重载该作用域内主会话与子智能体的全部非管理标签，之后新建的标签沿用。 */
+    fun setDesktopMode(context: Context, sessionId: String, on: Boolean) {
         ensureContext(context)
-        WebBrowserPrefs.setDesktopMode(context, on)
-        BrowserState.allTabs().forEach { tab ->
+        val scope = webScopeOf(sessionId)
+        WebBrowserPrefs.setDesktopMode(context, scope, on)
+        BrowserState.tabsInScope(scope).forEach { tab ->
             if (tab.manage) return@forEach
-            runCatching { tab.web.settings.userAgentString = userAgentFor(context) }
+            runCatching { tab.web.settings.userAgentString = userAgentFor(context, scope) }
             runCatching { tab.web.reload() }
         }
     }
@@ -656,15 +883,29 @@ internal object BrowserHolder {
      * 为什么不复用已有标签：新链接需打开新模块并保留旧网页，复用会覆盖上一个页面。
      * [activate] 为 false 时不改活动标签：助手静默建标签走这条路，用户界面不跳页。
      */
-    fun open(context: Context, url: String, byAgent: Boolean = false, activate: Boolean = true) {
+    fun open(
+        context: Context,
+        url: String,
+        byAgent: Boolean = false,
+        activate: Boolean = true,
+        incognito: Boolean = false
+    ) {
         ensureContext(context)
-        val (tab, created) = resolveOrCreate(BrowserState.tabs, url, byAgent) ?: return
+        // 用户新建标签读取会话的无痕选择态；助手标签只看工具参数。
+        val effectiveIncognito = incognito || (!byAgent && BrowserState.incognitoActiveFor(BrowserState.ownerSessionId))
+        val (tab, created) = resolveOrCreate(
+            BrowserState.tabs,
+            url,
+            byAgent,
+            effectiveIncognito,
+            BrowserState.ownerSessionId
+        ) ?: return
         if (created) {
             BrowserState.tabs.add(tab)
             loadTab(tab, url)
         }
         if (activate) BrowserState.activeId = tab.id
-        persistTabs()
+        persistTabs(immediate = true)
     }
 
     /**
@@ -676,30 +917,36 @@ internal object BrowserHolder {
      *
      * @return 新建或复用的标签；地址被 scheme 白名单拒绝或没有可用 Context 时返回 null。
      */
-    fun openInSession(sessionId: String, url: String, byAgent: Boolean, activate: Boolean = true): BrowserTab? {
+    fun openInSession(
+        sessionId: String,
+        url: String,
+        byAgent: Boolean,
+        activate: Boolean = true,
+        incognito: Boolean = false
+    ): BrowserTab? {
         if (!isHttpUrl(url)) {
             FileLog.log("browser", "忽略非 http/https 链接: " + url)
             return null
         }
         if (sessionId.isEmpty() || sessionId == BrowserState.ownerSessionId) {
-            val (tab, created) = resolveOrCreate(BrowserState.tabs, url, byAgent) ?: return null
+            val (tab, created) = resolveOrCreate(BrowserState.tabs, url, byAgent, incognito, sessionId) ?: return null
             if (created) {
                 BrowserState.tabs.add(tab)
                 loadTab(tab, url)
             }
             if (activate) BrowserState.activeId = tab.id
-            persistTabs()
+            persistTabs(immediate = true)
             return tab
         }
         val context = appContext ?: return null
         // 该会话挂起的标签表：没有就先建一份空表，标签追加进去，activeId 不动（不抢显示）
         val entry = BrowserState.parkedEntryFor(sessionId)
-        val (tab, created) = resolveOrCreate(entry, url, byAgent) ?: return null
+        val (tab, created) = resolveOrCreate(entry, url, byAgent, incognito, sessionId) ?: return null
         if (created) {
             entry.add(tab)
             loadTab(tab, url)
         }
-        persistTabs()
+        persistTabs(immediate = true)
         return tab
     }
 
@@ -737,7 +984,9 @@ internal object BrowserHolder {
     private fun resolveOrCreate(
         list: MutableList<BrowserTab>,
         url: String,
-        byAgent: Boolean
+        byAgent: Boolean,
+        incognito: Boolean = false,
+        sessionId: String = ""
     ): Pair<BrowserTab, Boolean>? {
         if (!isHttpUrl(url)) {
             FileLog.log("browser", "忽略非 http/https 链接: " + url)
@@ -746,7 +995,10 @@ internal object BrowserHolder {
         // 同一地址不重复打开：先比较 originUrl（打开时的原始地址），
         // 再比较当前地址（允许「已在其他位置浏览到该页」时复用），比较前按 [urlKeyOf] 归一化
         val key = urlKeyOf(url)
-        list.firstOrNull { urlKeyOf(it.originUrl) == key || urlKeyOf(it.url) == key }
+        list.firstOrNull {
+            it.incognito == incognito &&
+                (urlKeyOf(it.originUrl) == key || urlKeyOf(it.url) == key)
+        }
             ?.let { return it to false }
         // 先腾出位置：达到上限时关闭「最旧」的非管理标签
         while (list.size >= MAX_TABS) {
@@ -757,7 +1009,13 @@ internal object BrowserHolder {
             }
         }
         val context = appContext ?: return null
-        val tab = createTab(context, url, incognito = false, agentCreated = byAgent) ?: return null
+        val tab = createTab(
+            context,
+            url,
+            incognito = incognito,
+            agentCreated = byAgent,
+            sessionId = sessionId
+        ) ?: return null
         return tab to true
     }
 
@@ -767,24 +1025,38 @@ internal object BrowserHolder {
      * 已在时只聚焦；正文是管理界面（[WebManageBody]），不 loadUrl。
      */
     fun openManageTab(context: Context) {
+        openManageInSession(context, BrowserState.ownerSessionId)
+    }
+
+    /** 在指定会话名下打开（或聚焦）管理标签页：当前会话直接进显示表，其他会话写挂起表。 */
+    fun openManageInSession(context: Context, sessionId: String) {
         ensureContext(context)
-        if (BrowserState.tabs.any { it.manage }) {
-            BrowserState.activate(BrowserState.tabs.first { it.manage }.id)
+        if (sessionId.isEmpty() || sessionId == BrowserState.ownerSessionId) {
+            if (BrowserState.tabs.any { it.manage }) {
+                BrowserState.activate(BrowserState.tabs.first { it.manage }.id)
+                return
+            }
+            val app = appContext ?: context
+            // 管理页没有网页内容，但仍需要一份 WebView 满足 BrowserTab 的类型约束；不 loadUrl
+            val tab = createTab(app, MANAGE_URL, manage = true, sessionId = BrowserState.ownerSessionId) ?: return
+            BrowserState.tabs.add(tab)
+            BrowserState.activeId = tab.id
+            persistTabs(immediate = true)
             return
         }
+        val entry = BrowserState.parkedEntryFor(sessionId)
+        if (entry.any { it.manage }) return
         val app = appContext ?: context
-        // 管理页没有网页内容，但仍需要一份 WebView 满足 BrowserTab 的类型约束；不 loadUrl
-        val tab = createTab(app, MANAGE_URL, manage = true) ?: return
-        BrowserState.tabs.add(tab)
-        BrowserState.activeId = tab.id
-        persistTabs()
+        val tab = createTab(app, MANAGE_URL, manage = true, sessionId = sessionId) ?: return
+        entry.add(tab)
+        persistTabs(immediate = true)
     }
 
     /**
      * 打开无痕标签页：[url] 为空时落空白页。
      *
-     * 无痕标签的存储走命名 Profile（设备支持 MULTI_PROFILE 时），
-     * 不支持时由 [closeIncognitoCleanup] 在退出时补偿清理。
+     * 无痕标签的存储按会话命名 Profile 隔离（设备支持 MULTI_PROFILE 时）；
+     * 不支持的设备回退默认 Profile，Cookie 与无痕保持全局共享，不做全局清空补偿。
      */
     fun openIncognito(context: Context, url: String?) {
         ensureContext(context)
@@ -794,29 +1066,37 @@ internal object BrowserHolder {
         }
         val app = appContext ?: context
         val target = url?.takeIf { isHttpUrl(it) } ?: "about:blank"
-        val tab = createTab(app, target, incognito = true) ?: return
+        val sessionId = BrowserState.ownerSessionId
+        val tab = createTab(app, target, incognito = true, sessionId = sessionId) ?: return
         BrowserState.tabs.add(tab)
         BrowserState.activeId = tab.id
         loadTab(tab, target)
-        persistTabs()
+        persistTabs(immediate = true)
     }
 
-    /** 关闭最后一个无痕标签后的存储清理：命名 Profile 或补偿法，按设备能力走一条。 */
-    private fun closeIncognitoCleanup() {
-        if (BrowserState.tabs.any { it.incognito }) return
-        if (profileSupported) {
-            runCatching {
-                ProfileStore.getInstance().deleteProfile(INCOGNITO_PROFILE)
-            }.onFailure { FileLog.log("browser", "删除无痕 Profile 失败: " + it.message) }
-        } else {
-            // 补偿法：无痕退出即全量清 Cookie 与网页存储；代价是同期普通标签的登录态一并清除，
-            // 管理页的说明行已写明「隔离级别较低」
-            runCatching {
-                CookieManager.getInstance().removeAllCookies(null)
-                WebStorage.getInstance().deleteAllData()
-            }.onFailure { FileLog.log("browser", "无痕补偿清理失败: " + it.message) }
+    /**
+     * 关闭无痕标签后的清理：只有该 Web 作用域（主会话与全部子智能体）已无无痕标签时，
+     * 才删除作用域的无痕 Profile 并复位选择态；子会话关掉自己的最后一个无痕标签不影响主会话共用的 Profile。
+     * 不支持的设备不做全局清空补偿，Cookie 与无痕按统一提示保持全局共享。
+     */
+    private fun cleanupIncognito(sessionId: String) {
+        val scope = webScopeOf(sessionId)
+        if (BrowserState.tabsInScope(scope).any { it.incognito }) return
+        BrowserState.setIncognitoActive(sessionId, false)
+        if (profileSupported && scope.isNotBlank()) {
+            deleteProfileWithRetry(incognitoProfileName(scope))
         }
-        FileLog.log("browser", "无痕标签已全部关闭，存储清理完成（Profile=" + profileSupported + "）")
+        FileLog.log("browser", "无痕标签已全部关闭，会话存储清理完成（Profile=" + profileSupported + "）")
+    }
+
+    /** 用户点击新标签页「无痕窗口」：只切换选择态，不创建标签。 */
+    fun setUserIncognito(context: Context, on: Boolean) {
+        ensureContext(context)
+        val sessionId = BrowserState.ownerSessionId
+        BrowserState.setIncognitoActive(sessionId, on)
+        if (!on && BrowserState.tabsFor(sessionId).none { it.incognito }) {
+            cleanupIncognito(sessionId)
+        }
     }
 
     /**
@@ -838,11 +1118,11 @@ internal object BrowserHolder {
                 ?: BrowserState.tabs.lastOrNull()?.id
         }
         // 关闭连带的对应口径（与文件管理线同规则）：
-        // - 关掉最后一个无痕标签 → 存储清理（命名 Profile 或补偿法）；
+        // - 关掉最后一个无痕标签 → 该会话无痕 Profile 清理（不支持命名 Profile 时不做全局清空）；
         // - 关掉普通 web 标签后已无任何普通标签且没有管理页 → 自动打开管理页，
         //   不退回主页（静默占用的标签不算，用户看不到它们）；
         // - 关掉管理页本身不触发上面那条，标签清单变空时浏览页自行退回主页、入口消失。
-        if (closing.incognito) closeIncognitoCleanup()
+        if (closing.incognito) cleanupIncognito(closing.sessionId.ifBlank { BrowserState.ownerSessionId })
         // 用户关闭普通标签：提示条带「撤销」，把地址重新开回新标签（容量淘汰不提示）
         if (autoManage && !closing.manage && !closing.incognito) {
             val url = closing.url.ifBlank { closing.originUrl }
@@ -859,15 +1139,15 @@ internal object BrowserHolder {
         ) {
             appContext?.let { openManageTab(it) }
         }
-        // 退出清数据：用户关闭最后一个网页标签（不含管理页/静默/无痕）后清理
+        // 退出清数据：全部会话都没有普通网页标签后清理（隐私设置全局生效）
         if (autoManage && !closing.incognito &&
-            BrowserState.tabs.none { !it.manage && !BrowserState.isSilent(it.id) }
+            BrowserState.allTabs().none { !it.manage && !BrowserState.isSilent(it.id) }
         ) {
             appContext?.let { WebExitCleanup.clearIfEnabled(it) }
         }
         // 登录态在内存里更新得比页面完成回调更晚：关标签时再刷一次盘，下一次启动仍登录
-        flushCookies()
-        persistTabs()
+        flushCookies(closing)
+        persistTabs(immediate = true)
         FileLog.log("browser", "关闭标签 " + id + "，剩 " + BrowserState.tabs.size + " 个")
     }
 
@@ -887,6 +1167,7 @@ internal object BrowserHolder {
         val tab = BrowserState.removeParkedTab(sessionId, tabId) ?: return false
         BrowserState.setSilent(tabId, false)
         destroyTab(tab)
+        if (tab.incognito) cleanupIncognito(sessionId)
         persistTabs(immediate = true)
         return true
     }
@@ -943,16 +1224,37 @@ internal object BrowserHolder {
         }.getOrDefault(false)
     }
 
+    private fun cookieManagerForTab(tab: BrowserTab): CookieManager =
+        if (profileSupported && tab.profileName.isNotBlank()) {
+            runCatching { ProfileStore.getInstance().getProfile(tab.profileName)?.cookieManager }
+                .getOrNull() ?: CookieManager.getInstance()
+        } else {
+            CookieManager.getInstance()
+        }
+
     /** 将 cookie 刷至磁盘：进程被终止后再次进入时，登录态仍保留（否则每次返回均需重新登录）。 */
-    fun flushCookies() {
-        val manager = runCatching { CookieManager.getInstance() }.getOrNull() ?: return
-        cookieFlush.execute { runCatching { manager.flush() } }
+    fun flushCookies(tab: BrowserTab? = null) {
+        val managers = if (tab != null) {
+            listOf(cookieManagerForTab(tab))
+        } else {
+            val list = mutableListOf(CookieManager.getInstance())
+            BrowserState.allTabs().forEach { item ->
+                if (item.profileName.isNotBlank()) {
+                    runCatching { ProfileStore.getInstance().getProfile(item.profileName)?.cookieManager }
+                        .getOrNull()?.let { if (it !in list) list.add(it) }
+                }
+            }
+            list
+        }
+        managers.forEach { manager ->
+            cookieFlush.execute { runCatching { manager.flush() } }
+        }
     }
 
     /**
      * 助手正在操作的标签：这些标签的页面只读。
      *
-     * 状态置于此对象而非界面：租赁由 [BrowserAutomation] 建立与解除，界面只读此表决定
+     * 状态置于此对象而不是界面：租赁由 [BrowserAutomation] 建立与解除，界面只读此表决定
      * 是否安装触摸守卫；标签关闭或页面销毁时表随标签 id 自然失效。
      */
     private val agentReadOnly = mutableStateOf<Set<Long>>(emptySet())
@@ -1251,26 +1553,28 @@ internal object BrowserHolder {
      *
      * @return 是否成功入队；失败只记日志，不打断界面。
      */
-    internal fun downloadUrl(context: Context, url: String) {
+    internal fun downloadUrl(context: Context, url: String, sessionId: String = BrowserState.ownerSessionId) {
         ensureContext(context)
         DownloadHub.startPublic(
             context = context,
             url = url,
             name = URLUtil.guessFileName(url, null, null),
             mime = null,
-            subDir = WebBrowserPrefs.downloadDir(context)
+            subDir = "",
+            sessionId = webScopeOf(sessionId)
         )
     }
 
     /** 重试失败下载：用原地址与原文件名重新入队，并写回清单。 */
-    internal fun downloadAgain(context: Context, url: String, name: String) {
+    internal fun downloadAgain(context: Context, url: String, name: String, sessionId: String = BrowserState.ownerSessionId) {
         ensureContext(context)
         DownloadHub.startPublic(
             context = context,
             url = url,
             name = name,
             mime = null,
-            subDir = WebBrowserPrefs.downloadDir(context)
+            subDir = "",
+            sessionId = webScopeOf(sessionId)
         )
     }
 
@@ -1280,19 +1584,29 @@ internal object BrowserHolder {
         url: String,
         manage: Boolean = false,
         incognito: Boolean = false,
-        agentCreated: Boolean = false
+        agentCreated: Boolean = false,
+        sessionId: String = ""
     ): BrowserTab? {
         return try {
             val web = GuardedWebView(context)
-            if (incognito && profileSupported) {
-                // 命名 Profile：与默认存储互不可见，是无痕的官方手段（androidx MULTI_PROFILE）
+            val scopeId = webScopeOf(sessionId)
+            var profileName = ""
+            if (!manage && profileSupported) {
+                val target = if (incognito) incognitoProfileName(scopeId) else sessionProfileName(scopeId)
                 runCatching {
-                    ProfileStore.getInstance().getOrCreateProfile(INCOGNITO_PROFILE)
-                    // androidx.webkit 1.11 的绑定入口按 Profile 名设置
-                    WebViewCompat.setProfile(web, INCOGNITO_PROFILE)
+                    ProfileStore.getInstance().getOrCreateProfile(target)
+                    WebViewCompat.setProfile(web, target)
                 }.onFailure {
-                    FileLog.log("browser", "无痕 Profile 绑定失败，回退补偿法: " + it.message)
+                    FileLog.log("browser", "会话 Profile 绑定失败，回退默认 Profile: " + it.message)
+                    profileSupported = false
                 }
+                profileName = target
+            }
+            val cookieManager = if (profileName.isNotBlank()) {
+                runCatching { ProfileStore.getInstance().getProfile(profileName)?.cookieManager }
+                    .getOrNull() ?: CookieManager.getInstance()
+            } else {
+                CookieManager.getInstance()
             }
             web.settings.apply {
                 // 真实浏览器：需支持 JavaScript 与登录（静态预览不满足要求）
@@ -1317,17 +1631,18 @@ internal object BrowserHolder {
                 if (defaultUserAgent == null) {
                     defaultUserAgent = userAgentString.replace("; wv", "")
                 }
-                userAgentString = userAgentFor(context)
+                userAgentString = userAgentFor(context, sessionId)
                 cacheMode = WebSettings.LOAD_DEFAULT
                 // 网页文字随应用基准字号缩放：textZoom 只放大文字，图片与布局尺寸不变
                 textZoom = textZoomPercent
             }
-            CookieManager.getInstance().apply {
+            cookieManager.apply {
                 setAcceptCookie(true)
                 // 第三方 cookie 同样放行：OAuth 登录常涉及跨站跳转，拦截会停留在「授权成功但无法跳回」
                 runCatching { setAcceptThirdPartyCookies(web, true) }
             }
-            // 下载交给自管下载引擎：落到公共下载目录，记录写进 web 管理页的下载清单（支持暂停与恢复）
+            var tabRef: BrowserTab? = null
+            // 下载交给自管下载引擎：落到公共下载目录，记录按会话归属写入下载清单（支持暂停与恢复）
             web.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
                 // 恢复标签引发的下载不算用户操作：忽略一次，避免重复下载
                 val restoredAt = restoredDownloadGuard.remove(url)
@@ -1336,20 +1651,53 @@ internal object BrowserHolder {
                     return@setDownloadListener
                 }
                 ensureContext(context)
+                val currentTab = tabRef
+                val targetSession = currentTab?.sessionId?.ifBlank { sessionId } ?: sessionId
+                val targetScope = webScopeOf(targetSession)
+                val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                val agentAllow = currentTab?.let { takeAgentDownloadPolicy(it.id) }
+                if (agentAllow == false) {
+                    pendingDownloadList.add(
+                        PendingDownload(
+                            sessionId = targetScope,
+                            tabId = currentTab?.id ?: 0L,
+                            url = url,
+                            name = fileName,
+                            mime = mimeType,
+                            time = System.currentTimeMillis(),
+                            ownerSessionId = targetSession
+                        )
+                    )
+                    NoticeCenter.info("当前权限不能写入公共下载目录，下载地址已交给助手")
+                    return@setDownloadListener
+                }
                 DownloadHub.startPublic(
                     context = context,
                     url = url,
-                    name = URLUtil.guessFileName(url, contentDisposition, mimeType),
+                    name = fileName,
                     mime = mimeType,
-                    subDir = WebBrowserPrefs.downloadDir(context),
-                    userAgent = userAgent
+                    subDir = "",
+                    userAgent = userAgent,
+                    sessionId = targetScope
                 )
             }
             val frame = FrameLayout(context)
             frame.addView(web, FrameLayout.LayoutParams(MATCH, MATCH))
             // 新建标签同样按当前主题上色：主题切换发生在页面打开之前时，不能等到下一次切换
             applyDark(web)
-            val tab = BrowserTab(nextTabId++, web, frame, url, manage, incognito, agentCreated)
+            val tab = BrowserTab(
+                nextTabId++,
+                web,
+                frame,
+                url,
+                manage,
+                incognito,
+                agentCreated,
+                sessionId,
+                profileName,
+                scopeId
+            )
+            tabRef = tab
             tab.url = url
             // 长按菜单：链接类四项、图片类三项；只读态不弹菜单、也不交回默认行为。
             // 命中测试在 View 层完成，页面脚本对长按事件 preventDefault 是否影响 HitTestResult
@@ -1367,6 +1715,26 @@ internal object BrowserHolder {
                 @Deprecated("API 24 以下的旧签名，26 起系统都走上面那条")
                 override fun shouldOverrideUrlLoading(view: WebView, url: String?): Boolean =
                     handleUrl(view, url)
+
+                /**
+                 * 暂存最近一次主文档请求头里的 Cookie 名称，供 `onPageFinished` 合并识别登录 Cookie。
+                 *
+                 * 浏览器请求头会带上该请求实际发送的 Cookie；是否属于脚本不可读项要到页面完成后
+                 * 与 CookieManager 名称和 `document.cookie` 比较才能确定。这里只暂存名称，不阻断或改写请求。
+                 */
+                override fun shouldInterceptRequest(
+                    view: WebView,
+                    request: WebResourceRequest
+                ): WebResourceResponse? {
+                    if (!manage && !incognito && request.isForMainFrame == true) {
+                        val requestUrl = request.url?.toString().orEmpty()
+                        if (isHttpUrl(requestUrl)) {
+                            val header = runCatching { cookieHeaderOf(request.requestHeaders) }.getOrNull()
+                            tab.mainRequestCookieNames = cookieNamesInHeader(header)
+                        }
+                    }
+                    return null
+                }
 
                 override fun onPageStarted(view: WebView, pageUrl: String?, favicon: Bitmap?) {
                     tab.loading = true
@@ -1392,27 +1760,43 @@ internal object BrowserHolder {
                     if (!incognito && !manage) {
                         val current = pageUrl ?: view.url ?: ""
                         if (isHttpUrl(current)) {
-                            WebHistoryStore.add(
-                                BrowserState.sessionOf(tab.id).orEmpty(),
-                                current,
-                                view.title
-                            )
+                            WebHistoryStore.add(current, view.title)
                         }
                     }
-                    // 记下有 Cookie 的站点：CookieManager 不能按域枚举，站点集靠这里与历史 host 并集拼出
+                    // Cookie 站点与登录 Cookie 识别：页面完成后合并 CookieManager 名称、主文档请求头名称与脚本可读的 document.cookie
                     if (!incognito && !manage) {
                         val current = pageUrl ?: view.url ?: ""
                         if (isHttpUrl(current)) {
-                            val hasCookie = runCatching {
-                                CookieManager.getInstance().getCookie(current)
-                            }.getOrNull()?.takeIf { it.isNotBlank() }
-                            if (hasCookie != null) {
-                                WebCookieHostStore.record(view.context, browserHostOf(current))
+                            val host = browserHostOf(current)
+                            val managerNames = runCatching { cookieManagerForTab(tab).getCookie(current) }
+                                .getOrNull()
+                                .let { raw -> parseCookiePairs(raw).map { pair -> pair.name } }
+                            val requestNames = tab.mainRequestCookieNames
+                            if (managerNames.isNotEmpty() || requestNames.isNotEmpty()) {
+                                WebCookieHostStore.record(view.context, tab.sessionId, host)
                             }
+                            runCatching {
+                                view.evaluateJavascript("JSON.stringify({c:document.cookie,t:document.contentType||''})") { raw ->
+                                    runCatching {
+                                        val probe = parseScriptCookieProbe(raw) ?: return@runCatching
+                                        val loginNames = loginCookieNames(managerNames, requestNames, probe.cookieNames)
+                                        if (loginNames.isNotEmpty()) {
+                                            WebLoginCookieStore.record(
+                                                context = view.context,
+                                                sessionId = tab.sessionId,
+                                                host = host,
+                                                names = loginNames,
+                                                path = cookiePathDirectoryOf(current)
+                                            )
+                                            WebCookieHostStore.record(view.context, tab.sessionId, host)
+                                        }
+                                    }.onFailure { FileLog.log("browser", "登录 Cookie 识别失败: " + it.message) }
+                                }
+                            }.onFailure { FileLog.log("browser", "读取 document.cookie 失败: " + it.message) }
                         }
                     }
                     // 登录成功时 cookie 仅在内存中；此处刷盘一次，进程被终止后再次进入仍可复用
-                    flushCookies()
+                    flushCookies(tab)
                 }
 
                 override fun onRenderProcessGone(
@@ -1591,31 +1975,70 @@ internal object BrowserHolder {
         val title = view.title
         if (!title.isNullOrBlank()) tab.title = title
         // 地址变化后更新跨进程恢复用的清单（延迟合并，不阻塞页面回调）
-        persistTabs()
+        persistTabs(immediate = true)
     }
 
     /**
-     * 仅放行 http/https 在浏览器内加载；mailto / tel / market 交由系统处理。
-     * 其余 scheme（含 intent: / file: / content: / 自定义 scheme）一律丢弃并记日志，
-     * 既不让未知 scheme 覆盖当前页面，也避免网页借本应用身份拉起任意组件。
+     * 按 scheme 分流网页链接：http/https 留在浏览器内，其余按 [browserLinkAction] 决定。
+     *
+     * 自定义 scheme 与 `intent://` 交给系统按隐式 Intent 唤起已安装应用；文件、脚本与本地内容类
+     * scheme 继续阻断并记日志。只放行隐式匹配，不让网页通过显式组件指定任意目标。
      */
-    private fun handleUrl(view: WebView, raw: String?): Boolean {
-        if (raw.isNullOrBlank()) return true
-        val uri = runCatching { Uri.parse(raw) }.getOrNull() ?: return true
-        val scheme = uri.scheme?.lowercase() ?: return true
-        if (scheme == "http" || scheme == "https") return false
-        if (scheme !in EXTERNAL_SCHEMES) {
-            FileLog.log("browser", "已忽略非白名单 scheme: " + scheme)
-            return true
+    private fun handleUrl(view: WebView, raw: String?): Boolean =
+        when (browserLinkAction(raw)) {
+            BrowserLinkAction.LOAD_IN_WEBVIEW -> false
+            BrowserLinkAction.BLOCK -> {
+                FileLog.log("browser", "已拦截不安全的链接 scheme: " + browserLinkScheme(raw).orEmpty())
+                true
+            }
+            BrowserLinkAction.OPEN_EXTERNAL -> {
+                openExternalLink(view, raw.orEmpty())
+                true
+            }
         }
-        runCatching {
-            view.context.startActivity(Intent(Intent.ACTION_VIEW, uri))
-        }.onFailure { FileLog.log("browser", "外部 scheme 打不开: " + scheme) }
-        return true
+
+    /** 用系统隐式 Intent 唤起已安装应用；没有可用目标时只记日志，不覆盖当前页面。 */
+    private fun openExternalLink(view: WebView, raw: String) {
+        val scheme = browserLinkScheme(raw) ?: return
+        val intent = if (scheme == "intent") {
+            intentFromUri(raw)
+        } else {
+            runCatching { Intent(Intent.ACTION_VIEW, Uri.parse(raw)) }.getOrNull()
+        }
+        if (intent == null) {
+            FileLog.log("browser", "外部链接解析失败: " + scheme)
+            return
+        }
+        intent.addCategory(Intent.CATEGORY_BROWSABLE)
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching { view.context.startActivity(intent) }
+            .onFailure { FileLog.log("browser", "外部 scheme 打不开: " + scheme) }
+    }
+
+    /**
+     * 解析 `intent://` 链接：只接受查看动作，清掉显式组件与选择器，保留 scheme、数据与包名，
+     * 让系统按已安装应用的 intent-filter 做隐式匹配。
+     */
+    private fun intentFromUri(raw: String): Intent? {
+        val intent = runCatching { Intent.parseUri(raw, Intent.URI_INTENT_SCHEME) }.getOrNull() ?: return null
+        if (intent.action != null && intent.action != Intent.ACTION_VIEW) return null
+        val data = intent.dataString
+        if (data != null && browserLinkAction(data) == BrowserLinkAction.BLOCK) return null
+        intent.action = Intent.ACTION_VIEW
+        intent.component = null
+        intent.selector = null
+        // 网页来源的 intent 不得携带本应用的 URI 授权，避免读权限被顺带转交给目标应用。
+        intent.flags = intent.flags and URI_GRANT_FLAGS.inv()
+        return intent
     }
 }
 
-private val EXTERNAL_SCHEMES = setOf("mailto", "tel", "market")
+/** 只用于剥离网页来源 Intent 的 URI 授权旗标。 */
+private const val URI_GRANT_FLAGS =
+    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+        Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+        Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
 
 /** 长按菜单的待展示数据：链接类四项、图片类三项，浏览页按 [linkUrl] 与 [imageUrl] 分派。 */
 internal data class WebLongPressMenu(

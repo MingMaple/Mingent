@@ -30,9 +30,10 @@ object DownloadControlImpl : DownloadControl {
     private fun appOrNull(): Context? = app
 
     private fun unavailable(): DomResult =
-        DomResult.Failure("E_SERVICE_UNAVAILABLE", "下载服务尚未就绪：该错误不能通过调整参数解决，请稍后重试")
+        DomResult.Failure("E_SERVICE_UNAVAILABLE", "下载服务尚未就绪：该错误不能通过调整参数解决，请重启应用后再试")
 
     override suspend fun start(
+        sessionId: String,
         url: String,
         targetFile: File?,
         name: String?,
@@ -46,7 +47,7 @@ object DownloadControlImpl : DownloadControl {
         }
         val count = connections.coerceIn(1, DownloadEngine.MAX_CONNECTIONS)
         val record = if (targetFile != null) {
-            DownloadHub.startToFile(context, url, targetFile, count, DownloadHub.SCOPE_ASSISTANT)
+            DownloadHub.startToFile(context, url, targetFile, count, DownloadHub.SCOPE_ASSISTANT, sessionId = sessionId)
         } else {
             DownloadHub.startPublic(
                 context = context,
@@ -55,7 +56,8 @@ object DownloadControlImpl : DownloadControl {
                 mime = null,
                 subDir = "",
                 scope = DownloadHub.SCOPE_ASSISTANT,
-                connections = count
+                connections = count,
+                sessionId = sessionId
             )
         } ?: return DomResult.Failure("E_DOWNLOAD_START_FAILED", "无法开始下载：请检查下载地址与应用运行状态后重试")
         // 有上限地等待完成或失败；超时仍返回任务 id 与当前状态，后续用 status 查询
@@ -70,15 +72,15 @@ object DownloadControlImpl : DownloadControl {
         return payloadOf(context, latest)
     }
 
-    override suspend fun status(id: Long): DomResult {
+    override suspend fun status(sessionId: String, id: Long): DomResult {
         val context = appOrNull() ?: return unavailable()
-        val record = DownloadStore.find(context, id) ?: return notFound(id)
+        val record = ownedRecord(context, sessionId, id) ?: return notFound(id)
         return payloadOf(context, record)
     }
 
-    override suspend fun pause(id: Long): DomResult {
+    override suspend fun pause(sessionId: String, id: Long): DomResult {
         val context = appOrNull() ?: return unavailable()
-        val record = DownloadStore.find(context, id) ?: return notFound(id)
+        val record = ownedRecord(context, sessionId, id) ?: return notFound(id)
         if (!record.managed) {
             return DomResult.Failure("E_NOT_SUPPORTED", "旧版系统下载记录不支持暂停：请提示用户在系统下载管理中处理")
         }
@@ -86,9 +88,9 @@ object DownloadControlImpl : DownloadControl {
         return payloadOf(context, record)
     }
 
-    override suspend fun resume(id: Long): DomResult {
+    override suspend fun resume(sessionId: String, id: Long): DomResult {
         val context = appOrNull() ?: return unavailable()
-        val record = DownloadStore.find(context, id) ?: return notFound(id)
+        val record = ownedRecord(context, sessionId, id) ?: return notFound(id)
         if (!record.managed) {
             return DomResult.Failure("E_NOT_SUPPORTED", "旧版系统下载记录不支持继续或重试")
         }
@@ -96,9 +98,9 @@ object DownloadControlImpl : DownloadControl {
         return payloadOf(context, record)
     }
 
-    override suspend fun cancel(id: Long): DomResult {
+    override suspend fun cancel(sessionId: String, id: Long): DomResult {
         val context = appOrNull() ?: return unavailable()
-        DownloadStore.find(context, id) ?: return notFound(id)
+        ownedRecord(context, sessionId, id) ?: return notFound(id)
         DownloadHub.cancel(context, id)
         return DomResult.Ok(
             JSONObject()
@@ -111,6 +113,13 @@ object DownloadControlImpl : DownloadControl {
 
     private fun notFound(id: Long): DomResult =
         DomResult.Failure("E_NOT_FOUND", "下载记录里没有这个 id：" + id + "；请使用 start 返回的 id 查询")
+
+    private fun ownedRecord(context: Context, sessionId: String, id: Long): DownloadRecord? {
+        val record = DownloadStore.find(context, id) ?: return null
+        if (record.scope != DownloadHub.SCOPE_ASSISTANT) return null
+        if (record.sessionId.isNotBlank() && sessionId.isNotBlank() && record.sessionId != sessionId) return null
+        return record
+    }
 
     private fun payloadOf(context: Context, record: DownloadRecord): DomResult {
         val state = DownloadHub.stateOf(context, record)

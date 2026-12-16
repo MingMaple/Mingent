@@ -94,7 +94,7 @@ object PathGate {
     /**
      * [file] 相对 [root] 的层级深度：root 本身 0，直接子项 1，依此类推；不在 root 下返回 -1。
      *
-     * 采用「就近规范化」而非严格 canonical：删除目标常常尚不存在（路径拼写错误或刚被删除），
+     * 采用「就近规范化」而不是严格 canonical：删除目标常常尚不存在（路径拼写错误或刚被删除），
      * 此时仍需按其意图位置判断深度。
      */
     fun depthFrom(root: File, file: File): Int {

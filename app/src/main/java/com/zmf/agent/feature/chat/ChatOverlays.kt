@@ -24,15 +24,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.zmf.agent.capability.subagent.SubAgentRegistry
 import com.zmf.agent.core.model.TextMode
+import com.zmf.agent.uikit.components.SubAgentPanel
 import com.zmf.agent.uikit.theme.Motion
 import kotlinx.coroutines.CoroutineScope
 import java.io.File
 
 /**
- * 子任务面板：透明遮罩铺满全屏并优先消费「点击外部」的点击，卡片浮于其上。
+ * 顶栏子智能体面板：透明遮罩铺满全屏并优先消费「点击外部」的点击，卡片浮于其上。
  *
- * 仅读取 SubAgentRegistry 的快照，不触碰 ViewModel 的任何状态；其为全屏页之下的浮层，
- * 因此单独组合并在页面层之前调用，层序与拆分前一致。
+ * 面板组件与上下文洞察页共用同一份；用户侧只保留进入成员一个动作。
  */
 @Composable
 internal fun BoxScope.ChatSubAgentPanel(
@@ -55,14 +55,16 @@ internal fun BoxScope.ChatSubAgentPanel(
                 ) { subAgentPanelOpen = false }
         )
         SubAgentPanel(
-            entries = subAgentEntries,
+            // 归档成员只在洞察页成员列表之外不再出现：顶栏面板只列未归档成员，
+            // 归档后的成员数据与统计仍保留在摘要索引中，恢复后自然重新出现。
+            rows = subAgentEntries.filterNot { it.archived }.map { it.toPanelRow() },
             onOpen = { id ->
                 subAgentPanelOpen = false
                 subAgentDetailId = id
+                ui.subAgentTraceOpen.value = false
+                ui.subAgentReturnToInsight.value = false
                 page = AppPage.SUBAGENT
             },
-            // 清理后无需手动刷新：clearFinished 会将版本号 +1，上方订阅自行取回新快照
-            onClearFinished = { SubAgentRegistry.clearFinished() },
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .padding(top = with(LocalDensity.current) { topBarHeightPx.toDp() }, end = 12.dp)
@@ -125,7 +127,7 @@ internal fun BoxScope.ChatOverlays(
                     imageMenuVisible = false
                     saveImageFromChat(context, scope, imageRoot, target.relPath)
                 },
-                MenuAction("回滚到此处") {
+                MenuAction("回滚到这条提问") {
                     rollbackUserIndex = target.userIndex
                     imageMenuVisible = false
                 }

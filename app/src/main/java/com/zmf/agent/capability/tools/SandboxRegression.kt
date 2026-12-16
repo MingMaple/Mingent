@@ -89,7 +89,10 @@ object SandboxRegression {
             }
             passed to total
         } catch (e: Exception) {
-            FileLog.log(TAG, "回归自检异常：" + e)
+            // 自检本身没跑完时，任何「放行」结论都同样不可信；与关键用例失败一样停用删除能力
+            val reason = "回归自检异常：" + (e.message ?: e.javaClass.simpleName)
+            HighRiskGate.disableDeletion(reason)
+            FileLog.log(TAG, "回归自检异常，删除能力已停用：" + e)
             0 to 0
         } finally {
             // 用例期间多次绑定假环境：执行完毕后必须重新绑定真实设备，否则后续工具会按假路径判定
@@ -599,7 +602,7 @@ object SandboxRegression {
     /**
      * 共享存储中的文件（`/sdcard/Download` 一类）：首轮按单个文件判为安全档，回收站进不去时才升确认档。
      *
-     * 这条链路正是第十五批缺陷的现场（2026-11-24 07:35）：首轮不问码，回收站失败后问码，
+     * 这条路径正是第十五批缺陷的现场（2026-11-24 07:35）：首轮不问码，回收站失败后问码，
      * 用户发回码后原样重试。用例逐段钉住四个事实——首轮不签发、失败后签发、发码后放行、
      * 同一码不能再用；放行那一条同时检查结论带文案（确认档不允许出现「没有话可说」的判定，
      * 历史缺陷正是从这种空文案的兜底里长出来的）。

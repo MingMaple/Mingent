@@ -4,15 +4,17 @@ import android.content.Context
 import com.zmf.agent.capability.config.ApiConfig
 import com.zmf.agent.capability.loop.AgentLoop
 import com.zmf.agent.capability.loop.AgentUi
+import com.zmf.agent.capability.loop.OutputTiming
 import com.zmf.agent.capability.prompt.PromptInput
 import com.zmf.agent.infra.llm.LlmProvider
-import com.zmf.agent.infra.llm.ProviderCatalog
-import com.zmf.agent.infra.llm.ProviderStore
 import com.zmf.agent.infra.llm.UsageBuckets
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.model.ChatMessage
 import com.zmf.agent.core.model.PermissionLevel
 import com.zmf.agent.core.model.ToolCall
+import com.zmf.agent.core.store.PlanStore
+import com.zmf.agent.core.store.SESSION_KIND_SUBAGENT
+import com.zmf.agent.core.store.SessionStore
 import com.zmf.agent.capability.tools.ToolContext
 import com.zmf.agent.capability.tools.ToolRegistry
 import com.zmf.agent.capability.tools.ToolResult
@@ -76,6 +78,11 @@ object SubAgentRunner {
     /** 并发闸拒绝的文案：新建与续聊共用，调用方原样交回模型。 */
     private val LIMIT_TEXT =
         "[E_LIMIT] 本会话同时运行的子智能体已达上限（" + MAX_PER_SESSION + " 个）；等其中某个结束后再试"
+
+    /** 活跃成员上限（含已完成与失败、不含已归档）与同时运行上限并存。 */
+    private val ACTIVE_LIMIT_TEXT =
+        "[E_LIMIT] 本会话活跃子智能体已达 " + SubAgentRegistry.MAX_ACTIVE +
+            " 个上限：先归档一个已结束的子智能体再新建"
 
     /**
      * 每会话并发计数（D4）：键为父会话 id，值为该会话当前在跑的子智能体数。
@@ -145,6 +152,7 @@ object SubAgentRunner {
      */
     fun cancelSession(context: Context, sessionId: String, reason: String = "已停止"): Int {
         if (sessionId.isBlank()) return 0
+        SubAgentRegistry.ensureLoaded(context)
         val targets = SubAgentRegistry.snapshot(sessionId).filter { it.state == SubAgentRegistry.RUNNING }
         if (targets.isEmpty()) return 0
         for (entry in targets) {
@@ -160,11 +168,23 @@ object SubAgentRunner {
         return targets.size
     }
 
-    /** 子智能体的系统提示词：它是独立执行者，不是聊天对象。 */
-    private const val CHILD_SYSTEM = "你是子智能体，独立完成父会话指派给你的调研/实现任务。\n" +
-        "- 不要开新的子智能体，也不要反过来让父会话替你决定，自己把任务做完。\n" +
-        "- 需要查证、看文件、改文件就自己用工具做，不要凭空猜。\n" +
-        "- 最终回复就是交给父会话的结论：直接给结果（做了什么、结论、关键文件或数据），不要客套，不要复述任务。"
+    /** 按 id 停止一条运行中的子智能体；跨会话或已结束返回 false，幂等。 */
+    fun cancel(
+        context: Context,
+        id: String,
+        sessionId: String,
+        reason: String = "已停止"
+    ): Boolean {
+        SubAgentRegistry.ensureLoaded(context)
+        val entry = SubAgentRegistry.find(id) ?: return false
+        if (entry.sessionId != sessionId) return false
+        if (entry.state != SubAgentRegistry.RUNNING) return false
+        SubAgentRegistry.stop(id, reason)
+        runningJobs.remove(id)?.cancel()
+        TerminalTool.releaseSubAgentChannel(context, sessionId, id)
+        FileLog.log(TAG, "按 id 停止子智能体 " + id + "，会话 " + sessionId, sessionId = sessionId, agentId = id)
+        return true
+    }
 
     /**
      * 跑一个子智能体，返回交给父会话的文本。
@@ -189,12 +209,25 @@ object SubAgentRunner {
         model: String? = null,
         multiTurn: Boolean = false
     ): SubAgentOutcome {
+        SubAgentRegistry.ensureLoaded(context)
+        if (SubAgentRegistry.activeCount(sessionId) >= SubAgentRegistry.MAX_ACTIVE) {
+            FileLog.log(TAG, "拒绝新建：活跃成员已达 " + SubAgentRegistry.MAX_ACTIVE + "，会话 " + sessionId.ifBlank { "default" })
+            return SubAgentOutcome("", ACTIVE_LIMIT_TEXT, false)
+        }
         if (!tryAcquire(sessionId)) {
             FileLog.log(TAG, "拒绝新建：「" + description.take(60) + "」，会话 " + sessionId.ifBlank { "default" })
             return SubAgentOutcome("", LIMIT_TEXT, false)
         }
         // 获取名额后才登记：被并发限制拒绝的请求不占用面板条目
         val id = SubAgentRegistry.begin(description, multiTurn, sessionId)
+        val childSessionId = createChildSession(context, sessionId, id, description)
+        if (childSessionId == null) {
+            val reason = "无法创建隐藏子会话，本次未启动"
+            SubAgentRegistry.fail(id, reason)
+            release(sessionId)
+            return SubAgentOutcome(id, FAIL_PREFIX + reason, false)
+        }
+        SubAgentRegistry.attachChildSession(id, childSessionId)
         track(id)
         try {
             // P31：会话与子智能体归属随行——按 sid / sa 可分别筛出会话与子任务全过程
@@ -217,7 +250,8 @@ object SubAgentRunner {
                     thinking = thinking,
                     thinkingEffort = thinkingEffort,
                     model = model,
-                    id = id
+                    id = id,
+                    childSessionId = childSessionId
                 )
             }
             // execute 用统一前缀表达失败（超时/异常走下面的 catch，不会到这里）
@@ -263,7 +297,7 @@ object SubAgentRunner {
         }
     }
 
-    /** 真正跑循环：新 messages、空界面、system 固定成 CHILD_SYSTEM（用 PromptInput 的整份覆盖实现）。 */
+    /** 真正跑循环：隐藏子会话的完整消息作为上下文，子智能体提示词由 SubAgentPrompt 组装。 */
     private suspend fun execute(
         context: Context,
         provider: LlmProvider,
@@ -276,41 +310,30 @@ object SubAgentRunner {
         thinking: Boolean?,
         thinkingEffort: String?,
         model: String?,
-        id: String
+        id: String,
+        childSessionId: String
     ): String {
-        // 三个覆盖项现读：父会话里刚切过的开关也要在这条子任务上生效
-        val useModel = model?.takeIf { it.isNotBlank() } ?: ApiConfig.loadModel(context)
-        val useThinking = thinking ?: ApiConfig.loadThinkingEnabled(context)
-        val useEffort = thinkingEffort ?: ApiConfig.loadThinkingEffort(context)
-        val messages = ArrayList<ChatMessage>()
-        val loop = AgentLoop(
+        val existing = runCatching {
+            SessionStore.loadOne(context.applicationContext, childSessionId)
+        }.getOrNull()
+        val messages = (existing?.messages ?: emptyList()).toMutableList()
+        runChildLoop(
+            context = context,
             provider = provider,
-            registry = tools,
-            model = useModel,
-            maxRounds = MAX_ROUNDS,
-            // systemOverride 使 PromptBuilder 仅输出这一份中文提示词，不拼接父会话的身份 / 环境段
-            promptProvider = { PromptInput(model = useModel, systemOverride = CHILD_SYSTEM) }
-        )
-        loop.run(
+            tools = tools,
+            permission = permission,
+            workspaceRoot = workspaceRoot,
+            parentSessionId = sessionId,
+            id = id,
+            childSessionId = childSessionId,
             messages = messages,
             userText = prompt,
-            thinking = useThinking,
-            // 思考关闭时 AgentLoop 本就不会发送该字段，此处照常传递即可
-            thinkingEffort = useEffort,
-            toolContext = ToolContext(
-                context = context,
-                permission = permission,
-                workspaceRoot = workspaceRoot,
-                sessionId = sessionId,
-                // 子智能体没有交互界面：依赖用户当场作答的工具据此拒绝
-                isSubAgent = true,
-                // 终端据此为每个子智能体分一条独立执行通道
-                agentId = id
-            ),
-            ui = RegistryUi(id)
+            fixedModel = model?.takeIf { it.isNotBlank() },
+            overrideThinking = thinking,
+            overrideEffort = thinkingEffort
         )
-        // 收尾前存一份对话记录：resume 拿它重建上下文，面板也读这份
-        SubAgentRegistry.attach(id, prompt, useModel, transcriptOf(messages))
+        // 内存面板记录保留一份文本摘要；完整正文以隐藏子会话为准
+        SubAgentRegistry.attach(id, prompt, model?.takeIf { it.isNotBlank() } ?: ApiConfig.loadModel(context), transcriptOf(messages))
         // 最后一轮可能只发起了工具调用、没有正文；取最后一条有内容的 assistant 消息
         val answer = messages.lastOrNull { it.role == "assistant" && it.content.isNotBlank() }
             ?.content
@@ -326,6 +349,133 @@ object SubAgentRunner {
             return FAIL_PREFIX + "没有产出任何结论"
         }
         return truncate(answer)
+    }
+
+    /** 新建隐藏子会话，继承父会话的运行根与偏好；返回子会话 id。 */
+    private fun createChildSession(
+        context: Context,
+        parentSessionId: String,
+        agentId: String,
+        description: String
+    ): String? {
+        val parent = runCatching { SessionStore.loadOne(context.applicationContext, parentSessionId) }.getOrNull()
+        val child = SessionStore.newSession(
+            storageId = parent?.storageId.orEmpty(),
+            blank = false,
+            listed = false,
+            permissionPreset = parent?.permissionPreset.orEmpty(),
+            reasoningEffort = parent?.reasoningEffort.orEmpty(),
+            kind = SESSION_KIND_SUBAGENT,
+            parentSessionId = parentSessionId,
+            subagentId = agentId
+        ).copy(
+            title = description.take(40),
+            workspaceId = parent?.workspaceId
+        )
+        val ok = runCatching { SessionStore.save(context.applicationContext, listOf(child)) }.isSuccess
+        if (!ok) {
+            FileLog.log(TAG, "创建隐藏子会话失败：" + agentId, sessionId = parentSessionId, agentId = agentId)
+            return null
+        }
+        return child.id
+    }
+
+    /** 为已有成员取得/补建隐藏子会话；旧数据没有子会话时按登记文本补一份。 */
+    private fun ensureChildSession(context: Context, entry: SubAgentRegistry.Entry, parentSessionId: String): String? {
+        val existingId = entry.childSessionId
+        if (existingId.isNotBlank() && runCatching { SessionStore.loadOne(context.applicationContext, existingId) }.getOrNull() != null) {
+            return existingId
+        }
+        val childId = createChildSession(context, parentSessionId, entry.id, entry.description) ?: return null
+        val reconstructed = entry.transcript.map { ChatMessage(role = it.role, content = it.text) }
+        if (reconstructed.isNotEmpty()) {
+            val child = runCatching { SessionStore.loadOne(context.applicationContext, childId) }.getOrNull()
+            if (child != null) {
+                runCatching { SessionStore.save(context.applicationContext, listOf(child.copy(messages = reconstructed))) }
+            }
+        }
+        SubAgentRegistry.attachChildSession(entry.id, childId)
+        return childId
+    }
+
+    /** 子智能体上下文循环：普通压缩、父会话锁隔离、每次请求读取主会话模型与思考强度。 */
+    private suspend fun runChildLoop(
+        context: Context,
+        provider: LlmProvider,
+        tools: ToolRegistry,
+        permission: PermissionLevel,
+        workspaceRoot: File,
+        parentSessionId: String,
+        id: String,
+        childSessionId: String,
+        messages: MutableList<ChatMessage>,
+        userText: String?,
+        fixedModel: String?,
+        overrideThinking: Boolean?,
+        overrideEffort: String?
+    ) {
+        val runtime = SubAgentContextRuntime(
+            context = context,
+            agentId = id,
+            parentSessionId = parentSessionId,
+            childSessionId = childSessionId,
+            messages = messages,
+            toolsProvider = { tools }
+        )
+        runtime.markTurnStart()
+        SubAgentContextRuntimeRegistry.register(runtime)
+        try {
+            val fixedThinking = if (overrideThinking != null || overrideEffort != null) {
+                val base = runtime.thinking()
+                (overrideThinking ?: base.first) to (overrideEffort ?: base.second)
+            } else {
+                null
+            }
+            val modelNow = { fixedModel ?: runtime.model() }
+            val thinkingNow = { fixedThinking ?: runtime.thinking() }
+            val initialThinking = thinkingNow()
+            val ui = RegistryUi(id, runtime)
+            // 回合开局先判一次水位：续聊、大历史或模型窗口变小都在首请求前压好
+            runtime.compactAtStepBoundary(parentSessionId)
+            val loop = AgentLoop(
+                provider = provider,
+                registry = tools,
+                model = modelNow(),
+                maxRounds = MAX_ROUNDS,
+                requestModel = modelNow,
+                requestThinking = thinkingNow,
+                contextPolicy = { runtime.policy() },
+                contextState = { runtime.summaryState() },
+                promptProvider = { PromptInput(model = modelNow(), systemOverride = runtime.systemPrompt()) },
+                windowTokens = { runtime.windowTokens() },
+                contextGate = { runtime }
+            )
+            loop.run(
+                messages = messages,
+                userText = userText,
+                thinking = initialThinking.first,
+                thinkingEffort = initialThinking.second,
+                toolContext = ToolContext(
+                    context = context,
+                    permission = permission,
+                    workspaceRoot = workspaceRoot,
+                    sessionId = parentSessionId,
+                    isSubAgent = true,
+                    agentId = id,
+                    planMode = PlanStore.load(context.applicationContext)
+                ),
+                ui = ui,
+                onCheckpoint = { runtime.persist() },
+                onOverflow = { runtime.onOverflowCompaction() }
+            )
+            ui.flushTiming()
+            runtime.markTurnCommitted()
+            runtime.persist()
+        } finally {
+            SubAgentContextRuntimeRegistry.unregister(id, runtime)
+            // 子智能体正文只在运行期间需要完整驻留；收尾后连同 SessionStore 折叠缓存一并释放。
+            SessionStore.evictFoldCache(childSessionId)
+        }
     }
 
     /**
@@ -344,8 +494,9 @@ object SubAgentRunner {
         workspaceRoot: File,
         sessionId: String
     ): SubAgentOutcome {
+        SubAgentRegistry.ensureLoaded(context)
         val entry = SubAgentRegistry.find(id)
-            ?: return SubAgentOutcome(id, "子智能体不存在（App 重启后子智能体不保留）", false)
+            ?: return SubAgentOutcome(id, "子智能体不存在：用 list_agents 核对 id 后重试", false)
         // P24 归属校验：子智能体只属于创建它的会话，其他会话（包括 peer 会话）不得续聊。
         // 顺序固定：归属先于配额，避免先占名额后发现归属不对。旧记录无会话标记（空串）时不拦截。
         if (entry.sessionId.isNotEmpty() && entry.sessionId != sessionId) {
@@ -361,6 +512,9 @@ object SubAgentRunner {
         if (entry.state == SubAgentRegistry.RUNNING) {
             return SubAgentOutcome(id, "该子智能体正在运行，等它结束再发", false)
         }
+        if (entry.archived) {
+            return SubAgentOutcome(id, "该子智能体已归档：请先让助手恢复后再续聊", false)
+        }
         if (!tryAcquire(sessionId)) {
             FileLog.log(TAG, "拒绝续聊：" + id + "，会话 " + sessionId.ifBlank { "default" })
             return SubAgentOutcome(id, LIMIT_TEXT, false)
@@ -369,39 +523,34 @@ object SubAgentRunner {
             SubAgentRegistry.markRunning(id)
             track(id)
             FileLog.log(TAG, "续聊子智能体 " + id + "，会话 " + sessionId.ifBlank { "default" })
-            // 沿用登记时的模型：中途更换模型会使其前后行为明显不一致
-            val useModel = entry.model.takeIf { it.isNotBlank() } ?: ApiConfig.loadModel(context)
-            val useThinking = ApiConfig.loadThinkingEnabled(context)
-            val useEffort = ApiConfig.loadThinkingEffort(context)
-            val messages = ArrayList<ChatMessage>()
-            // 只回放正文：带 tool_calls 回来会伪造出对不上的 tool_call id
-            for (turn in entry.transcript) {
-                messages.add(ChatMessage(role = turn.role, content = turn.text))
+            val childSessionId = ensureChildSession(context, entry, sessionId)
+                ?: return SubAgentOutcome(id, FAIL_PREFIX + "隐藏子会话不存在或无法创建", false)
+            val child = runCatching {
+                SessionStore.loadOne(context.applicationContext, childSessionId)
+            }.getOrNull()
+            val messages = if (child != null && child.messages.isNotEmpty()) {
+                child.messages.toMutableList()
+            } else {
+                entry.transcript.map { ChatMessage(role = it.role, content = it.text) }.toMutableList()
             }
-            val loop = AgentLoop(
-                provider = provider,
-                registry = tools,
-                model = useModel,
-                maxRounds = MAX_ROUNDS,
-                promptProvider = { PromptInput(model = useModel, systemOverride = CHILD_SYSTEM) },
-                windowTokens = { ProviderCatalog.contextWindowOf(ProviderStore.current(context), useModel) }
-            )
-            val answer = withTimeout(TIMEOUT_MS.toLong()) {
-                loop.run(
+            withTimeout(TIMEOUT_MS.toLong()) {
+                runChildLoop(
+                    context = context,
+                    provider = provider,
+                    tools = tools,
+                    permission = permission,
+                    workspaceRoot = workspaceRoot,
+                    parentSessionId = sessionId,
+                    id = id,
+                    childSessionId = childSessionId,
                     messages = messages,
                     userText = text,
-                    thinking = useThinking,
-                    thinkingEffort = useEffort,
-                    toolContext = ToolContext(
-                        context = context,
-                        permission = permission,
-                        workspaceRoot = workspaceRoot,
-                        sessionId = sessionId,
-                        isSubAgent = true,
-                        agentId = id
-                    ),
-                    ui = RegistryUi(id)
+                    fixedModel = null,
+                    overrideThinking = null,
+                    overrideEffort = null
                 )
+            }
+            val answer = run {
                 messages.lastOrNull { it.role == "assistant" && it.content.isNotBlank() }
                     ?.content
                     .orEmpty()
@@ -475,7 +624,14 @@ object SubAgentRunner {
      *
      * 每执行一轮即更新 [SubAgentRegistry]，面板才能实时显示「running · 第 N 轮」。
      */
-    private class RegistryUi(private val id: String) : AgentUi {
+    private class RegistryUi(
+        private val id: String,
+        private val runtime: SubAgentContextRuntime
+    ) : AgentUi {
+        private var modelMillis = 0L
+        private var toolMillis = 0L
+        private var outputTiming: OutputTiming? = null
+
         override fun onRound(round: Int) {
             SubAgentRegistry.progress(id, round)
         }
@@ -484,7 +640,35 @@ object SubAgentRunner {
 
         override fun onToolFinished(call: ToolCall, result: ToolResult) {}
 
-        override fun onUsage(usage: UsageBuckets) {}
+        override fun onUsage(usage: UsageBuckets) {
+            runtime.recordUsage(usage)
+        }
+
+        override fun onTiming(modelMillis: Long, toolMillis: Long) {
+            this.modelMillis = modelMillis
+            this.toolMillis = toolMillis
+        }
+
+        override fun onOutputTiming(timing: OutputTiming) {
+            outputTiming = timing
+        }
+
+        /** 一轮收尾把时间账与工具调用次数写入子会话与统计摘要。 */
+        fun flushTiming() {
+            val timing = outputTiming
+            runtime.recordTiming(
+                modelMs = modelMillis,
+                toolMs = toolMillis,
+                toolCalls = timing?.toolCalls ?: 0,
+                ttftMillis = timing?.ttftMillis ?: 0L,
+                ttftCount = timing?.ttftCount ?: 0,
+                genMillis = timing?.genMillis ?: 0L,
+                genTokens = timing?.genTokens ?: 0,
+                reasoningMillis = timing?.reasoningMillis ?: 0L,
+                textMillis = timing?.textMillis ?: 0L,
+                toolArgMillis = timing?.toolArgMillis ?: 0L
+            )
+        }
 
         override fun onError(message: String) {
             FileLog.log(TAG, "子智能体内部提示：" + message)

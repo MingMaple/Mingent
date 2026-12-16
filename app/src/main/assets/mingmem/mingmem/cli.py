@@ -100,7 +100,7 @@ def build_parser():
     common.add_argument("--quiet", action="store_true", default=argparse.SUPPRESS,
                         help="静默（不打印正常输出）")
     common.add_argument("--vector", action="store_true", default=argparse.SUPPRESS,
-                        help="启用稠密通道（0.3.0 起默认已启用；本开关用于显式要求，缺依赖时报错而不是静默降级）")
+                        help="启用稠密通道（0.3.0 起默认已启用；本开关用于显式要求，缺依赖时报错，不静默降级）")
     parser = argparse.ArgumentParser(
         prog="mingmem", parents=[common],
         description="记忆内核 CLI：事件流为唯一真相源，SQLite 为可重建投影。")

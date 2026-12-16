@@ -109,7 +109,7 @@ class LlmConfigController(
         if (newModel == model) return
         model = newModel
         ApiConfig.saveModel(appContext, newModel)
-        // 使用 rebuildPipeline 而非 rebuildClient：后者会重新读取模型，
+        // 使用 rebuildPipeline 而不是 rebuildClient：后者会重新读取模型，
         // 而「记录的模型不在 provider 的模型列表中即回退第一个」会静默修改刚选的值
         rebuildPipeline()
         FileLog.log("api", "模型切到 " + newModel)

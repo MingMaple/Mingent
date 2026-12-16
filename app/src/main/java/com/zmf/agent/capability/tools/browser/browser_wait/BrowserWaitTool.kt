@@ -8,6 +8,7 @@ import com.zmf.agent.capability.tools.browser.support.control
 import com.zmf.agent.capability.tools.browser.support.textOrNull
 import com.zmf.agent.capability.tools.browser.support.toToolResult
 import com.zmf.agent.capability.tools.browser.support.unavailable
+import com.zmf.agent.capability.tools.browser.support.webTagSessionId
 import com.zmf.agent.core.model.PermissionLevel
 import org.json.JSONObject
 
@@ -44,6 +45,6 @@ class BrowserWaitTool : Tool {
         }
         val timeoutMs = args.optLong("timeout_ms", 5000L).coerceIn(1L, 120_000L)
         val web = control() ?: return unavailable()
-        return web.act(ctx.sessionId, null, DomAction.Wait(ms, selector, text, timeoutMs)).toToolResult()
+        return web.act(ctx.webTagSessionId(), null, DomAction.Wait(ms, selector, text, timeoutMs)).toToolResult()
     }
 }

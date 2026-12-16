@@ -19,7 +19,7 @@ data class PromptSection(val order: Int, val name: String, val text: String)
  * - 边界排在环境之后、工具总则之前：判定类要早于描述类（长上下文里中间位置最容易被忽略，
  *   硬约束必须靠前）。
  *
- * **只进尾部快照的（易变层）**：权限档、工作区路径、计划模式、当前时间、摘要。
+ * **只进尾部快照的（易变层）**：权限档、计划模式、工作区路径、当前时间、当前目标。
  * 若放入 system 段，任何时间变化都会导致整份缓存失效。
  */
 object PromptOrders {

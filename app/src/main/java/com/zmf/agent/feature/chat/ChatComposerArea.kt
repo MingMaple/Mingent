@@ -33,20 +33,18 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.zmf.agent.core.model.PermissionLevel
 import com.zmf.agent.core.model.SessionPreference
 import com.zmf.agent.core.store.GoalPhase
 import com.zmf.agent.core.store.TodoStore
 import com.zmf.agent.capability.tools.displayName
 import com.zmf.agent.capability.tts.TtsRuntime
-import com.zmf.agent.feature.chat.ChatComposer
 import com.zmf.agent.feature.chat.ComposerCommand
 import com.zmf.agent.feature.chat.ComposerStatus
 import com.zmf.agent.feature.chat.ContextUsageInfo
-import com.zmf.agent.infra.llm.ProviderCatalog
 import com.zmf.agent.uikit.theme.Palette
 import com.zmf.agent.uikit.theme.UiColors
 import com.zmf.agent.uikit.gesture.blockHorizontalAtEdge
-import com.zmf.agent.uikit.common.NoticeCenter
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -58,7 +56,7 @@ import java.util.Locale
  * 提示条与输入容器是**同级**子项，中间留 8dp：提示条属于「输入框以外的状态」，
  * 不能画进输入容器的底色里，否则会被读成输入框的一部分（与 DSH 同构）。
  *
- * 均在 Column 中按顺序堆叠，均不使用 `weight`，因此为普通组合而非作用域扩展。
+ * 均在 Column 中按顺序堆叠，均不使用 `weight`，因此为普通组合而不是作用域扩展。
  */
 @Composable
 internal fun ChatComposerArea(
@@ -150,57 +148,9 @@ internal fun ChatComposerArea(
             messageTokens = contextBreakdownNow.messageTokens
         )
     }
-    // 服务商列表只在设置页改动后换实例（ProviderStore 每次返回新的不可变列表），据此缓存。
-    // 关掉的 provider 不进面板：它们的端点与密钥已被用户停用
-    val quickProviders = remember(viewModel.providers) {
-        viewModel.providers.filter { it.enabled }.map { QuickProvider(it.id, it.name, it.models) }
-    }
-    // 当前模型是否公布思考档位：一级窗据此决定是否显示「推理等级」行
-    val hasThinkingLevels = remember(
-        viewModel.providers,
-        viewModel.currentProviderId,
-        viewModel.model
-    ) {
-        val provider = viewModel.providers.firstOrNull { it.id == viewModel.currentProviderId }
-        provider != null &&
-            ProviderCatalog.thinkingLevelsOf(provider, viewModel.model).isNotEmpty()
-    }
-    // 二级窗就地展开：选择后即生效并收起，无需离开对话进入设置页
-    val quickSheet = remember(
-        quickProviders,
-        hasThinkingLevels,
-        viewModel.currentProviderId,
-        viewModel.model,
-        viewModel.thinkingEffort,
-        viewModel.thinkingEnabled
-    ) {
-        QuickSheetState(
-            providers = quickProviders,
-            currentProviderId = viewModel.currentProviderId,
-            currentModelId = viewModel.model,
-            effort = viewModel.thinkingEffort,
-            thinkingEnabled = viewModel.thinkingEnabled,
-            hasThinkingLevels = hasThinkingLevels,
-            onPickModel = { providerId, modelId ->
-                // 先切换服务商再切换模型：切换服务商会将模型重置为其上次使用项，
-                // 顺序相反时该步骤会被覆盖，用户点击后看似未生效
-                if (providerId.isNotBlank() && providerId != viewModel.currentProviderId) {
-                    viewModel.selectProvider(providerId)
-                }
-                viewModel.applyModel(modelId)
-            },
-            onPickEffort = { key ->
-                if (key == SessionPreference.EFFORT_OFF) {
-                    if (viewModel.thinkingEnabled) viewModel.toggleThinking()
-                } else {
-                    // 选择具体档位本身即意味着「启用思考」：自「关」直接点「最高」应为启用 + 最高，
-                    // 而非保存档位但仍处于关闭
-                    if (!viewModel.thinkingEnabled) viewModel.toggleThinking()
-                    viewModel.chooseThinkingEffort(key)
-                }
-            }
-        )
-    }
+    // 模型 / 推理等级二级窗的数据与回调；主会话与子智能体页共用同一份实现。
+    val quickSheet = rememberComposerQuickSheet(viewModel)
+    val pendingAsk = QuestionCenter.activeFor(viewModel.currentSessionId)
 
     Column(modifier = Modifier.fillMaxWidth()) {
         if (activityNow != null || errorNow != null || pendingEntries.isNotEmpty() ||
@@ -338,84 +288,60 @@ internal fun ChatComposerArea(
                 .fillMaxWidth()
                 .onGloballyPositioned { inputBarHeightPx = it.size.height }
         ) {
-                    // 未决提问期间：输入框照常可输入，但发送/插话键禁用（停止键仍可点，用来结束本轮）
-                    val pendingAsk = QuestionCenter.activeFor(viewModel.currentSessionId)
-                    ChatComposer(
-                        value = viewModel.inputText,
-                        onValueChange = { viewModel.updateInput(it) },
-                        // 回合状态机：运行 / 中止中 / 空闲（停止后的收尾期间停在「中止中」）
-                        turnPhase = viewModel.turnPhase,
-                        // 仅挂载图片/文件、未输入文字也视为可发送：发送键此前仅按文本判断可发送
-                        hasAttachment = viewModel.attachments.isNotEmpty() ||
-                            viewModel.pendingImages.isNotEmpty(),
-                        planMode = viewModel.planMode,
-                        // 目标激活时输入框右侧才显示图标；流程结束（complete/pause）后 ViewModel 会将 goal 置为非 ACTIVE，图标自动消失
-                        activeGoal = viewModel.goal?.phase == GoalPhase.ACTIVE,
-                        skills = viewModel.skillNames,
-                        // 技能不走命令枚举：面板将技能名传入，此处仅补充为 /名字 交由用户继续填写
-                        onSkillPick = { name -> viewModel.updateInput(TextFieldValue("/" + name)) },
-                        busyMode = viewModel.busyMode,
-                        permissionLabel = viewModel.permissionLevel.displayName(),
-                        permissionLevel = viewModel.permissionLevel,
-                        queue = viewModel.pendingQueue.toList(),
-                        // 「编辑」= 从队列取出并回填输入框：正文与附件一起回来，避免同一内容被发送两次
-                        onEditQueued = { queued ->
-                            viewModel.takeBackQueued(queued.id)
-                        },
-                        onDeleteQueued = { queued -> viewModel.deleteQueued(queued.id) },
-                        onSendQueued = { queued -> viewModel.sendQueuedNow(queued.id, scope) },
-                        // 长按发送键：把队列整体插话发送（DSH 的 Ctrl/Cmd+Enter）
-                        onSteerAll = { viewModel.steerAllQueued(scope) },
-                        onPlus = {},
-                        // 本项目未提供「@」会话/文件的补全列表，「@」当前等同「选择文件」
-                        onMention = { onPickFile() },
-                        onSend = {
-                            // 用户主动发送 = 需回到对话底部；否则在向上翻阅时发送消息后仍停留在原位置
+                    val mainBinding = object : ComposerBinding {
+                        override val value = viewModel.inputText
+                        override val turnPhase = viewModel.turnPhase
+                        override val hasAttachment =
+                            viewModel.attachments.isNotEmpty() || viewModel.pendingImages.isNotEmpty()
+                        override val planMode = viewModel.planMode
+                        override val activeGoal = viewModel.goal?.phase == GoalPhase.ACTIVE
+                        override val busyMode = viewModel.busyMode
+                        override val permissionLabel = viewModel.permissionLevel.displayName()
+                        override val permissionLevel = viewModel.permissionLevel
+                        override val skills = viewModel.skillNames
+                        override val queue = viewModel.pendingQueue.toList()
+                        override val status = composerStatus
+                        override val stats = composerStats
+                        override val usage = contextUsage
+                        override val modelLabel = modelDisplayName(viewModel.model)
+                        override val effortLabel = effortDisplayName(
+                            if (viewModel.thinkingEnabled) viewModel.thinkingEffort else SessionPreference.EFFORT_OFF
+                        )
+                        override val quick = quickSheet
+                        override val inputEnabled = true
+                        override val modelEnabled = true
+                        override val permissionEnabled = true
+                        override val allowedCommands: Set<ComposerCommand>? = null
+                        override val placeholderOverride: String? = null
+                        override val sendBlocked = pendingAsk != null
+
+                        override fun onValueChange(value: TextFieldValue) = viewModel.updateInput(value)
+                        override fun onEditQueued(message: QueuedMessage) = viewModel.takeBackQueued(message.id)
+                        override fun onDeleteQueued(message: QueuedMessage) = viewModel.deleteQueued(message.id)
+                        override fun onSendQueued(message: QueuedMessage) =
+                            viewModel.sendQueuedNow(message.id, scope)
+
+                        override fun onPlus() = Unit
+                        override fun onMention() = onPickFile()
+                        override fun onSend() {
                             wasAtBottom = true
                             val text = viewModel.inputText.text
                             if (text.isNotBlank() || viewModel.attachments.isNotEmpty() ||
                                 viewModel.pendingImages.isNotEmpty()
                             ) {
-                                // 空闲 = 直接发送；流式中按「繁忙时发送行为」排队或插话（与停止不同）
                                 viewModel.sendWhileBusy(text, scope)
                                 viewModel.updateInput(TextFieldValue(""))
                             } else if (viewModel.pendingQueue.isNotEmpty()) {
-                                // 草稿为空而队列非空：发送键此时就是「发送排队消息」，
-                                // 与输入框的占位提示一致（此前此处不执行任何操作，点击后没有反馈）
                                 viewModel.sendQueuedNow(viewModel.pendingQueue.first().id, scope)
                             }
-                        },
-                        onStop = { viewModel.stop() },
-                        // 面板入口交由 Composer：仅用于让父层铺设遮罩，不承担其他职责
-                        panelHost = composerPanel,
-                        // 未决提问：与「＋」等面板同一槽位、挂在输入条上方；提问期间输入条照常可用，
-                        // 输入区自己的面板让位（关闭只由超时或面板内动作结算）
-                        ask = pendingAsk,
-                        sendBlocked = pendingAsk != null,
-                        onAskAnswer = { selected, custom ->
-                            // 按提问自带的会话回传：期间用户若切走会话，作答仍须落到发起该提问的会话上
-                            QuestionCenter.activeFor(viewModel.currentSessionId)?.let { active ->
-                                QuestionCenter.answer(active.sessionId, selected, custom)
-                            }
-                        },
-                        // 叉号 = 放弃作答：按超时同一口径结算（工具收到 pending），面板随即消失
-                        onAskClose = {
-                            QuestionCenter.activeFor(viewModel.currentSessionId)?.let { active ->
-                                QuestionCenter.cancel(active.sessionId, "用户关闭提问面板")
-                            }
-                        },
-                        // 翻页器：只换展示位置，不作答；按题保存的草稿在面板内自行保留
-                        onAskGoto = { index ->
-                            QuestionCenter.activeFor(viewModel.currentSessionId)?.let { active ->
-                                QuestionCenter.goto(active.sessionId, index)
-                            }
-                        },
-                        onPermissionPick = { level -> viewModel.setPermission(level) },
-                        onComposerCommand = { command ->
+                        }
+
+                        override fun onSteerAll() = viewModel.steerAllQueued(scope)
+                        override fun onStop() = viewModel.stop()
+                        override fun onPermissionPick(level: PermissionLevel) = viewModel.setPermission(level)
+                        override fun onComposerCommand(command: ComposerCommand) {
                             when (command) {
                                 ComposerCommand.ADD_FILE -> onPickFile()
-                                // 目标已无对应页面：向输入框补充 /goal 模板，由用户继续填写内容后发送，
-                                // 实际解析交由数据层的斜杠命令（与面板「命令」组插入的模板同一来源，带尾随空格）
                                 ComposerCommand.ADD_GOAL -> viewModel.updateInput(
                                     TextFieldValue("/goal ", TextRange("/goal ".length))
                                 )
@@ -425,23 +351,37 @@ internal fun ChatComposerArea(
                                     val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
                                     onLogLaunch("mingent-logs-" + stamp + ".zip")
                                 }
-                                // 上下文仅保留「洞察」一个入口：从加号面板进入的同样为主页，返回时回主页
                                 ComposerCommand.CONTEXT -> openContextHub(true)
-                                // 控制台：进中转页（工作区文件 / 浏览器 / 新建终端，进入目标页后销毁中转页）
                                 ComposerCommand.CONSOLE -> ui.page.value = AppPage.CONSOLE
                             }
+                        }
+
+                        override fun onSkillPick(name: String) {
+                            viewModel.updateInput(TextFieldValue("/" + name))
+                        }
+
+                        override fun onOpenContextPage() = openContextHub(true)
+                    }
+                    BoundComposer(
+                        binding = mainBinding,
+                        modifier = Modifier,
+                        ask = pendingAsk,
+                        onAskAnswer = { selected, custom ->
+                            QuestionCenter.activeFor(viewModel.currentSessionId)?.let { active ->
+                                QuestionCenter.answer(active.sessionId, selected, custom)
+                            }
                         },
-                        status = composerStatus,
-                        stats = composerStats,
-                        usage = contextUsage,
-                        onOpenContextPage = { openContextHub(true) },
-                        // 当前模型显示名：除内置 DeepSeek 的两个别名外（自定义 provider）显示 id 本身
-                        modelLabel = modelDisplayName(viewModel.model),
-                        // 强度显示与设置-模型页共用一份标签（首字母大写），接口取值仅在数据层出现
-                        effortLabel = effortDisplayName(
-                            if (viewModel.thinkingEnabled) viewModel.thinkingEffort else SessionPreference.EFFORT_OFF
-                        ),
-                        quick = quickSheet
+                        onAskClose = {
+                            QuestionCenter.activeFor(viewModel.currentSessionId)?.let { active ->
+                                QuestionCenter.cancel(active.sessionId, "用户关闭提问面板")
+                            }
+                        },
+                        onAskGoto = { index ->
+                            QuestionCenter.activeFor(viewModel.currentSessionId)?.let { active ->
+                                QuestionCenter.goto(active.sessionId, index)
+                            }
+                        },
+                        panelHost = composerPanel
                     )
         }
     }

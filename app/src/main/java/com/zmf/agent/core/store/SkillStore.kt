@@ -149,7 +149,7 @@ object SkillStore {
             ZipInputStream(input.buffered()).use { zip ->
                 var entry = zip.nextEntry
                 while (entry != null) {
-                    if (++entries > MAX_ZIP_ENTRIES) error("压缩包内文件过多，已取消导入")
+                    if (++entries > MAX_ZIP_ENTRIES) error("压缩包内文件过多，已取消导入：请精简压缩包后重新导入")
                     val rawName = entry.name.replace('\\', '/')
                     if (rawName.startsWith("__MACOSX/") || rawName.contains("..")) {
                         zip.closeEntry(); entry = zip.nextEntry; continue
@@ -158,7 +158,7 @@ object SkillStore {
                     val stagingPath = staging.canonicalPath
                     val targetPath = target.canonicalPath
                     if (targetPath != stagingPath && !targetPath.startsWith(stagingPath + File.separator)) {
-                        error("压缩包含越界路径，已取消导入")
+                        error("压缩包含越界路径，已取消导入：请检查压缩包内容后重新打包")
                     }
                     if (entry.isDirectory) {
                         target.mkdirs()
@@ -223,16 +223,16 @@ object SkillStore {
         overwrite: Boolean = false
     ): Result<SkillEntry> = runCatching {
         val trimmedName = name.trim()
-        require(trimmedName.isNotEmpty()) { "名称不能为空" }
+        require(trimmedName.isNotEmpty()) { "名称不能为空：请填写技能名称后保存" }
         val desc = description.trim()
-        require(desc.isNotEmpty()) { "描述不能为空：模型据此判断何时使用该技能" }
+        require(desc.isNotEmpty()) { "描述不能为空：模型据此判断何时使用该技能，请填写后保存" }
         val text = body.trim()
-        require(text.isNotEmpty()) { "正文不能为空：技能缺少可执行的步骤" }
+        require(text.isNotEmpty()) { "正文不能为空：技能缺少可执行的步骤，请填写后保存" }
         require(text.toByteArray(Charsets.UTF_8).size <= MAX_SKILL_BYTES) { "正文超过 256KB，请拆分后再保存" }
 
         val existing = key?.takeIf { it.isNotBlank() }?.let { find(context, it) }
         val id = existing?.id ?: sanitizeId(trimmedName)
-        require(id.isNotEmpty()) { "名称里至少要有一个字母或数字" }
+        require(id.isNotEmpty()) { "名称里至少要有一个字母或数字：请修改名称后重试" }
         // 更新时允许改名：新名称若已被其他技能占用，不得产生两个同名技能
         if (existing != null && !overwrite) {
             val clash = find(context, trimmedName)
@@ -259,7 +259,7 @@ object SkillStore {
         }
         bumpRevision()
         FileLog.log(TAG, (if (conflict == null) "创建技能 " else "更新技能 ") + id)
-        parse(id, file.parentFile ?: root(context), file) ?: error("保存后解析失败")
+        parse(id, file.parentFile ?: root(context), file) ?: error("保存后解析失败：请检查 SKILL.md 的 frontmatter 是否有效")
     }.onFailure { FileLog.log(TAG, "保存失败：" + (it.message ?: it.javaClass.simpleName)) }
 
     /** 读原始全文（含 frontmatter），供 UI 编辑时回填。 */

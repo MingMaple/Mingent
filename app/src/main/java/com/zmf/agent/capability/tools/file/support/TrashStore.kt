@@ -14,7 +14,7 @@ import java.security.SecureRandom
  *
  * 为什么按「卷」建池：回收站的价值建立在 `rename` 的 O(1) 原子上；跨卷 rename 会退化为
  * 「复制 + 删除」，既慢又可能在中途断电，并占用双倍空间。因此池必须与目标位于同一 `st_dev`，
- * 通过比较设备号选择，而非比较路径前缀（前缀比较会被绑定或软链接误导）。
+ * 通过比较设备号选择；前缀比较会被绑定或软链接误导。
  *
  * 池位于 `Android/data/<pkg>/files/.trash`：
  * - SAF 与 MediaStore 均不展示该目录，不进入相册或文件选择器；
@@ -28,7 +28,7 @@ import java.security.SecureRandom
  * ```
  *
  * 淘汰：7 天或单池 512 MB，按 FIFO 删除最旧记录。运行于 App 启动与后台流程，不经过工具层，因此无需令牌：
- * 该操作的主体为 App 自身，而非 Agent。
+ * 该操作的主体为 App 自身，Agent 不是执行者。
  */
 object TrashStore {
 

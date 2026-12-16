@@ -52,6 +52,7 @@ import com.zmf.agent.core.store.WorkspaceIo
 import com.zmf.agent.core.store.FileWorkspaceIo
 import com.zmf.agent.uikit.common.NoticeCenter
 import com.zmf.agent.uikit.common.saltRowClickable
+import com.zmf.agent.uikit.gesture.blockHorizontalSwipeInField
 import com.zmf.agent.uikit.icons.DshIcons
 import com.zmf.agent.uikit.icons.fileIconOf
 import com.zmf.agent.uikit.theme.UiColors
@@ -525,7 +526,7 @@ private fun FileSearchPanel(
                 TextField(
                     value = query,
                     onValueChange = { query = it },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().blockHorizontalSwipeInField(),
                     singleLine = true,
                     textStyle = MaterialTheme.typography.bodySmall.copy(color = MaterialTheme.colorScheme.onSurface),
                     placeholder = { Text(text = "输入名称的一部分", fontSize = 13.sp, color = UiColors.subText) }

@@ -60,11 +60,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import com.zmf.agent.uikit.common.stableStatusBarPadding
 import com.zmf.agent.uikit.gesture.blockHorizontalAtEdge
+import com.zmf.agent.uikit.gesture.GestureScope
 import com.zmf.agent.uikit.layout.LocalUiWindow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
@@ -104,7 +106,7 @@ import com.zmf.agent.uikit.glass.LocalGlassContentTopInset
  * 否则流式输出每来一个 token 都要把整段历史重新拼一遍字符串。
  *
  * 版式：每行 = 彩色类型标签 + 一行摘要 + 行尾结果预览。
- * 用标签而不是「缩进 + 说明小字」，是因为一轮里助手 / 思考 / 工具会交替出现，
+ * 用标签而不是「缩进 + 说明小字」，因为一轮里助手 / 思考 / 工具会交替出现，
  * 缩进只能表达层级、表达不了「这一行是什么」，标签扫一眼就能分类。
  */
 @Composable
@@ -1268,6 +1270,8 @@ private fun TraceOverview(
                     .height(laneHeight)
                     .clipToBounds()
                     .onSizeChanged { viewport = it.width.toFloat() }
+                    // 按下即把本段手势登记给概览：外层整窗容器不能把框选的横向拖动认领为收起轨迹
+                    .claimHorizontalDrag()
                     // 按下 = 起点、拖动 = 终点：区间由手指这两个点直接定义，不靠「按下点附近算个范围」
                     .pointerInput(geo, maxPan) {
                         val edge = AutoScrollEdge.toPx()
@@ -1396,6 +1400,8 @@ private fun TraceOverview(
                 .height(PanBarTouch)
                 .padding(horizontal = 16.dp)
                 .onSizeChanged { track = it.width.toFloat() }
+                // 拖动条与框选共用同一条横向手势归属，避免向右拖动被外层当作收起轨迹
+                .claimHorizontalDrag()
                 .pointerInput(maxPan, track, viewport, geo.contentWidth) {
                     var startPan = 0f
                     var travelled = 0f
@@ -1439,6 +1445,26 @@ private fun TraceOverview(
                 )
             }
         }
+    }
+}
+
+/** 概览内横向手势的登记身份；外层仲裁器拿到的身份与它不同，因此会让位。 */
+private val TraceDragToken = Any()
+
+/**
+ * 让落在本节点子树内的整段手势归轨迹概览处理，外层整窗容器与抽屉不再认领横向位移。
+ *
+ * 外层横向仲裁器读的是原始指针位移，不看子节点是否已消费，所以框选里已有的
+ * `change.consume()` 拦不住它。轨迹打开时，从右向左的框选方向与外层「向左打开轨迹」同向，
+ * 恰好不触发收起；从左向右的框选则会被外层当成「向右收起轨迹」而回到聊天页。
+ * 这里在按下时就经 [GestureScope] 登记，使外层 [com.zmf.agent.uikit.gesture.SwipeBinder]
+ * 从未进入横向开始便判定本段被别人占有，两方向都只由概览处理；返回按钮与页面其余区域的
+ * 返回、抽屉手势不受影响。
+ */
+private fun Modifier.claimHorizontalDrag(): Modifier = this.pointerInput(Unit) {
+    awaitEachGesture {
+        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        GestureScope.claim(GestureScope.current(), TraceDragToken)
     }
 }
 

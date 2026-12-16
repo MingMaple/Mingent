@@ -244,7 +244,14 @@ data class ChatMessage(
      * 只给状态判定用：会话字段记着「上一次注入的是哪一份、在第几条」，靠这两个值做 O(1) 校验；
      * 旧数据没有这个键，按空串读，视为「不认识的口径」，下次开启会重新注入完整策略。
      */
-    val ttsNoticeKind: String = ""
+    val ttsNoticeKind: String = "",
+    /**
+     * 本回合由 `draw_figure` 绘制并挂载的图示；只在末尾 assistant 消息上非空，随会话落盘。
+     *
+     * [FigureRef.source] 与 [FigureRef.image] 都是工作区相对路径；不放进 [images]，
+     * 因此不会进入请求的图像列表、图片卸载或缺件预检。旧会话没有该字段，读取为空列表。
+     */
+    val figures: List<FigureRef> = emptyList()
 ) {
     /**
      * 后台统计口径里的「一轮」：真人输入，以及定时系统唤醒的任务。

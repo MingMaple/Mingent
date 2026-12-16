@@ -124,7 +124,9 @@ object BackupArchive {
             // 待办清单：按会话分键，缺它则换机后清单消失
             "todos.json",
             // 摘要/压缩事件：只读记录，用于换机后排查上下文被压缩的原因
-            "context_events.json"
+            "context_events.json",
+            // 子智能体成员摘要索引：含归档状态与统计摘要，正文在隐藏子会话文件中
+            "subagents.json"
         )
 
     /**
@@ -508,7 +510,7 @@ object BackupArchive {
         val message = if (e is IllegalStateException) {
             describe(e)
         } else {
-            "文件内容不是本应用的备份格式。"
+            "文件内容不是本应用的备份格式：请选择由本应用导出的备份文件。"
         }
         Result.failure(IllegalStateException(message, e))
     }
@@ -546,12 +548,8 @@ object BackupArchive {
     fun summaryOfInstalled(context: Context): String {
         // 导入的落点由 writeDataFile 决定，即 appdata 根；会话文件在其下的 sessions/
         val dir = AppPaths.dataDir(context)
-        val sessions = runCatching {
-            File(dir, SESSIONS_DIR_NAME)
-                .listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }
-                ?.size
-                ?: 0
-        }.getOrDefault(0)
+        // 只统计主会话：隐藏子智能体随父会话保存，不单独计入用户的会话数
+        val sessions = runCatching { SessionStore.loadSummaries(context).size }.getOrDefault(0)
         val schedules = runCatching {
             val file = File(dir, "schedules.json")
             if (!file.isFile) {
@@ -987,10 +985,10 @@ object BackupArchive {
             throw e
         } catch (e: Exception) {
             // 非 zip 文件或头部结构损坏
-            throw IllegalStateException("这不是本应用的备份文件", e)
+            throw IllegalStateException("这不是本应用的备份文件：请选择由本应用导出的备份文件", e)
         }
         // zip 能打开但没有清单条目：不是本应用导出的包
-        val body = text ?: throw IllegalStateException("这不是本应用的备份文件")
+        val body = text ?: throw IllegalStateException("这不是本应用的备份文件：请选择由本应用导出的备份文件")
         return parseManifest(body)
     }
 
@@ -1010,7 +1008,7 @@ object BackupArchive {
         val obj = try {
             JSONObject(text)
         } catch (e: Exception) {
-            throw IllegalStateException("备份清单损坏，无法识别", e)
+            throw IllegalStateException("备份清单损坏，无法识别：请重新导出备份后再导入", e)
         }
         val sections = ArrayList<String>()
         val array = obj.optJSONArray("sections")
@@ -1035,7 +1033,7 @@ object BackupArchive {
             throw IllegalStateException("备份来自更新版本，请先升级 App")
         }
         if (manifest.format <= 0) {
-            throw IllegalStateException("这不是本应用的备份文件")
+            throw IllegalStateException("这不是本应用的备份文件：请选择由本应用导出的备份文件")
         }
     }
 

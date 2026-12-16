@@ -10,14 +10,14 @@ import com.zmf.agent.capability.tools.browser.support.unavailable
 import com.zmf.agent.core.model.PermissionLevel
 import org.json.JSONObject
 
-/** 浏览记录：查看、按地址删除与清空（当前会话）。 */
+/** 浏览记录：查看、按地址删除与清空（全局一份）。 */
 class BrowserHistoryTool : Tool {
 
     override val name = "browser_history"
 
     override val description =
-        "查看或删除本会话的浏览记录。action=list 列出（可按 query 过滤）；search 按关键词检索；" +
-            "remove 删除地址为 url 的记录（带 time 时只删该时刻的一条）；clear 清空本会话记录（需 confirm=true）。" +
+        "查看或删除浏览记录。action=list 列出（可按 query 过滤）；search 按关键词检索；" +
+            "remove 删除地址为 url 的记录（带 time 时只删该时刻的一条）；clear 清空全部浏览记录（需 confirm=true）。" +
             "删除前如非用户明确要求，先向用户确认。只读档可用。"
 
     override val parametersJson = """
@@ -50,19 +50,19 @@ class BrowserHistoryTool : Tool {
         val web = data() ?: return unavailable()
         web.bind(ctx.context)
         val result = when (action) {
-            "list" -> web.historyList(ctx.sessionId, args.textOrNull("query"), args.optInt("limit", 20).coerceIn(1, 100))
+            "list" -> web.historyList(args.textOrNull("query"), args.optInt("limit", 20).coerceIn(1, 100))
             "search" -> {
                 val query = args.textOrNull("query")
                     ?: return ToolResult.Error("[E_INVALID_ARGUMENT] search 需要 query：给出关键词后重试")
-                web.historyList(ctx.sessionId, query, args.optInt("limit", 20).coerceIn(1, 100))
+                web.historyList(query, args.optInt("limit", 20).coerceIn(1, 100))
             }
             "remove" -> {
                 val url = args.textOrNull("url")
                     ?: return ToolResult.Error("[E_INVALID_ARGUMENT] remove 需要 url：给出要删除的记录地址后重试")
                 val time = if (args.has("time")) args.optLong("time") else null
-                web.historyRemove(ctx.sessionId, url, time)
+                web.historyRemove(url, time)
             }
-            else -> web.historyClear(ctx.sessionId, args.optBoolean("confirm", false))
+            else -> web.historyClear(args.optBoolean("confirm", false))
         }
         return result.toToolResult()
     }

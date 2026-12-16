@@ -5,6 +5,7 @@ import com.zmf.agent.core.AppPaths
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.log.Lvl
 import com.zmf.agent.core.model.ChatMessage
+import com.zmf.agent.core.model.FigureRef
 import com.zmf.agent.core.model.ImageMeta
 import com.zmf.agent.core.model.ORIGIN_USER
 import com.zmf.agent.core.model.ProducedArtifact
@@ -18,6 +19,15 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
+/** 会话类型：主会话。 */
+const val SESSION_KIND_MAIN = "main"
+
+/** 会话类型：隐藏子会话。 */
+const val SESSION_KIND_SUBAGENT = "subagent"
+
+/** 统一判据：是否为隐藏子会话；旧数据缺省为主会话。 */
+fun ChatSession.isSubagentSession(): Boolean = kind == SESSION_KIND_SUBAGENT
+
 /**
  * 一条会话：多会话功能的落盘单位。
  *
@@ -25,6 +35,12 @@ import java.util.concurrent.ConcurrentHashMap
  */
 data class ChatSession(
     val id: String,
+    /** 会话类型：`main` 为主会话，`subagent` 为隐藏子会话；旧数据缺省为主会话。 */
+    val kind: String = SESSION_KIND_MAIN,
+    /** 子会话所属主会话 id；主会话为空串。 */
+    val parentSessionId: String = "",
+    /** 子会话对应的成员 id（`sa-…`）；主会话为空串。 */
+    val subagentId: String = "",
     val title: String = "",
     val messages: List<ChatMessage> = emptyList(),
     val updatedAt: Long = System.currentTimeMillis(),
@@ -71,7 +87,7 @@ data class ChatSession(
     /**
      * 提示词缓存的累计命中 / 未命中输入 tokens（服务端 usage 给的）。
      *
-     * 两项均为 0 表示服务商未返回该项，或本会话确实无缓存；界面显示「—」而非 0%，
+     * 两项均为 0 表示服务商未返回该项，或本会话确实无缓存；界面显示「—」而不是 0%，
      * 虚构 0% 比不显示更具误导性。
      *
      * 仅累计**对话请求**的命中/未命中；工具旁路请求（联网检索等）的命中/未命中另记在
@@ -183,9 +199,9 @@ data class ChatSession(
     /**
      * 本会话累计成功的压缩次数（闸门强制与助手自主都计一次）。
      *
-     * 两个上限读 `ContextBands`：达 4 次关闭助手入口与提示，只保留强制线；达 6 次不再压缩，
-     * 转清空流程（阶段 3）。计数落在这里而不是 `ContextState` 的内存字段：进程被杀后
-     * 上限仍然有效，否则重开一次就能绕过次数上限。旧数据缺键按 0 读。
+     * 对齐 `dsh-handover 1.4.0`：次数只记流水，不设上限，不参与入口与到线判定。
+     * 计数落在这里而不是 `ContextState` 的内存字段：进程被杀后仍可续记。
+     * 旧数据缺键按 0 读。
      */
     val compactionCount: Int = 0,
     /**
@@ -195,6 +211,20 @@ data class ChatSession(
      * 既刷屏也会让尾部每步都变。旧数据缺键按空串读。
      */
     val notifiedTier: String = "",
+    /**
+     * 清空评估（移植自 dsh-handover 1.4.0 换任评估）的会话状态 JSON：
+     * 累计遮蔽、压缩收益历史、连续低收益、是否已提示与最近检查时刻。
+     * 旧数据缺键按空串读；缺省值不写键。
+     */
+    val rotationState: String = "",
+    /**
+     * 上下文水位的真实用量锚点（仅 DeepSeek 预设启用）：
+     * 上次请求的服务端输入 tokens、该请求产出的 assistant 消息下标与当时的 provider|model。
+     * 当前水位＝上次真实输入 tokens＋其后新增消息的估算；非缺省值才写键。
+     */
+    val waterPromptTokens: Int = 0,
+    val waterAnchorIndex: Int = -1,
+    val waterRoute: String = "",
     /**
      * 压缩任务「已开启未收尾」标记。
      *
@@ -433,6 +463,9 @@ object SessionStore {
     private const val KEY_TITLE = "title"
     private const val KEY_UPDATED_AT = "updatedAt"
     private const val KEY_ARCHIVED = "archived"
+    private const val KEY_KIND = "kind"
+    private const val KEY_PARENT_SESSION_ID = "parentSessionId"
+    private const val KEY_SUBAGENT_ID = "subagentId"
     private const val KEY_PINNED = "pinned"
     private const val KEY_WORKSPACE_ID = "workspaceId"
     private const val KEY_STORAGE_ID = "storageId"
@@ -490,6 +523,11 @@ object SessionStore {
     private const val KEY_PRODUCED_PATH = "path"
     private const val KEY_PRODUCED_KIND = "kind"
     private const val KEY_PRODUCED_SOURCE = "source"
+    // 图示：只在非空时写入；source 为场景 JSON，image 为 PNG，均为工作区相对路径
+    private const val KEY_FIGURES = "figures"
+    private const val KEY_FIGURE_SOURCE = "source"
+    private const val KEY_FIGURE_IMAGE = "image"
+    private const val KEY_FIGURE_TITLE = "title"
     private const val KEY_CREATED_AT = "createdAt"
     // 单条消息自身的用量（气泡中的「用量 X tok」）：与会话级 promptTokens 含义不同，
     // 键名有意区分，避免后续将其按同一字段读取
@@ -525,6 +563,10 @@ object SessionStore {
     // 阶段 2：压缩计数 / 已提示档位 / 压缩开合标记。旧文件无这些键，读取为缺省值
     private const val KEY_COMPACTION_COUNT = "compactionCount"
     private const val KEY_NOTIFIED_TIER = "notifiedTier"
+    private const val KEY_ROTATION_STATE = "rotationState"
+    private const val KEY_WATER_PROMPT_TOKENS = "waterPromptTokens"
+    private const val KEY_WATER_ANCHOR_INDEX = "waterAnchorIndex"
+    private const val KEY_WATER_ROUTE = "waterRoute"
     private const val KEY_COMPACT_OPEN = "compactOpen"
     // 阶段 3：清空时刻 / 交接件回填标记。旧文件无这些键，读取为缺省值
     private const val KEY_LAST_CLEAR_AT = "lastClearAt"
@@ -540,6 +582,9 @@ object SessionStore {
      */
     // internal 供单测断言「新字段的缺省值已登记」；模块外不可见
     internal val DEFAULT_FIELDS: Map<String, Any> = mapOf(
+        KEY_KIND to SESSION_KIND_MAIN,
+        KEY_PARENT_SESSION_ID to "",
+        KEY_SUBAGENT_ID to "",
         KEY_ARCHIVED to false,
         KEY_PINNED to false,
         KEY_WORKSPACE_ID to JSONObject.NULL,
@@ -577,6 +622,10 @@ object SessionStore {
         KEY_TTS_PROMPT_STATE to SessionPreference.TTS_PROMPT_NONE,
         KEY_COMPACTION_COUNT to 0,
         KEY_NOTIFIED_TIER to "",
+        KEY_ROTATION_STATE to "",
+        KEY_WATER_PROMPT_TOKENS to 0,
+        KEY_WATER_ANCHOR_INDEX to -1,
+        KEY_WATER_ROUTE to "",
         KEY_COMPACT_OPEN to false,
         KEY_LAST_CLEAR_AT to 0L,
         // 历史遗漏项（交接 §6.2 第 3 条）：`cacheWriteTokens` 一直有读写却没有登记，
@@ -647,9 +696,45 @@ object SessionStore {
 
     // ---- 对外 ----
 
-    /** 读取全部会话；文件不存在、内容为空或 JSON 损坏时一律返回空列表，不抛出异常。 */
+    /**
+     * 读取全部主会话；文件不存在、内容为空或 JSON 损坏时一律返回空列表，不抛出异常。
+     *
+     * 只按摘要索引筛出主会话 id 后再折正文：子智能体的隐藏会话即使就在同一目录，
+     * 也不会因为一次主会话读取而被解压或进入折叠缓存。需要子智能体正文的调用方
+     * 必须显式使用 [loadOne] 或 [loadAll]。
+     */
     @Synchronized
     fun load(context: Context): List<ChatSession> {
+        if (!jsonlMode(context)) {
+            return legacyLoad(context).map { cleanLegacyErrorsInMemory(it) }
+                .filterNot { it.isSubagentSession() }
+        }
+        val mainIds = runCatching { loadSummaries(context).map { it.id }.toSet() }
+            .getOrDefault(emptySet())
+        if (mainIds.isEmpty()) return emptyList()
+        val dir = sessionsDir(context)
+        val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }
+            ?.sortedBy { it.name }
+            ?: return emptyList()
+        val selected = mainSessionFileNames(files.map { it.name }, mainIds)
+        val out = ArrayList<ChatSession>(files.size)
+        for (name in selected) {
+            val id = name.removeSuffix(".jsonl")
+            val file = java.io.File(dir, name)
+            val fold = foldOf(context, id) ?: continue
+            val session = sessionFromFold(fold) ?: continue
+            out.add(cleanLegacyErrors(context, healBlank(session)))
+        }
+        return out.sortedByDescending { it.updatedAt }
+    }
+
+    /** 折叠前先按 id 白名单筛文件：隐藏子会话即使同目录也不进入主会话读取。 */
+    internal fun mainSessionFileNames(fileNames: List<String>, mainIds: Set<String>): List<String> =
+        fileNames.filter { it.endsWith(".jsonl") && it.removeSuffix(".jsonl") in mainIds }
+
+    /** 读取全部会话，含隐藏子会话；只供父子汇总、级联删除与子智能体引擎使用。 */
+    @Synchronized
+    fun loadAll(context: Context): List<ChatSession> {
         if (!jsonlMode(context)) return legacyLoad(context).map { cleanLegacyErrorsInMemory(it) }
         val files = sessionsDir(context).listFiles { f -> f.isFile && f.name.endsWith(".jsonl") }
             ?.sortedBy { it.name }
@@ -670,7 +755,28 @@ object SessionStore {
      */
     fun loadSummaries(context: Context): List<ChatSession> {
         if (!jsonlMode(context)) return load(context)
-        return SessionIndex.summaries(context).map { healBlank(it.session) }
+        return SessionIndex.summaries(context)
+            .map { healBlank(it.session) }
+            .filterNot { it.isSubagentSession() }
+    }
+
+    /** 列表快读（含隐藏子会话）；供父会话统计汇总与子智能体摘要索引重建使用。 */
+    fun loadAllSummaries(context: Context): List<ChatSession> =
+        if (!jsonlMode(context)) loadAll(context)
+        else SessionIndex.summaries(context).map { healBlank(it.session) }
+
+    /**
+     * 某主会话名下的隐藏子会话（按更新时间降序）。
+     *
+     * 只读摘要索引，不加载正文；当前调用方只需要子会话 id 做级联删除。
+     */
+    fun loadSubagentSessions(context: Context, parentSessionId: String): List<ChatSession> =
+        loadAllSummaries(context).filter { it.isSubagentSession() && it.parentSessionId == parentSessionId }
+            .sortedByDescending { it.updatedAt }
+
+    /** 丢弃某会话的折叠缓存；子智能体正文释放后调用，避免完整消息继续驻留。 */
+    fun evictFoldCache(id: String) {
+        if (id.isNotBlank()) cache.remove(id)
     }
 
     /**
@@ -1321,13 +1427,19 @@ object SessionStore {
         blank: Boolean = false,
         listed: Boolean = true,
         permissionPreset: String = "",
-        reasoningEffort: String = ""
+        reasoningEffort: String = "",
+        kind: String = SESSION_KIND_MAIN,
+        parentSessionId: String = "",
+        subagentId: String = ""
     ): ChatSession {
         val now = System.currentTimeMillis()
         val id = if (now > lastIssuedId) now else lastIssuedId + 1
         lastIssuedId = id
         return ChatSession(
             id = id.toString(),
+            kind = kind,
+            parentSessionId = parentSessionId,
+            subagentId = subagentId,
             title = "",
             messages = emptyList(),
             updatedAt = now,
@@ -1467,12 +1579,12 @@ object SessionStore {
         return out.toString()
     }
 
-    /** 侧边栏用的相对时间：刚刚 / N 分钟前 / N 小时前 / MM-dd。 */
+    /** 侧边栏用的相对时间：不足 1 分钟 / N 分钟前 / N 小时前 / MM-dd。 */
     fun relativeTime(updatedAt: Long, now: Long = System.currentTimeMillis()): String {
         val diff = now - updatedAt
         return when {
-            // 负数（时钟回拨）同样归入「刚刚」，避免出现「-1 分钟前」
-            diff < MINUTE -> "刚刚"
+            // 负数（时钟回拨）同样归入「不足 1 分钟」，避免出现「-1 分钟前」
+            diff < MINUTE -> "不足 1 分钟"
             diff < HOUR -> (diff / MINUTE).toString() + " 分钟前"
             diff < DAY -> (diff / HOUR).toString() + " 小时前"
             else -> SimpleDateFormat("MM-dd", Locale.US).format(Date(updatedAt))
@@ -1488,6 +1600,9 @@ object SessionStore {
     internal fun sessionFieldsToJson(session: ChatSession): JSONObject {
         val obj = JSONObject()
         obj.put(KEY_ID, session.id)
+        if (session.kind != SESSION_KIND_MAIN) obj.put(KEY_KIND, session.kind)
+        if (session.parentSessionId.isNotEmpty()) obj.put(KEY_PARENT_SESSION_ID, session.parentSessionId)
+        if (session.subagentId.isNotEmpty()) obj.put(KEY_SUBAGENT_ID, session.subagentId)
         obj.put(KEY_TITLE, session.title)
         obj.put(KEY_UPDATED_AT, session.updatedAt)
         // 未归档、未置顶时不写入该键：旧版本 App 读取未知键不会出错，文件也更小
@@ -1548,6 +1663,10 @@ object SessionStore {
         // 阶段 2 三个字段同样「与缺省值不同才写」：没压缩过的会话不多写一个字节
         if (session.compactionCount != 0) obj.put(KEY_COMPACTION_COUNT, session.compactionCount)
         if (session.notifiedTier.isNotEmpty()) obj.put(KEY_NOTIFIED_TIER, session.notifiedTier)
+        if (session.rotationState.isNotEmpty()) obj.put(KEY_ROTATION_STATE, session.rotationState)
+        if (session.waterPromptTokens != 0) obj.put(KEY_WATER_PROMPT_TOKENS, session.waterPromptTokens)
+        if (session.waterAnchorIndex >= 0) obj.put(KEY_WATER_ANCHOR_INDEX, session.waterAnchorIndex)
+        if (session.waterRoute.isNotEmpty()) obj.put(KEY_WATER_ROUTE, session.waterRoute)
         if (session.compactOpen) obj.put(KEY_COMPACT_OPEN, true)
         // 阶段 3 两个字段：同上，缺省值不写键
         if (session.lastClearAt != 0L) obj.put(KEY_LAST_CLEAR_AT, session.lastClearAt)
@@ -1565,6 +1684,9 @@ object SessionStore {
         if (id.isEmpty()) return null
         return ChatSession(
             id = id,
+            kind = fields.optString(KEY_KIND, SESSION_KIND_MAIN).ifBlank { SESSION_KIND_MAIN },
+            parentSessionId = fields.optString(KEY_PARENT_SESSION_ID, ""),
+            subagentId = fields.optString(KEY_SUBAGENT_ID, ""),
             title = fields.optString(KEY_TITLE, ""),
             messages = messages,
             updatedAt = fields.optLong(KEY_UPDATED_AT, 0L),
@@ -1611,6 +1733,10 @@ object SessionStore {
             ttsPromptAt = fields.optInt(KEY_TTS_PROMPT_AT, -1),
             compactionCount = fields.optInt(KEY_COMPACTION_COUNT, 0),
             notifiedTier = fields.optString(KEY_NOTIFIED_TIER, ""),
+            rotationState = fields.optString(KEY_ROTATION_STATE, ""),
+            waterPromptTokens = fields.optInt(KEY_WATER_PROMPT_TOKENS, 0),
+            waterAnchorIndex = fields.optInt(KEY_WATER_ANCHOR_INDEX, -1),
+            waterRoute = fields.optString(KEY_WATER_ROUTE, ""),
             compactOpen = fields.optBoolean(KEY_COMPACT_OPEN, false),
             lastClearAt = fields.optLong(KEY_LAST_CLEAR_AT, 0L),
             turns = fields.optInt(KEY_TURNS, 0),
@@ -1670,7 +1796,7 @@ object SessionStore {
         obj.put(KEY_REASONING_MILLIS, usage.reasoningMillis)
         obj.put(KEY_TEXT_MILLIS, usage.textMillis)
         obj.put(KEY_TOOL_ARG_MILLIS, usage.toolArgMillis)
-        // 此处并非消息数组，而是克隆过来的消息条数（分叉边界）
+        // 此处存的是克隆过来的消息条数，不存消息数组（分叉边界）
         obj.put(KEY_MESSAGES, usage.messages)
         return obj
     }
@@ -1785,6 +1911,18 @@ object SessionStore {
             }
             obj.put(KEY_PRODUCED, produced)
         }
+        // 图示只在非空时写入：旧会话不因此增大，消息前缀也不因新增空字段改变
+        if (message.figures.isNotEmpty()) {
+            val figures = JSONArray()
+            for (item in message.figures) {
+                val figure = JSONObject()
+                    .put(KEY_FIGURE_SOURCE, item.source)
+                    .put(KEY_FIGURE_IMAGE, item.image)
+                item.title?.takeIf { it.isNotEmpty() }?.let { figure.put(KEY_FIGURE_TITLE, it) }
+                figures.put(figure)
+            }
+            obj.put(KEY_FIGURES, figures)
+        }
         // 仅在存在数值时写入：旧版本落盘无这两个键，读取为 0 表示未统计
         if (message.promptTokens != 0) obj.put(KEY_MSG_PROMPT, message.promptTokens)
         if (message.completionTokens != 0) obj.put(KEY_MSG_COMPLETION, message.completionTokens)
@@ -1891,6 +2029,7 @@ object SessionStore {
             imageOffload = obj.stringList(KEY_IMAGE_OFFLOAD),
             imageMeta = obj.imageMetaList(KEY_IMAGE_META),
             produced = obj.producedList(KEY_PRODUCED),
+            figures = obj.figuresList(KEY_FIGURES),
             promptTokens = obj.optInt(KEY_MSG_PROMPT, 0),
             completionTokens = obj.optInt(KEY_MSG_COMPLETION, 0),
             cachedTokens = obj.optInt(KEY_MSG_CACHED, 0),
@@ -1973,6 +2112,21 @@ object SessionStore {
                     source = item.optString(KEY_PRODUCED_SOURCE, "")
                 )
             )
+        }
+        return result
+    }
+
+    /** 读取图示列表；键不存在、元素缺源路径或图片路径时跳过，旧会话返回空列表。 */
+    private fun JSONObject.figuresList(key: String): List<FigureRef> {
+        val array = optJSONArray(key) ?: return emptyList()
+        val result = ArrayList<FigureRef>(array.length())
+        for (i in 0 until array.length()) {
+            val item = array.optJSONObject(i) ?: continue
+            val source = item.optString(KEY_FIGURE_SOURCE, "")
+            val image = item.optString(KEY_FIGURE_IMAGE, "")
+            if (source.isEmpty() || image.isEmpty()) continue
+            val title = item.optString(KEY_FIGURE_TITLE, "").takeIf { it.isNotEmpty() && it != "null" }
+            result.add(FigureRef(source = source, image = image, title = title))
         }
         return result
     }

@@ -28,6 +28,38 @@ class WebManageStoresTest {
     }
 
     @Test
+    fun `history migrates legacy session keys into one global list`() {
+        val legacyA = HistoryCodec.encode(
+            listOf(WebHistoryEntry("https://a.com", "a", 100))
+        )
+        val legacyB = HistoryCodec.encode(
+            listOf(
+                WebHistoryEntry("https://a.com", "a", 100),
+                WebHistoryEntry("https://b.com", "b", 200)
+            )
+        )
+        val (entries, persist) = resolveHistory(globalRaw = null, legacyRaws = listOf(legacyA, legacyB))
+        assertEquals(
+            listOf(
+                WebHistoryEntry("https://b.com", "b", 200),
+                WebHistoryEntry("https://a.com", "a", 100)
+            ),
+            entries
+        )
+        assertTrue(persist)
+    }
+
+    @Test
+    fun `cleared history is not repopulated from legacy session keys`() {
+        val legacy = HistoryCodec.encode(
+            listOf(WebHistoryEntry("https://old.com", "old", 100))
+        )
+        val (entries, persist) = resolveHistory(globalRaw = "[]", legacyRaws = listOf(legacy))
+        assertTrue(entries.isEmpty())
+        assertTrue(!persist)
+    }
+
+    @Test
     fun `download round trip keeps id name url and time`() {
         val entries = listOf(
             DownloadRecord(101L, "报告.pdf", "https://example.com/report.pdf", 42L)
@@ -42,5 +74,24 @@ class WebManageStoresTest {
         assertEquals(1, decoded.size)
         assertEquals(7L, decoded[0].id)
         assertEquals("f", decoded[0].name)
+    }
+
+    @Test
+    fun `bookmark codec defaults homeVisible for old data and keeps false`() {
+        val old = BookmarkCodec.decode("""[{"url":"https://example.com","title":"t","time":1}]""")
+        assertEquals(1, old.size)
+        assertTrue(old[0].homeVisible)
+        val hidden = BookmarkCodec.encode(listOf(WebBookmarkEntry("https://a.com", "a", 2, homeVisible = false)))
+        val decoded = BookmarkCodec.decode(hidden)
+        assertEquals(false, decoded[0].homeVisible)
+    }
+
+    @Test
+    fun `bookmark home capacity stays between four and six`() {
+        assertEquals(4, bookmarkHomeCapacity(288f))
+        assertEquals(5, bookmarkHomeCapacity(328f))
+        assertEquals(6, bookmarkHomeCapacity(380f))
+        assertEquals(4, bookmarkHomeCapacity(100f))
+        assertEquals(6, bookmarkHomeCapacity(1000f))
     }
 }

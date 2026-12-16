@@ -291,7 +291,7 @@ fun TrashPage(onBack: () -> Unit) {
                     if (ok) {
                         NoticeCenter.success("已永久删除「" + noticeName(entryName(entry)) + "」")
                     } else {
-                        NoticeCenter.error("删除失败，请稍后重试")
+                        NoticeCenter.error("删除失败，请重试")
                     }
                     generation++
                 }

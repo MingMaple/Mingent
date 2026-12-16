@@ -10,7 +10,7 @@ import org.junit.Test
  *
  * 三件事必须同时成立，缺一个用户就会看到自相矛盾的开关：
  * 1. 父开关关着时机械式不生效（[ContextPolicy.mechanicalGates]），但子开关的记忆值不被改写；
- * 2. 子开关打开时机械式失效，关掉即恢复——它是开关，不是一次性的清空；
+ * 2. 子开关打开时机械式失效，关掉即恢复；它是开关，不代表一次性清空；
  * 3. 落盘往返不丢字段，旧用户缺 `context_agent_driven` 键按 false 读入。
  */
 class ContextPolicyAgentDrivenTest {

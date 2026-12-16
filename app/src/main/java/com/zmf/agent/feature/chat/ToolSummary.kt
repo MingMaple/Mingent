@@ -54,7 +54,7 @@ internal data class ToolAttachment(
 
 private val IMAGE_SUFFIXES = listOf(".png", ".jpg", ".jpeg", ".webp", ".gif")
 
-/** 一条输出最多绘制几张附件卡：再多则成为「翻阅相册」而非「查看结果」。 */
+/** 一条输出最多绘制几张附件卡：再多则成为「翻阅相册」而不是「查看结果」。 */
 private const val MAX_ATTACHMENTS = 6
 
 /**

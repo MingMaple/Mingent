@@ -7,6 +7,7 @@ import com.zmf.agent.capability.tools.browser.support.control
 import com.zmf.agent.capability.tools.browser.support.tabId
 import com.zmf.agent.capability.tools.browser.support.toToolResult
 import com.zmf.agent.capability.tools.browser.support.unavailable
+import com.zmf.agent.capability.tools.browser.support.webTagSessionId
 import com.zmf.agent.core.model.PermissionLevel
 import org.json.JSONObject
 
@@ -46,6 +47,6 @@ class BrowserPresentTool : Tool {
     override suspend fun invoke(args: JSONObject, ctx: ToolContext): ToolResult {
         val web = control() ?: return unavailable()
         val foreground = if (args.has("foreground")) args.optBoolean("foreground", true) else true
-        return web.present(ctx.sessionId, args.tabId(), foreground).toToolResult()
+        return web.present(ctx.webTagSessionId(), args.tabId(), foreground).toToolResult()
     }
 }

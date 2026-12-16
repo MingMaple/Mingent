@@ -1,12 +1,14 @@
 package com.zmf.agent.feature.settings
 
 import androidx.compose.animation.AnimatedContent
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -49,6 +51,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
@@ -70,6 +73,9 @@ import com.zmf.agent.core.store.InsightTiming
 import com.zmf.agent.core.store.LedgerComposition
 import com.zmf.agent.core.store.SessionComposition
 import com.zmf.agent.uikit.components.AdaptiveStatRow
+import com.zmf.agent.uikit.components.SubAgentPanel
+import com.zmf.agent.uikit.components.SubAgentRowUi
+import com.zmf.agent.uikit.icons.SubAgentGlyph
 import com.zmf.agent.uikit.common.SaltMenuPopover
 import com.zmf.agent.uikit.common.SaltMenuRow
 import com.zmf.agent.uikit.common.saltRowClickable
@@ -117,13 +123,24 @@ fun ContextInsightPage(
     dataEpoch: Int = 0,
     onBack: () -> Unit,
     loadSession: (String) -> InsightSessionView,
-    loadGlobal: (InsightRange) -> InsightGlobalView
+    loadGlobal: (InsightRange) -> InsightGlobalView,
+    loadSubAgent: (String) -> InsightSessionView? = { null },
+    subAgentRows: List<SubAgentRowUi> = emptyList(),
+    hasSubAgents: Boolean = false,
+    initialSubagentId: String? = null,
+    subAgentRevision: Any? = null,
+    onViewedSubagentChange: (String?) -> Unit = {},
+    onOpenSubAgentConversation: (String) -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
     val scroll = rememberScrollState()
-    var viewedId by remember { mutableStateOf(initialSessionId) }
+    var viewedId by remember { mutableStateOf(initialSubagentId ?: initialSessionId) }
+    var viewedSubagentId by remember { mutableStateOf(initialSubagentId) }
     var range by remember { mutableStateOf(InsightPageMemory.range) }
     var tab by remember { mutableIntStateOf(0) }
+    var panelOpen by remember { mutableStateOf(false) }
+    var rootTopPx by remember { mutableIntStateOf(0) }
+    var iconBottomPx by remember { mutableIntStateOf(0) }
     // 全局与会话视图都要读盘聚合，放到后台执行；加载完成前不渲染对应区块
     var global by remember { mutableStateOf<InsightGlobalView?>(null) }
     var session by remember { mutableStateOf<InsightSessionView?>(null) }
@@ -141,9 +158,32 @@ fun ContextInsightPage(
     LaunchedEffect(range, dataEpoch) {
         global = withContext(Dispatchers.IO) { loadGlobal(range) }
     }
-    LaunchedEffect(viewedId, dataEpoch) {
-        session = withContext(Dispatchers.IO) { loadSession(viewedId) }
+    LaunchedEffect(viewedId, viewedSubagentId, dataEpoch, subAgentRevision) {
+        val sub = viewedSubagentId
+        session = withContext(Dispatchers.IO) {
+            if (sub != null) {
+                loadSubAgent(sub) ?: InsightSessionView(
+                    title = subAgentRows.firstOrNull { it.id == sub }?.title?.ifBlank { null } ?: "子智能体",
+                    isCurrent = false,
+                    isSubagent = true,
+                    contextAvailable = false
+                )
+            } else {
+                loadSession(viewedId)
+            }
+        }
     }
+    // 归档或恢复只由助手触发；正在查看的子智能体从列表消失时，同步回到当前会话统计。
+    LaunchedEffect(subAgentRows, subAgentRevision, viewedSubagentId) {
+        val sub = viewedSubagentId ?: return@LaunchedEffect
+        if (subAgentRows.none { it.id == sub }) {
+            viewedSubagentId = null
+            viewedId = currentSessionId
+            tab = 0
+            onViewedSubagentChange(null)
+        }
+    }
+    BackHandler(enabled = panelOpen) { panelOpen = false }
 
     // 洞察页视觉锁定在统一的设计基准（fontScale = 1）：整页不随全局基准字号变化，
     // 避免窄屏或大字号下标签被挤成竖排、按钮被撑满整行。页面版式因此保持既定形态。
@@ -155,68 +195,114 @@ fun ContextInsightPage(
             modifier = Modifier.blockTapsOnly(),
             header = { SettingsTitleBar(title = "上下文洞察", onBack = onBack) }
         ) {
-            Column(
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .verticalScroll(scroll)
-                    .padding(top = LocalGlassContentTopInset.current)
-                    /*
-                     * 收起浮层的唯一入口：触摸/滑动/点击统计图表之外的任何位置。
-                     * 判定不用坐标：图表在滚动容器里的 boundsInRoot 与触点不在同一套空间，
-                     * 改用「图表有没有收到这次按下」——图表在自己的 Main 阶段把计数 +1，
-                     * 这里在 Final 阶段（子到父，晚于图表）比对计数，没变就说明按在图表之外。
-                     * 只观察、不消费，图表与其它控件的手势完全不受影响。
-                     */
-                    .pointerInput(Unit) {
-                        awaitPointerEventScope {
-                            while (true) {
-                                val event = awaitPointerEvent(PointerEventPass.Final)
-                                if (event.type != PointerEventType.Press) continue
-                                if (chartPressTick == seenPressTick) {
-                                    dismissTick++
-                                } else {
-                                    seenPressTick = chartPressTick
+                    .onGloballyPositioned { rootTopPx = it.boundsInRoot().top.toInt() }
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(scroll)
+                        .padding(top = LocalGlassContentTopInset.current)
+                        /*
+                         * 收起浮层的唯一入口：触摸/滑动/点击统计图表之外的任何位置。
+                         * 判定不用坐标：图表在滚动容器里的 boundsInRoot 与触点不在同一套空间，
+                         * 改用「图表有没有收到这次按下」——图表在自己的 Main 阶段把计数 +1，
+                         * 这里在 Final 阶段（子到父，晚于图表）比对计数，没变就说明按在图表之外。
+                         * 只观察、不消费，图表与其它控件的手势完全不受影响。
+                         */
+                        .pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val event = awaitPointerEvent(PointerEventPass.Final)
+                                    if (event.type != PointerEventType.Press) continue
+                                    if (chartPressTick == seenPressTick) {
+                                        dismissTick++
+                                    } else {
+                                        seenPressTick = chartPressTick
+                                    }
                                 }
                             }
                         }
-                    }
-            ) {
-
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 16.dp, end = 16.dp, bottom = 28.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    session?.let { loadedSession ->
-                        SessionModule(
-                            session = loadedSession,
-                            tab = tab,
-                            onTab = { tab = it },
-                            onBackToCurrent = {
-                                viewedId = currentSessionId
-                                scope.launch { scroll.animateScrollTo(0) }
-                            }
-                        )
-                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 28.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        session?.let { loadedSession ->
+                            SessionModule(
+                                session = loadedSession,
+                                tab = tab,
+                                onTab = { tab = it },
+                                showSubAgentIcon = viewedSubagentId == null &&
+                                    viewedId == currentSessionId && hasSubAgents,
+                                onOpenSubAgentPanel = { panelOpen = !panelOpen },
+                                onSubAgentIconBounds = { iconBottomPx = it.bottom.toInt() },
+                                onBackToCurrent = {
+                                    viewedSubagentId = null
+                                    viewedId = currentSessionId
+                                    tab = 0
+                                    onViewedSubagentChange(null)
+                                    scope.launch { scroll.animateScrollTo(0) }
+                                }
+                            )
+                        }
 
-                    global?.let { loadedGlobal ->
-                        GlobalSection(
-                            global = loadedGlobal,
-                            range = range,
-                            onRange = {
-                                range = it
-                                InsightPageMemory.range = it
-                            },
-                            onPickSession = { row ->
-                                viewedId = row.id
-                                scope.launch { scroll.animateScrollTo(0) }
-                            },
-                            workspaces = workspaces,
-                            chartDismissTick = dismissTick,
-                            onChartPress = { chartPressTick++ }
-                        )
+                        if (viewedSubagentId != null && session != null) {
+                            SubAgentConversationCard(
+                                session = session,
+                                onOpen = { viewedSubagentId?.let(onOpenSubAgentConversation) }
+                            )
+                        }
+
+                        global?.let { loadedGlobal ->
+                            GlobalSection(
+                                global = loadedGlobal,
+                                range = range,
+                                onRange = {
+                                    range = it
+                                    InsightPageMemory.range = it
+                                },
+                                onPickSession = { row ->
+                                    viewedSubagentId = null
+                                    viewedId = row.id
+                                    tab = 0
+                                    onViewedSubagentChange(null)
+                                    scope.launch { scroll.animateScrollTo(0) }
+                                },
+                                workspaces = workspaces,
+                                chartDismissTick = dismissTick,
+                                onChartPress = { chartPressTick++ }
+                            )
+                        }
                     }
+                }
+                if (panelOpen) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(Unit) { detectTapGestures { panelOpen = false } }
+                    )
+                    val topPadding = with(LocalDensity.current) {
+                        (iconBottomPx - rootTopPx).coerceAtLeast(0).toFloat().toDp()
+                    } + 6.dp
+                    SubAgentPanel(
+                        rows = subAgentRows,
+                        onOpen = { id ->
+                            panelOpen = false
+                            viewedSubagentId = id
+                            viewedId = id
+                            tab = 0
+                            onViewedSubagentChange(id)
+                            scope.launch { scroll.animateScrollTo(0) }
+                        },
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = topPadding, end = 12.dp)
+                    )
                 }
             }
         }
@@ -231,6 +317,9 @@ private fun SessionModule(
     session: InsightSessionView,
     tab: Int,
     onTab: (Int) -> Unit,
+    showSubAgentIcon: Boolean,
+    onOpenSubAgentPanel: () -> Unit,
+    onSubAgentIconBounds: (Rect) -> Unit,
     onBackToCurrent: () -> Unit
 ) {
     val onSurface = MaterialTheme.colorScheme.onSurface
@@ -239,15 +328,31 @@ private fun SessionModule(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = session.title,
+            Row(
                 modifier = Modifier.weight(1f),
-                fontSize = 17.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = session.title,
+                    modifier = Modifier.weight(1f, fill = false),
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (showSubAgentIcon) {
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .onGloballyPositioned { onSubAgentIconBounds(it.boundsInRoot()) }
+                            .saltRowClickable(RoundedCornerShape(8.dp)) { onOpenSubAgentPanel() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        SubAgentGlyph()
+                    }
+                }
+            }
             if (!session.isCurrent) {
                 Text(
                     text = "回到当前",
@@ -301,6 +406,10 @@ private fun SessionModule(
 @Composable
 private fun CurrentContextTab(view: InsightSessionView) {
     val onSurface = MaterialTheme.colorScheme.onSurface
+    if (!view.contextAvailable) {
+        DashBlock()
+        return
+    }
     val partsSum = view.parts.sumOf { it.tokens }
     // 固定组合永远保持一行：先压间距、再按比例缩字号，不换行、不省略、不删单位。
     // 收敛逻辑与上下限见 AdaptiveStatRow；展示型数字不随应用内字号档位放大。
@@ -412,6 +521,45 @@ private fun TimingTab(view: InsightSessionView) {
     }
 }
 
+/** 对话卡：只显示轮数与进入动作，正文由打开后按 id 懒加载。 */
+@Composable
+private fun SubAgentConversationCard(
+    session: InsightSessionView?,
+    onOpen: () -> Unit
+) {
+    val onSurface = MaterialTheme.colorScheme.onSurface
+    InsightCard {
+        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "对话",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = onSurface
+                )
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = (session?.turns ?: 0).toString() + " 轮",
+                    fontSize = 12.sp,
+                    color = onSurface.copy(alpha = 0.45f),
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+            Text(
+                text = "打开对话",
+                modifier = Modifier
+                    .saltRowClickable(RoundedCornerShape(8.dp)) { onOpen() }
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                fontSize = 12.sp,
+                color = UiColors.accentFg,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+    }
+}
+
 // ---- 全局区 ----
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -515,7 +663,7 @@ private fun GlobalSection(
         val values = global.series.map { if (dayMode == 0) it.tokens else it.requests.toLong() }
         val hourly = range == InsightRange.TODAY
         // 「今天」固定 7 个刻度：0 时在左端、23 时在右端，按 6 等分排开。
-        // 位置按比例而非按小时计算，末段（20→23 仅隔 3 小时）才不会比前段拥挤。
+        // 位置按比例而不是按小时计算，末段（20→23 仅隔 3 小时）才不会比前段拥挤。
         val ticks = if (hourly) {
             listOf("0时", "4时", "8时", "12时", "16时", "20时", "23时")
                 .mapIndexed { index, text -> AxisTick(index / 6f, text) }
@@ -1262,7 +1410,7 @@ private fun relativeTime(millis: Long): String {
     if (millis <= 0L) return "—"
     val diff = (System.currentTimeMillis() - millis).coerceAtLeast(0L)
     val minutes = diff / 60_000L
-    if (minutes < 1L) return "刚刚"
+    if (minutes < 1L) return "不足 1 分钟"
     if (minutes < 60L) return minutes.toString() + " 分钟前"
     val hours = minutes / 60L
     if (hours < 24L) return hours.toString() + " 小时前"

@@ -55,7 +55,7 @@ val TextFileIcon: ImageVector = fileIcon().apply {
 /**
  * Markdown：两行字 + 右下箭头。
  *
- * 箭头取「向下」而非「M↓」字面：14dp 画不下可读的字母，向下的箭头已足以与纯文本区分，
+ * 箭头取「向下」而不是「M↓」字面：14dp 画不下可读的字母，向下的箭头已足以与纯文本区分，
  * 且与本工程「折返 / 直行」那组箭头同一笔画语言。
  */
 val MarkdownFileIcon: ImageVector = fileIcon().apply {

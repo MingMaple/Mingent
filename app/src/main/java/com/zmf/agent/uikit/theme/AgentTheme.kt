@@ -30,7 +30,7 @@ import com.moriafly.salt.ui.SaltTheme
 val LocalAccentFg = compositionLocalOf { Palette.LightAccentFg }
 
 /**
- * 按元素类别取色，而非按品牌色取色。
+ * 按元素类别取色，不按品牌色取色。
  *
  * 全局仅四类元素允许使用强调色：主操作填充、选中（文字与线条）、聚焦、进行中。
  * 其余一律使用中性色或语义色。选中**底色**不在此列，它由 [Palette.LightRowSelected] /
@@ -141,7 +141,7 @@ private fun saltDark() = SaltColors(
  * 字号**不跟随系统**：Compose 的 fontScale 由 [baseFontSp] 与设计基准换算得出，系统字体大小设置不参与。
  * 调整整个 App 的字号只能通过设置中的基准字号（写入 `FontSizeStore`）。
  * 理由：本 App 版式按 360dp 设计，系统字体会破坏行高、图标与圆角之间的比例关系；
- * 用户所需的「更大」是放大文字，而非放大全部元素。
+ * 用户所需的「更大」指放大文字，不放大全部元素。
  *
  * 若写成 `outerDensity.fontScale * 倍率`，系统倍率会被重新乘入，隔离随即失效。
  * 合法性由 `FontSizeStore` 保证（`load` 已完成夹取），此处不再重复校验。
@@ -221,7 +221,7 @@ fun AgentTheme(
     val selectionBackground = Palette.Accent.copy(alpha = 0.30f)
     // 越界滚动（2026-12-11 重建）：全局下发自研平移式橡皮筋（见 uikit/scroll/RubberBandOverscroll.kt）。
     //
-    // 上一轮「全局下发 SaltUI Cupertino」确实不可行，但原因不是「派发被包装弄坏」：
+    // 上一轮「全局下发 SaltUI Cupertino」确实不可行，但原因不是「派发被包装破坏」：
     // foundation 1.13.0 的 ScrollingLogic 用
     // `canScrollForward || canScrollBackward || overscrollEffect.isInProgress` 决定是否把位移
     // 交给越界效果，而 SaltUI 3.1.0 的 CupertinoOverscrollEffect.isInProgress() 硬编码 false，

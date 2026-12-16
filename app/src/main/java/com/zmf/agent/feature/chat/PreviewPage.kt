@@ -73,6 +73,7 @@ import kotlin.math.abs
 @Composable
 internal fun PreviewPage(
     io: WorkspaceIo,
+    entryToken: Any? = null,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -150,6 +151,7 @@ internal fun PreviewPage(
                         onSelect = { path -> PreviewTabs.activate(path) },
                         onClose = { path -> PreviewTabs.close(path) },
                         onBack = onBack,
+                        entryToken = entryToken,
                         // 标签区加号：打开（或聚焦）管理标签页；已在「文件」页时不再画（无处可去）
                         onAddTab = if (active?.manage == true) null else { { PreviewTabs.openManage() } }
                     ) {
@@ -206,7 +208,7 @@ internal fun PreviewPage(
                                                 ShareResult.NO_RECEIVER ->
                                                     NoticeCenter.info("系统内没有可接收该文件的应用")
                                                 ShareResult.FAILED ->
-                                                    NoticeCenter.info("无法准备分享所需的文件副本，请稍后重试")
+                                                    NoticeCenter.info("无法准备分享所需的文件副本，请重试")
                                             }
                                         }
                                     }

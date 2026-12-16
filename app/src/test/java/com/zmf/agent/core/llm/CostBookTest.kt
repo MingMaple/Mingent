@@ -60,7 +60,7 @@ class CostBookTest {
 
     @Test
     fun uncoveredYearFallsBackToWeekdayRule() {
-        // 2027 未收录：工作日按时段，周末仍空闲，不会整年落进半价
+        // 2027 未收录：工作日按时段，周末仍空闲，不会把整年按半价计费
         assertTrue(CostBook.isPeak(at("2027-03-01T10:00")))
         assertFalse(CostBook.isPeak(at("2027-03-06T10:00")))
         assertTrue(HolidayCalendar.covers(2026))

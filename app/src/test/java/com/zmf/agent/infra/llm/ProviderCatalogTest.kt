@@ -1,6 +1,7 @@
 package com.zmf.agent.infra.llm
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -128,5 +129,25 @@ class ProviderCatalogTest {
             models = listOf("gpt-4.1")
         )
         assertTrue(ProviderCatalog.thinkingLevelsOf(openai, "gpt-4.1").isEmpty())
+    }
+
+    @Test
+    fun `only dsh presets use response usage for context water`() {
+        assertTrue(
+            ProviderCatalog.capabilityOf(ProviderCatalog.CATALOG_DEEPSEEK, "deepseek-flash")
+                .contextWaterFromUsage
+        )
+        assertTrue(
+            ProviderCatalog.capabilityOf(ProviderCatalog.CATALOG_DEEPSEEK, "deepseek-v4-pro")
+                .contextWaterFromUsage
+        )
+        assertFalse(
+            ProviderCatalog.capabilityOf(ProviderCatalog.CATALOG_GROQ, "openai/gpt-oss-120b")
+                .contextWaterFromUsage
+        )
+        assertFalse(
+            ProviderCatalog.capabilityOf(ProviderCatalog.CATALOG_OPENAI, "gpt-4.1")
+                .contextWaterFromUsage
+        )
     }
 }

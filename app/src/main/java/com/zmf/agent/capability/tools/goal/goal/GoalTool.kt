@@ -211,7 +211,7 @@ class GoalTool : Tool {
     private fun persist(result: String, next: Goal, ctx: ToolContext): ToolResult {
         val saved = GoalStore.save(ctx.context, ctx.sessionId, next)
             ?: return ToolResult.Error(
-                "[E_SERVICE_UNAVAILABLE] 目标保存失败：写入 goals.json 出错；请稍后重试，此项不能通过调整参数解决。"
+                "[E_SERVICE_UNAVAILABLE] 目标保存失败：写入 goals.json 出错；请检查应用存储空间后再试，此项不能通过调整参数解决。"
             )
         return report(result, saved)
     }

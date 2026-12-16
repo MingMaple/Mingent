@@ -8,6 +8,7 @@ import com.zmf.agent.capability.tools.browser.support.control
 import com.zmf.agent.capability.tools.browser.support.tabId
 import com.zmf.agent.capability.tools.browser.support.toToolResult
 import com.zmf.agent.capability.tools.browser.support.unavailable
+import com.zmf.agent.capability.tools.browser.support.webTagSessionId
 import com.zmf.agent.core.model.PermissionLevel
 import org.json.JSONObject
 
@@ -38,6 +39,6 @@ class BrowserSnapshotTool : Tool {
         val mode = if (args.optString("mode", "interactive").lowercase() == "text") "text" else "interactive"
         val maxNodes = args.optInt("max_nodes", 120).coerceIn(1, 300)
         val web = control() ?: return unavailable()
-        return web.act(ctx.sessionId, args.tabId(), DomAction.Snapshot(mode, maxNodes)).toToolResult()
+        return web.act(ctx.webTagSessionId(), args.tabId(), DomAction.Snapshot(mode, maxNodes)).toToolResult()
     }
 }

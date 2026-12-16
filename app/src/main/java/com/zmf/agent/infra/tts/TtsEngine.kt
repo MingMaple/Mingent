@@ -38,7 +38,7 @@ enum class TtsFailure {
     UNAVAILABLE
 }
 
-/** 朗读链路的统一异常：携带分类，界面据此提示与降级。 */
+/** 朗读流程的统一异常：携带分类，界面据此提示与降级。 */
 class TtsException(
     val failure: TtsFailure,
     message: String,

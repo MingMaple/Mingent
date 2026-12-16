@@ -122,7 +122,8 @@ class GenerateImageTool : Tool {
             throw e
         } catch (e: Exception) {
             return ToolResult.Error(
-                "[E_IMAGE_REQUEST_FAILED] 图像请求失败：" + (e.message ?: e.javaClass.simpleName) + "；请稍后重试。"
+                "[E_IMAGE_REQUEST_FAILED] 图像请求失败：" + (e.message ?: e.javaClass.simpleName) +
+                    "；请检查网络与模型配置后重试，仍失败时把原因告知用户。"
             )
         }
         val success = when (generated) {

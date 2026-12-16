@@ -596,7 +596,7 @@ object MarkdownPlainText {
     }
 
     private fun isEscapable(ch: Char): Boolean =
-        ch in "\\`*_{}[]()#+-.!|>~"
+        ch in "\\`*_{}[]()#+-.!|>~\$"
 
     private fun isAutolink(inside: String): Boolean =
         inside.startsWith("http://") || inside.startsWith("https://") || inside.startsWith("mailto:")

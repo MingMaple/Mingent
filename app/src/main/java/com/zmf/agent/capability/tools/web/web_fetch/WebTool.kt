@@ -94,7 +94,7 @@ class WebTool : Tool {
         } catch (e: Exception) {
             // call.cancel() 引发的连接关闭同样是取消路径：先把取消语义传出去，不当成抓取失败上报
             currentCoroutineContext().ensureActive()
-            ToolResult.Error("[E_SERVICE_UNAVAILABLE] 抓取失败：" + (e.message?.take(MAX_REASON_CHARS) ?: e.javaClass.simpleName) + "；调整参数无法解决，可稍后重试")
+            ToolResult.Error("[E_SERVICE_UNAVAILABLE] 抓取失败：" + (e.message?.take(MAX_REASON_CHARS) ?: e.javaClass.simpleName) + "；调整参数无法解决，请检查网络后重试")
         } finally {
             // 正常读完也要收起钩子；此时响应体已关闭，call.cancel() 无副作用
             cancelHook.cancel()
@@ -106,7 +106,7 @@ class WebTool : Tool {
             if (response.code !in 200..299) {
                 return ToolResult.Error(
                     "[E_SERVICE_UNAVAILABLE] HTTP " + response.code + "：" + response.message.ifBlank { "未知状态" } +
-                        "；调整参数无法解决，可稍后重试或更换地址"
+                        "；调整参数无法解决，请更换地址后重试"
                 )
             }
             val body = response.body ?: return ToolResult.Error("[E_NOT_FOUND] 该地址没有返回正文（响应体为空）；请确认地址后重试")

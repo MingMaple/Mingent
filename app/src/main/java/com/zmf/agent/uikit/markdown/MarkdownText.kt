@@ -59,6 +59,7 @@ import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.BaselineShift
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
@@ -94,10 +95,13 @@ import kotlinx.coroutines.flow.conflate
  *  - 有序列表 "1. "（保留原序号）
  *  - 表格：管道语法（表头 + 分隔行 + 数据行），整表超宽时横向滑动
  *  - 分隔线 --- / *** / ___
+ *  - 数学公式（LaTeX 子集）：行内 `$...$` 与 `\(...\)`；块级 `$$...$$` 与 `\[...\]`
+ *    （可独占一行或出现在段落行内，`$$` 块可跨多行；超宽时横向滑动）
  *  - 其余按普通段落
  *
- * 流式容错：任何未配对的标记（半个 **、单个 `）一律按字面输出，
- * 不抛异常，也不吞掉任何字符。
+ * 流式容错：任何未配对的标记（半个 **、单个 `、未闭合的公式定界符）一律按字面输出，
+ * 不抛异常，也不吞掉任何字符；`$` 作为货币符号时按上下文判据不进入公式。
+ * 代码块与行内代码中的 `$`、`\(`、`\[` 不渲染为公式。
  *
  * 在 MessageRow 里的用法：
  *   MarkdownText(text = content, modifier = Modifier.padding(...))
@@ -274,7 +278,11 @@ private fun MarkdownBlock(
     codeBackground: Color
 ) {
     when (block) {
-        is MdBlock.Paragraph -> MarkdownParagraph(block.content, fontSize, color, codeBackground)
+        is MdBlock.Paragraph -> if (block.math) {
+            MarkdownMathBlock(block.content, fontSize, color)
+        } else {
+            MarkdownParagraph(block.content, fontSize, color, codeBackground)
+        }
         is MdBlock.Heading -> MarkdownHeading(block.level, block.content, fontSize, color, codeBackground)
         is MdBlock.ListItem -> MarkdownListItem(
             marker = block.marker,
@@ -573,7 +581,7 @@ private fun TableCell(
 /**
  * 表格横线：表头下一条略深，数据行之间更淡。
  *
- * 宽度取整表宽度而非 `fillMaxWidth`：横向滚动区内宽度不受限，
+ * 宽度取整表宽度而不是 `fillMaxWidth`：横向滚动区内宽度不受限，
  * 撑满父级在这里量不出来，会退化成 0 宽而整条消失。
  */
 @Composable
@@ -905,7 +913,7 @@ private fun linkStyles(linkColor: Color): TextLinkStyles = TextLinkStyles(
 /**
  * 点链接之后去哪儿：交给 [LinkRouter]（聊天界面在场时注册成「进内置浏览页」）。
  *
- * 使用单例而非每次新建：AnnotatedString 按原文缓存，若 listener 每次更换，
+ * 使用单例而不是每次新建：AnnotatedString 按原文缓存，若 listener 每次更换，
  * LinkAnnotation 的 equals 将始终不成立，进程级 LRU 缓存失去意义。
  */
 private object LinkOpenListener : LinkInteractionListener {
@@ -915,7 +923,12 @@ private object LinkOpenListener : LinkInteractionListener {
     }
 }
 
-private fun inlineAnnotated(
+/**
+ * 行内解析入口：`**粗体**`、`*斜体*`、行内代码、链接与数学公式。
+ *
+ * 可见性为 internal 是为单测直接核对公式与货币判据；缓存入口见 [inlineAnnotatedCached]。
+ */
+internal fun inlineAnnotated(
     raw: String,
     fontSize: TextUnit,
     codeBackground: Color,
@@ -925,11 +938,12 @@ private fun inlineAnnotated(
     val sb = StringBuilder(raw.length)
     val spans = ArrayList<PendingSpan>()
     val links = ArrayList<PendingLink>()
-    // 行内代码中的网址不按链接处理：`https://…` 是供用户复制的文本，点击没有意义
+    // 行内代码与公式中的网址不按链接处理：它们是供用户阅读与复制的文本，点击没有意义
     val codeRanges = ArrayList<IntArray>()
     collectInline(
         s = raw,
         base = SpanStyle(),
+        fontSize = fontSize,
         codeFontSize = fontSize * 0.92f,
         codeBackground = codeBackground,
         depth = 0,
@@ -1029,6 +1043,7 @@ private fun normalizeLinkUrl(raw: String): String? {
 private fun collectInline(
     s: String,
     base: SpanStyle,
+    fontSize: TextUnit,
     codeFontSize: TextUnit,
     codeBackground: Color,
     depth: Int,
@@ -1074,6 +1089,85 @@ private fun collectInline(
             continue
         }
 
+        // 反斜杠转义与 \(...\)、\[...\] 公式：
+        // \\、\$ 按字面输出被转义的字符，不开启公式；\( 与 \[ 只有在配对且可解析时才渲染
+        if (ch == '\\' && i + 1 < n) {
+            val next = s[i + 1]
+            when (next) {
+                '\\', '$' -> {
+                    sb.append(next)
+                    i += 2
+                    continue
+                }
+                '(' -> {
+                    val end = findParenMathEnd(s, i)
+                    if (end > i) {
+                        val node = MathLatex.parse(s.substring(i + 2, end))
+                        if (node != null) {
+                            val start = sb.length
+                            appendMathNode(node, sb, spans, fontSize)
+                            if (sb.length > start) codeRanges.add(intArrayOf(start, sb.length))
+                        } else {
+                            // 已配对但无法解析：整段按原文显示
+                            sb.append(s, i, end + 2)
+                        }
+                        i = end + 2
+                        continue
+                    }
+                }
+                '[' -> {
+                    val end = findBracketMathEnd(s, i)
+                    if (end > i) {
+                        val node = MathLatex.parse(s.substring(i + 2, end))
+                        if (node != null) {
+                            val start = sb.length
+                            appendMathNode(node, sb, spans, fontSize)
+                            if (sb.length > start) codeRanges.add(intArrayOf(start, sb.length))
+                        } else {
+                            sb.append(s, i, end + 2)
+                        }
+                        i = end + 2
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 数学公式：$...$ 行内，$$...$$ 出现在段落行内时按显示样式线性排版
+        if (ch == '$') {
+            if (i + 1 < n && s[i + 1] == '$') {
+                val end = findDoubleDollarInlineEnd(s, i)
+                if (end > i) {
+                    val node = MathLatex.parse(s.substring(i + 2, end))
+                    if (node != null) {
+                        val start = sb.length
+                        appendMathNode(node, sb, spans, fontSize)
+                        if (sb.length > start) codeRanges.add(intArrayOf(start, sb.length))
+                    } else {
+                        sb.append(s, i, end + 2)
+                    }
+                    i = end + 2
+                    continue
+                }
+                sb.append("$$")
+                i += 2
+                continue
+            }
+            val end = findDollarMathEnd(s, i)
+            if (end > i) {
+                val node = MathLatex.parse(s.substring(i + 1, end))
+                if (node != null) {
+                    val start = sb.length
+                    appendMathNode(node, sb, spans, fontSize)
+                    if (sb.length > start) codeRanges.add(intArrayOf(start, sb.length))
+                } else {
+                    sb.append(s, i, end + 1)
+                }
+                i = end + 1
+                continue
+            }
+        }
+
         // Markdown 链接 [文字](地址)：方括号与地址均不显示，仅保留文字并附加「点击进入内置浏览页」
         if (ch == '[') {
             val mdLink = matchMarkdownLink(s, i)
@@ -1083,6 +1177,7 @@ private fun collectInline(
                 collectInline(
                     s = mdLink.label,
                     base = base,
+                    fontSize = fontSize,
                     codeFontSize = codeFontSize,
                     codeBackground = codeBackground,
                     depth = depth + 1,
@@ -1116,6 +1211,7 @@ private fun collectInline(
                     collectInline(
                         s = s.substring(i + delimLen, close),
                         base = base.merge(style),
+                        fontSize = fontSize,
                         codeFontSize = codeFontSize,
                         codeBackground = codeBackground,
                         depth = depth + 1,
@@ -1137,6 +1233,34 @@ private fun collectInline(
 
         sb.append(ch)
         i++
+    }
+}
+
+/**
+ * 把公式语法树写入行内文本与样式区间。
+ *
+ * 行内公式与正文处在同一段 [AnnotatedString] 中，参与折行与选字，复制时保留公式文本；
+ * 上下标以较小字号加基线偏移表现，不改变行高基准。
+ */
+private fun appendMathNode(
+    node: MathNode,
+    sb: StringBuilder,
+    spans: MutableList<PendingSpan>,
+    fontSize: TextUnit
+) {
+    for (run in renderInlineMath(node)) {
+        if (run.text.isEmpty()) continue
+        val start = sb.length
+        sb.append(run.text)
+        var style = SpanStyle()
+        if (run.italic) style = style.copy(fontStyle = FontStyle.Italic)
+        if (run.bold) style = style.copy(fontWeight = FontWeight.Bold)
+        if (run.scale != 1f) style = style.copy(fontSize = fontSize * run.scale)
+        if (run.shiftEm != 0f) {
+            // 基线偏移是相对公式基准字号的比例，换算成相对该片段自身字号的倍率
+            style = style.copy(baselineShift = BaselineShift(run.shiftEm / run.scale))
+        }
+        if (style != SpanStyle()) spans.add(PendingSpan(style, start, sb.length))
     }
 }
 
@@ -1213,7 +1337,14 @@ private fun TappableBlock(
 internal enum class MdAlign { START, CENTER, END }
 
 internal sealed interface MdBlock {
-    data class Paragraph(val content: String) : MdBlock
+    /**
+     * 段落。
+     *
+     * [math] 为 true 时表示这是一个块级数学公式块：[content] 是 LaTeX 源码（不含外层分隔符），
+     * 由二维公式排版渲染。仍按段落块承载的原因：朗读脚本按块序列计数下标，复用段落块
+     * 可保持块下标与朗读单元一一对应；朗读时公式块跳过，不读 LaTeX 源码。
+     */
+    data class Paragraph(val content: String, val math: Boolean = false) : MdBlock
     data class Heading(val level: Int, val content: String) : MdBlock
     data class ListItem(val marker: String, val content: String, val indent: Int) : MdBlock
     data class Code(val code: String, val lang: String) : MdBlock
@@ -1582,6 +1713,14 @@ private fun parseTail(
             continue
         }
 
+        // 2.1 块级数学公式：$$...$$ 与 \[...\]（可独占一行或跨多行；未闭合与不可解析按原文显示）
+        val mathBlock = parseMathBlock(lines, i)
+        if (mathBlock != null) {
+            add(mathBlock.block, i, mayGrow = mathBlock.mayGrow)
+            i = mathBlock.nextLine
+            continue
+        }
+
         // 3. 标题
         val heading = HEADING_REGEX.matchEntire(trimmed)
         if (heading != null) {
@@ -1672,11 +1811,95 @@ private fun parseTail(
             continue
         }
 
-        // 9. 普通段落：下一行若是表格分隔行，本行会改判为表头，属于仍可能生长的末块
+        // 9. 普通段落：下一行若是表格分隔行，本行会改判为表头，属于仍可能生长的末块。
+        //    行内出现可解析的 $$...$$ 或 \[...\] 时拆为正文与公式块，公式单独成块。
+        val pieces = splitDisplayMathLine(trimmed)
+        if (pieces.size > 1 || pieces.firstOrNull() is MathLinePiece.Display) {
+            for (piece in pieces) {
+                when (piece) {
+                    is MathLinePiece.Display -> add(
+                        MdBlock.Paragraph(piece.source, math = true),
+                        i,
+                        mayGrow = true
+                    )
+                    is MathLinePiece.Text -> {
+                        val text = piece.text.trim()
+                        if (text.isNotEmpty()) add(MdBlock.Paragraph(text), i, mayGrow = true)
+                    }
+                }
+            }
+            i++
+            continue
+        }
         add(MdBlock.Paragraph(trimmed), i, mayGrow = true)
         i++
     }
     return Tail(blocks, starts.toIntArray(), grows.toBooleanArray())
+}
+
+/** 块级公式的解析结果：块、下一行下标与是否可能继续生长。 */
+private class ParsedMathBlock(val block: MdBlock, val nextLine: Int, val mayGrow: Boolean)
+
+/**
+ * 尝试把从 [i] 行起的块级公式（`$$...$$` 或 `\[...\]`）解析成块。
+ *
+ * 返回 null 表示本行不是块级公式起始行，或闭符之后还有文字（交由段落分支的行内公式拆分处理）。
+ * 未闭合（流式输出未写完）或已闭合但无法解析时，返回按原文显示的段落块：不抛异常、不吞字符。
+ */
+private fun parseMathBlock(lines: List<String>, i: Int): ParsedMathBlock? {
+    val trimmed = lines[i].trim()
+    val opener: String
+    val closer: String
+    when {
+        trimmed.startsWith("$$") -> {
+            opener = "$$"
+            closer = "$$"
+        }
+        trimmed.startsWith("\\[") -> {
+            opener = "\\["
+            closer = "\\]"
+        }
+        else -> return null
+    }
+    val rest = trimmed.substring(opener.length)
+    val singleClose = rest.indexOf(closer)
+    if (singleClose >= 0) {
+        val tail = rest.substring(singleClose + closer.length).trim()
+        if (tail.isNotEmpty()) return null
+        val content = rest.substring(0, singleClose).trim()
+        if (content.isNotEmpty() && MathLatex.parse(content) != null) {
+            return ParsedMathBlock(MdBlock.Paragraph(content, math = true), i + 1, mayGrow = false)
+        }
+        return ParsedMathBlock(MdBlock.Paragraph(trimmed), i + 1, mayGrow = true)
+    }
+    var j = i + 1
+    while (j < lines.size) {
+        val candidate = lines[j].trim()
+        val closeIndex = candidate.indexOf(closer)
+        if (closeIndex >= 0 && candidate.substring(closeIndex + closer.length).trim().isEmpty()) {
+            val body = buildString {
+                if (rest.isNotEmpty()) append(rest)
+                for (k in i + 1 until j) {
+                    append('\n')
+                    append(lines[k].trim())
+                }
+                val lastPart = candidate.substring(0, closeIndex)
+                if (lastPart.isNotEmpty()) {
+                    append('\n')
+                    append(lastPart)
+                }
+            }.trim()
+            if (body.isNotEmpty() && MathLatex.parse(body) != null) {
+                return ParsedMathBlock(MdBlock.Paragraph(body, math = true), j + 1, mayGrow = false)
+            }
+            val raw = lines.subList(i, j + 1).joinToString("\n") { it.trim() }.trim()
+            return ParsedMathBlock(MdBlock.Paragraph(raw), j + 1, mayGrow = true)
+        }
+        j++
+    }
+    // 未闭合：剩余行整体按原文显示，保留原文中的定界符
+    val raw = lines.subList(i, lines.size).joinToString("\n") { it.trim() }.trimEnd()
+    return ParsedMathBlock(MdBlock.Paragraph(raw), lines.size, mayGrow = true)
 }
 
 private fun normalizeLineEndings(source: String): String =

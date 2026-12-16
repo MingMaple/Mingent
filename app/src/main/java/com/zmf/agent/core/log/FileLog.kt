@@ -22,7 +22,7 @@ import java.util.Locale
  * 旧字符串签名保留为增量迁移入口，级别取 [tagLevels] 缺省表。
  * 同模板限速与单会话预算在 [LogGate]。
  *
- * 采用「长驻句柄 + 每行一次 write」而非队列 + 写线程：卡顿根因是每行 open/close，而非 write；
+ * 采用「长驻句柄 + 每行一次 write」而不是队列 + 写线程：卡顿根因是每行 open/close，而不是 write；
  * open/close 在外部存储（sdcardfs/FUSE）上需几十至上百微秒，写入内核页缓存仅微秒级。
  * 该方案也保证进程被强杀时不丢失已写入字节：数据已在内核页缓存，进程终止仍会刷盘，
  * 仅断电或内核崩溃会丢失；BufferedOutputStream 会将已写数据转为用户态缓冲，进程被杀即丢失，故不使用。

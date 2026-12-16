@@ -12,8 +12,8 @@ import java.io.File
  *    因为这些路径一旦可写，便等同于「工作区档可修改整台设备」，与档位承诺相矛盾；
  * 2. **危险命令黑名单**：完全档以外的档位一律拒绝会毁数据/毁系统的命令。
  *
- * 这是「确定性拦截」，而非沙箱：命令仍可通过变量、管道或脚本绕过，因此提示词与错误文案中
- * 均明确说明「这是闸门而非沙箱」。最终保障来自 Android 自身的权限机制。
+ * 这是「确定性拦截」，不构成沙箱：命令仍可通过变量、管道或脚本绕过，因此提示词与错误文案中
+ * 均写明它是闸门、不构成沙箱。最终保障来自 Android 自身的权限机制。
  *
  * 拒绝文案用固定的机器可读前缀（`[sandbox: file access denied under workspace mode]` /
  * `[sandbox: command denied under workspace mode]`）：Agent 侧与日志靠这个固定前缀区分
@@ -52,11 +52,11 @@ object ToolPolicy {
 
     /** 路径类的提权提示：要么切档位，要么退回工作区（含 tmp/）。 */
     private const val ESCALATE_FILE =
-        "。要这么做请把权限切到「完全」（设置 → 权限），或改到工作区内（含 tmp/）的路径操作。"
+        "。要这么做请让用户在输入区下方的权限标签中把权限切到「完全」，或改到工作区内（含 tmp/）的路径操作。"
 
     /** 命令类的提权提示：命令无法更换路径，只能切换档位或收缩命令范围。 */
     private const val ESCALATE_COMMAND =
-        "。要这么做请把权限切到「完全」（设置 → 权限），或把命令限制在工作区内执行。"
+        "。要这么做请让用户在输入区下方的权限标签中把权限切到「完全」，或把命令限制在工作区内执行。"
 
     /** 闸门结论：[allowed] 为 false 时 [reason] 是完整拒绝文案（含机器可读前缀与提权提示）。 */
     data class Decision(val allowed: Boolean, val reason: String? = null) {

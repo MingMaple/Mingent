@@ -9,6 +9,7 @@ import com.zmf.agent.capability.tools.browser.support.tabId
 import com.zmf.agent.capability.tools.browser.support.textOrNull
 import com.zmf.agent.capability.tools.browser.support.toToolResult
 import com.zmf.agent.capability.tools.browser.support.unavailable
+import com.zmf.agent.capability.tools.browser.support.webTagSessionId
 import com.zmf.agent.core.model.PermissionLevel
 import org.json.JSONObject
 
@@ -50,7 +51,7 @@ class BrowserScrollTool : Tool {
             return ToolResult.Error("[E_INVALID_ARGUMENT] to 为 ref 时必须提供 ref：先调用 browser_snapshot 取得引用后重试")
         }
         val web = control() ?: return unavailable()
-        return web.act(ctx.sessionId, args.tabId(), DomAction.Scroll(deltaY, to, ref)).toToolResult()
+        return web.act(ctx.webTagSessionId(), args.tabId(), DomAction.Scroll(deltaY, to, ref)).toToolResult()
     }
 
     private companion object {

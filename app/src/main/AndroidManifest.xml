@@ -61,7 +61,7 @@
             </intent-filter>
 
             <!-- 系统分享入口：文字、图片与文件必须分多组 filter，写在同一个里会互相污染类型匹配；
-                 文字用 text/* 而不是 text/plain：文件管理器分享 .md/.html 等文本文件时类型是
+                 文字用 text/*，不用 text/plain：文件管理器分享 .md/.html 等文本文件时类型是
                  text/markdown、text/html，只声明 text/plain 会让本应用在分享面板里直接消失。
                  application/* 承接 pdf、docx、xlsx、pptx、zip 等文档与压缩包。
                  图片与文件同时接受 SEND_MULTIPLE：相册多选与文件多选分享走的是这个 action，缺了它同样不出现。

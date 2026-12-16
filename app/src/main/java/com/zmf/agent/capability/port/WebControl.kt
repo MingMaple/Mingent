@@ -59,9 +59,13 @@ sealed interface DomResult {
  * 命令按标签串行执行，全程使用注入脚本，不使用触摸事件与屏幕坐标。
  * 用户终止只结束本次页面操作，不取消助手协程。
  *
- * **每个方法都带 [sessionId]**（用户 2026-11-16）：页面实例按会话隔离，A 的 `browser_*`
- * 只能操作 A 自己打开的标签；该会话没有打开浏览页时明确失败，不回落到显示会话。
- * 工具实现一律传 `ctx.sessionId`。
+ * **每个方法都带 [sessionId]**（用户 2026-11-16）：该参数是**标签归属会话 id**。
+ * 主会话传主会话自身 id，子智能体传其隐藏子会话 id（由工具层 `webTagSessionId()` 解析）；
+ * 标签表、活动标签、静默占用与关闭动作都按它原样定位，因此主会话与子智能体的标签互不互通，
+ * 不同主会话之间也不互通。目标归属会话没有可用标签时明确失败，不回落到显示会话。
+ *
+ * Profile、Cookie、网页存储、下载记录与电脑模式不按标签归属隔离，而按 **Web 作用域**
+ * （子智能体的隐藏子会话归入所属主会话）共享；作用域解析在实现层完成，调用方传原始 id。
  */
 interface WebControl {
 
@@ -75,14 +79,21 @@ interface WebControl {
         sessionId: String,
         url: String,
         newTab: Boolean,
-        appContext: android.content.Context? = null
+        appContext: android.content.Context? = null,
+        incognito: Boolean = false,
+        allowPublicDownload: Boolean = true
     ): DomResult
 
-    /** 该会话的标签列表。 */
+    /** 该标签归属会话的标签列表。 */
     fun tabs(sessionId: String): List<WebTabInfo>
 
-    /** 在指定标签执行动作；[tabId] 为空表示该会话的活动标签。 */
-    suspend fun act(sessionId: String, tabId: String?, action: DomAction): DomResult
+    /** 在指定标签执行动作；[tabId] 为空表示该标签归属会话的活动标签。 */
+    suspend fun act(
+        sessionId: String,
+        tabId: String?,
+        action: DomAction,
+        allowPublicDownload: Boolean = true
+    ): DomResult
 
     /**
      * 静默与前台的双向切换：[foreground] 为真把标签挂回界面（用户可看到），
@@ -90,6 +101,6 @@ interface WebControl {
      */
     suspend fun present(sessionId: String, tabId: String?, foreground: Boolean): DomResult
 
-    /** 终止该会话某个标签的本次页面操作。 */
+    /** 终止该标签归属会话某个标签的本次页面操作。 */
     fun abort(sessionId: String, tabId: String?, reason: String)
 }

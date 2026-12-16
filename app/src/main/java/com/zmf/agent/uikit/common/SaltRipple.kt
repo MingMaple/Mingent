@@ -40,7 +40,7 @@ import com.zmf.agent.uikit.theme.LocalAccentFg
  * 波纹颜色取 onSurface 的 10%（深色 14%）：点击反馈为按下处起一圈淡扩散，
  * 与 Salt Player 的手感一致。整块平涂压暗会削弱长列表中的行定位感，故采用按下点扩散的淡波纹。
  *
- * 深色使用 14% 而非相同的 10%：DSH 的 `interactive-bg-active` 即为
+ * 深色使用 14% 而不是相同的 10%：DSH 的 `interactive-bg-active` 即为
  * 浅色 10% 墨、深色 14% 白；暗色背景上相同透明度视觉更弱，需提高三个百分点才能等效。
  *
  * ## 焦点环
@@ -50,7 +50,7 @@ import com.zmf.agent.uikit.theme.LocalAccentFg
  * 因此不使用同一 interaction 状态：波纹读取 Press，焦点环读取 Focus。
  *
  * 绘制于 `.clip(shape)` 之前，属于外层修饰符，因此不会被形状裁剪；
- * 同时由于仅为绘制而非布局，添加焦点环不改变行的位置与尺寸。
+ * 同时由于仅为绘制而不是布局，添加焦点环不改变行的位置与尺寸。
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -103,7 +103,7 @@ fun Modifier.saltRowClickable(
  *
  * 由此得到统一判定：
  *  - 首行：波纹顶部被卡片上圆弧裁剪，呈上圆下平；
- *  - 中间行：上下均不触及圆弧，为纯矩形而非圆角框；
+ *  - 中间行：上下均不触及圆弧，为纯矩形而不是圆角框；
  *  - 末行：波纹底部被卡片下圆弧裁剪，呈上平下圆；
  *  - 仅一行：四角均跟随卡片圆弧（卡片本身裁剪四角）。
  *

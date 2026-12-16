@@ -48,6 +48,7 @@ import com.zmf.agent.core.model.TextMode
 import com.zmf.agent.core.prefs.ShareTargetPrefs
 import com.zmf.agent.feature.chat.AppPage
 import com.zmf.agent.feature.chat.BrowserState
+import com.zmf.agent.feature.chat.WebTabStore
 import com.zmf.agent.feature.chat.ChatComposerArea
 import com.zmf.agent.feature.chat.ChatItem
 import com.zmf.agent.feature.chat.ChatMessageList
@@ -260,12 +261,14 @@ private fun ChatColumn(
     var topBarHeightPx by ui.topBarHeightPx
     var subAgentPanelOpen by ui.subAgentPanelOpen
     val subAgentRunning = subAgentEntries.count { it.state == SubAgentRegistry.RUNNING }
+    // 顶栏入口只按未归档成员计数：归档成员不在面板列出，数量与之保持一致。
+    val subAgentCount = subAgentEntries.count { !it.archived }
     val window = LocalUiWindow.current
     val scope = rememberCoroutineScope()
     // 预览页的标签总数（文件标签页与管理页合计）：为 0 时顶栏不出现入口（与计划、网页同一口径）。
     // 读快照状态列表的 size 即建立订阅，标签增删会自动重组，无需额外状态。
-    val previewCount = PreviewTabs.count
-    // 取 16dp 而非 24dp：模糊后仍需辨认下方文字轮廓，24dp 会使整屏变为纯色
+    val previewCount = PreviewTabs.countFor(viewModel.currentSessionId, context)
+    // 取 16dp（不用 24dp）：模糊后仍需辨认下方文字轮廓，24dp 会使整屏变为纯色
     val blurRadiusPx = with(LocalDensity.current) { 16.dp.toPx() }
 
     Surface(
@@ -309,7 +312,7 @@ private fun ChatColumn(
                         compact = window.compactChrome,
                         traceAvailable = window.traceSplitPane,
                         onTraceClick = { page = AppPage.TRACE },
-                        subAgentCount = subAgentEntries.size,
+                        subAgentCount = subAgentCount,
                         subAgentRunning = subAgentRunning,
                         onSubAgentClick = { subAgentPanelOpen = !subAgentPanelOpen },
                         plans = viewModel.plans,
@@ -317,9 +320,11 @@ private fun ChatColumn(
                             viewModel.reloadPlans()
                             page = AppPage.PLAN
                         },
-                        // 顶栏网页图标判据：存在至少一个**非静默**标签（静默占用不点亮入口）；
-                        // 管理标签页是用户可见页，计入
-                        browserOpen = BrowserState.visibleAlive,
+                        // 顶栏网页图标按会话判据：当前会话、挂起表或磁盘恢复表中存在可见标签；
+                        // 静默占用不点亮入口，管理页与无痕页计入。
+                        browserOpen = BrowserState.hasVisibleTabsFor(viewModel.currentSessionId) {
+                            WebTabStore.has(context.applicationContext, it)
+                        },
                         // 从主页进入浏览页没有来路：返回即回主页（若上次是从预览页进来的，来路已作废）
                         onBrowserClick = {
                             ui.browserReturnPage.value = null
@@ -437,7 +442,7 @@ private fun ChatColumn(
                                         shareFailure = failure
                                     } else {
                                         // 发送成功：面板退场，常规输入区露出，消息即出现在当前会话中。
-                                        // 先记「已发出」，退场收尾据此直接删除中转批次而不是再移交一次
+                                        // 先记「已发出」，退场收尾据此直接删除中转批次，不再移交一次
                                         ui.wasAtBottom.value = true
                                         ui.shareSent.value = true
                                         ui.shareVisible.value = false

@@ -38,7 +38,9 @@ data class DownloadRecord(
     /** 实际使用的连接数（自管任务；单连接或旧记录为 1）。 */
     val connections: Int = 1,
     /** 助手指定的目标文件绝对路径（仅 assistant 域使用；空串表示落在公共「下载」目录）。 */
-    val targetPath: String = ""
+    val targetPath: String = "",
+    /** 归属会话 id；旧记录为空串，首次访问时归入当前会话一次。 */
+    val sessionId: String = ""
 )
 
 /** 下载记录的 JSON 编解码；旧版条目缺的字段按默认值补齐。 */
@@ -63,6 +65,7 @@ object DownloadCodec {
                     .put("scope", it.scope)
                     .put("connections", it.connections)
                     .put("targetPath", it.targetPath)
+                    .put("sessionId", it.sessionId)
             )
         }
         return array.toString()
@@ -91,7 +94,8 @@ object DownloadCodec {
                     retryable = obj.optBoolean("retryable", true),
                     scope = obj.optString("scope", "browser").ifBlank { "browser" },
                     connections = obj.optInt("connections", 1).coerceAtLeast(1),
-                    targetPath = obj.optString("targetPath")
+                    targetPath = obj.optString("targetPath"),
+                    sessionId = obj.optString("sessionId")
                 )
             }
         }.getOrDefault(emptyList())

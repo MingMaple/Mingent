@@ -136,7 +136,9 @@ object ContextArchiveStore {
     private val SUBDIR_SUFFIX = mapOf(
         EVENTS_DIR to ".jsonl",
         CAPSULE_DIR to ".md",
-        HANDOVER_DIR to ".md"
+        HANDOVER_DIR to ".md",
+        HandoverArtifactStore.ANCHOR_DIR to ".md",
+        HandoverArtifactStore.SNAPSHOT_DIR to ".md"
     )
 
     /** 每个活文件的统计缓存：键为文件绝对路径，清除与轮转时作废。 */
@@ -351,7 +353,7 @@ object ContextArchiveStore {
     /**
      * 写一份交接件：`context/handover/<会话 id>.md`。
      *
-     * 与胶囊同款的落地方式（先写 `.tmp` 再改名），差别只有一处：改名之前把上一份复制成
+     * 与胶囊同款的写入方式（先写 `.tmp` 再改名），差别只有一处：改名之前把上一份复制成
      * `<会话 id>.md.bak`。交接件是破坏性动作的唯一凭据，写坏一份不该连上一份一起丢。
      *
      * 失败只记日志并返回 false——调用方据此中止清空（清空的前置条件就是本函数返回 true）。
@@ -452,6 +454,11 @@ object ContextArchiveStore {
             deleteFile(File(File(root, HANDOVER_DIR), sessionId + ".md"))
             // 旧胶囊归档按会话成目录，删会话时一并清掉；它不含正文副本
             deleteTree(File(File(root, ARCHIVE_DIR), sessionId), 0)
+            // 锚点与微快照是压缩派生物，删会话时一并清掉
+            for (dir in listOf(HandoverArtifactStore.ANCHOR_DIR, HandoverArtifactStore.SNAPSHOT_DIR)) {
+                deleteFile(File(File(root, dir), sessionId + ".md"))
+                deleteTree(File(File(File(root, dir), "archive"), sessionId), 0)
+            }
             generation++
         } catch (e: Exception) {
             FileLog.log(TAG, "清除交接件失败（" + sessionId + "）：" + describe(e))
@@ -468,7 +475,7 @@ object ContextArchiveStore {
      * 轮转：活文件改名为 `<id>.1.jsonl`，覆盖上一代。
      *
      * 只保留一代（活文件 + 上一代共 2 份）：更早的内容已无检索价值，留着只是让备份变大。
-     * 上一代不参与备份（备份白名单只认 `<数字>.jsonl`），所以它是「本机留档」而非可迁移数据。
+     * 上一代不参与备份（备份白名单只认 `<数字>.jsonl`），所以它是「本机留档」而不是可迁移数据。
      */
     @Synchronized
     internal fun rotate(file: File): Boolean {

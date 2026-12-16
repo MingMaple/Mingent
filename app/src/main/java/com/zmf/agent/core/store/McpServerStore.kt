@@ -123,7 +123,7 @@ object McpServerStore {
             val temp = File(file.parentFile, FILE_NAME + ".tmp")
             temp.writeText(json, Charsets.UTF_8)
             if (!temp.renameTo(file)) {
-                // rename 失败（个别文件系统）时退化成直接覆盖，保证内容落地
+                // rename 失败（个别文件系统）时退化成直接覆盖，保证内容写入
                 file.writeText(json, Charsets.UTF_8)
                 temp.delete()
             }

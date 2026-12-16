@@ -133,6 +133,8 @@ object SessionInventory {
         val name: String,
         val sessions: Int,
         val drawerSessions: Int,
+        val drawerPreview: Int,
+        val expandButton: Boolean,
         val rounds: Int
     )
 
@@ -256,6 +258,10 @@ object SessionInventory {
                 addRef(refs, path, "imageOffload")
             }
             for (artifact in message.produced) addRef(refs, artifact.path, "present")
+            for (figure in message.figures) {
+                addRef(refs, figure.source, "figureSource")
+                addRef(refs, figure.image, "figureImage")
+            }
             for (call in message.toolCalls) {
                 if (call.name !in PATH_ARG_TOOLS) continue
                 val args = runCatching { JSONObject(call.arguments) }.getOrNull() ?: continue
@@ -409,8 +415,8 @@ object SessionInventory {
                     .put("name", space.name)
                     .put("sessions", space.sessions)
                     .put("drawerSessions", space.drawerSessions)
-                    .put("drawerPreview", DRAWER_PREVIEW)
-                    .put("expandButton", space.drawerSessions > DRAWER_PREVIEW)
+                    .put("drawerPreview", space.drawerPreview)
+                    .put("expandButton", space.expandButton)
                     .put("rounds", space.rounds)
             )
         }
@@ -485,7 +491,8 @@ object SessionInventory {
      *
      * [WorkspaceSummary.drawerSessions] 与 `AppDrawer.groups` 同一判据：`listed` 为真
      * （当前会话例外，本对象不知道「当前会话」，故只按 `listed`），再按归档档位过滤；
-     * `expandButton` = 该数 > [DRAWER_PREVIEW]，即「展开其余 N 个会话」是否会出现。
+     * 未唤醒会话不占水位，[WorkspaceSummary.drawerPreview] 是默认水位下实际显示的行数，
+     * [WorkspaceSummary.expandButton] 只在默认水位仍有隐藏的已唤醒会话时为真。
      */
     private fun workspaceSummaries(
         options: Options,
@@ -498,28 +505,50 @@ object SessionInventory {
             else -> !stat.archived
         }
         fun listedForDrawer(stat: SessionStat): Boolean = stat.listed && visible(stat)
+        fun awakened(stat: SessionStat): Boolean =
+            !stat.blank && (stat.messages > 0 || stat.requests > 0 ||
+                stat.promptTokens > 0 || stat.completionTokens > 0)
+        fun previewRows(drawer: List<SessionStat>): Int {
+            var counted = 0
+            var shown = 0
+            for (stat in drawer) {
+                if (!awakened(stat)) {
+                    shown++
+                } else if (counted < DRAWER_PREVIEW) {
+                    shown++
+                    counted++
+                }
+            }
+            return shown
+        }
 
         val out = ArrayList<WorkspaceSummary>(options.workspaces.size + 1)
         for (space in options.workspaces) {
             val own = stats.filter { it.workspaceId == space.id }
+            val drawer = own.filter { listedForDrawer(it) }
             out.add(
                 WorkspaceSummary(
                     id = space.id,
                     name = space.name,
                     sessions = own.size,
-                    drawerSessions = own.count { listedForDrawer(it) },
+                    drawerSessions = drawer.size,
+                    drawerPreview = previewRows(drawer),
+                    expandButton = drawer.count { awakened(it) } > DRAWER_PREVIEW,
                     rounds = own.sumOf { it.rounds }
                 )
             )
         }
         val stray = stats.filter { stat -> options.workspaces.none { it.id == stat.workspaceId } }
         if (stray.isNotEmpty()) {
+            val drawer = stray.filter { listedForDrawer(it) }
             out.add(
                 WorkspaceSummary(
                     id = null,
                     name = "未分类",
                     sessions = stray.size,
-                    drawerSessions = stray.count { listedForDrawer(it) },
+                    drawerSessions = drawer.size,
+                    drawerPreview = previewRows(drawer),
+                    expandButton = drawer.count { awakened(it) } > DRAWER_PREVIEW,
                     rounds = stray.sumOf { it.rounds }
                 )
             )

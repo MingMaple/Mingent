@@ -68,7 +68,7 @@ private val BACK_EDGE_DP = 32.dp
 /** 吸附协程的槽位与写入规则收口在 [SettleController]（D5：与整窗页共用一份，见 SwipeSettle.kt）。 */
 
 /**
- * 关闭态左滑的累计位移与「本次手势已触发」标记；使用普通类而非 State，避免每帧触发重组。
+ * 关闭态左滑的累计位移与「本次手势已触发」标记；使用普通类而不是 State，避免每帧触发重组。
  */
 private class LeftSwipeState {
     var travel = 0f
@@ -81,10 +81,10 @@ private class LeftSwipeState {
 }
 
 /**
- * Salt 风格侧边栏：并非「浮在页面上的卡片」，而是页面整体右移、抽屉从左侧同步滑入，两块连体平移。
+ * Salt 风格侧边栏：并非「浮在页面上的卡片」：页面整体右移、抽屉从左侧同步滑入，两块连体平移。
  *
  * - 关闭时向右拖可拉开，打开时向左拖可收起；横纵仲裁与阈值见 uikit/gesture 的仲裁器；
- * - 松手后按位置或速度吸附，使用统一弹簧，而非线性补间；
+ * - 松手后按位置或速度吸附，使用统一弹簧，不用线性补间；
  * - 页面层 translationX = panelWidth * progress，抽屉 translationX = -panelWidth * (1 - progress)，
  *   两者拼缝位置同为 panelWidth * progress，无外边距、圆角、阴影与遮罩。
  *

@@ -33,7 +33,7 @@ import java.io.File
  * 4. **双门槛**：action 与 `--es k` 都必须对上；不对上直接返回，什么都不做。
  *
  * 唯一的写动作是把清单写到**自己的外部私有目录**（`getExternalFilesDir`），
- * 因为 `adb shell` 在 Android 14 上读不到 `filesDir`（`run-as` 对非 debuggable 包无效），
+ * 因为 `adb shell` 在 Android 14 上读不到 `filesDir`（`run-as` 对非 debuggable 包不可用），
  * 而外部私有目录 shell 可读（实测 `ext_data_rw` 组可列可读），`adb pull` 即可取走。
  */
 class SessionInventoryReceiver : BroadcastReceiver() {

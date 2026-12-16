@@ -52,7 +52,22 @@ data class InsightSessionView(
     val toolMillis: Long = 0L,
     /** 输出速度 tok/s；null = 没有上一轮数据。 */
     val outputSpeed: Int? = null,
-    val toolCalls: Int = 0
+    val toolCalls: Int = 0,
+    /** 是否子智能体统计视图；决定额外页签与摘要 Token 展示。 */
+    val isSubagent: Boolean = false,
+    /** 费用；null 表示存在未计价请求或没有可计价请求，界面显示短横线。 */
+    val costCny: Double? = null,
+    val pricedRequests: Int = 0,
+    val unpricedRequests: Int = 0,
+    val promptTokens: Int = 0,
+    val completionTokens: Int = 0,
+    val cacheHitTokens: Int = 0,
+    val cacheMissTokens: Int = 0,
+    val cacheWriteTokens: Int = 0,
+    /** 子智能体统计视图是否有可用的上下文快照；摘要不含上下文分段时为 false。 */
+    val contextAvailable: Boolean = true,
+    /** 子智能体已完成轮数；摘要统计用。 */
+    val turns: Int = 0
 )
 
 /** 用量折线图上的一个点；分桶聚合时一天代表若干天。 */

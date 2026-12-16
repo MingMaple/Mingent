@@ -3,7 +3,7 @@ package com.zmf.agent.core
 /**
  * App 是否在前台（Activity 级信号）。
  *
- * 以 Activity 计数而非查询进程重要性：通知用于在用户未查看界面时提醒，
+ * 以 Activity 计数而不是查询进程重要性：通知用于在用户未查看界面时提醒，
  * 只有实际显示在前台的 Activity 才视为用户正在查看；小窗或前台服务运行时界面不在前台，通知仍发送。
  *
  * [active] 由 MainActivity 的 onResume/onPause 增减，使用 @Volatile 使通知侧（可能位于其他线程

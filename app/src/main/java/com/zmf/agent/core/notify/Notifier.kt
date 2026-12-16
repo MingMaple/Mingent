@@ -52,7 +52,7 @@ object Notifier {
     /**
      * 回到 App 的目标 Activity 类名。
      *
-     * 使用字符串而非 `MainActivity::class.java`：core 为底层数据与工具层，
+     * 使用字符串而不是 `MainActivity::class.java`：core 为底层数据与工具层，
      * 不应反向依赖壳层的 Activity。代价是类名或包名变更时必须同步此处；
      * 该字符串为全工程唯一的耦合点。
      */

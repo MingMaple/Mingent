@@ -1,7 +1,9 @@
 package com.zmf.agent.capability.tools.plugin
 
 import com.zmf.agent.capability.port.DownloadControl
+import com.zmf.agent.capability.port.FigureRender
 import com.zmf.agent.capability.port.ScreenCapture
+import com.zmf.agent.capability.port.SessionDelivery
 import com.zmf.agent.capability.port.ToolEnv
 import com.zmf.agent.capability.port.UserNotifier
 import com.zmf.agent.capability.port.WebControl
@@ -10,8 +12,8 @@ import com.zmf.agent.capability.prompt.PromptSection
 import com.zmf.agent.capability.tools.Tool
 import com.zmf.agent.capability.tools.agent.list_agents.ListAgentsTool
 import com.zmf.agent.capability.tools.agent.send_message.SendMessageTool
+import com.zmf.agent.capability.tools.agent.subagent_archive.SubAgentArchiveTool
 import com.zmf.agent.capability.tools.agent.subagent.TaskTool
-import com.zmf.agent.capability.tools.agent.subagent_fork.SubAgentForkTool
 import com.zmf.agent.capability.tools.browser.browser_click.BrowserClickTool
 import com.zmf.agent.capability.tools.browser.browser_bookmarks.BrowserBookmarksTool
 import com.zmf.agent.capability.tools.browser.browser_cookies.BrowserCookiesTool
@@ -43,23 +45,18 @@ import com.zmf.agent.capability.tools.file.write_file.WriteFileTool
 import com.zmf.agent.capability.tools.goal.goal.GoalTool
 import com.zmf.agent.capability.tools.interaction.ask_user_question.AskUserQuestionTool
 import com.zmf.agent.capability.tools.interaction.notify_user.NotifyUserTool
+import com.zmf.agent.capability.tools.media.draw_figure.DrawFigureTool
 import com.zmf.agent.capability.tools.media.generate_image.GenerateImageTool
 import com.zmf.agent.capability.tools.media.read_image.ReadImageTool
 import com.zmf.agent.capability.tools.memory.mem.MemTool
 import com.zmf.agent.capability.tools.plan.write_plan.PlanTool
-import com.zmf.agent.capability.tools.schedule.scheduled_task_create.ScheduleCreateTool
-import com.zmf.agent.capability.tools.schedule.scheduled_task_delete.ScheduleDeleteTool
-import com.zmf.agent.capability.tools.schedule.scheduled_task_edit.ScheduleEditTool
+import com.zmf.agent.capability.tools.schedule.scheduled_task_manage.ScheduledTaskManageTool
 import com.zmf.agent.capability.tools.schedule.scheduled_task_view.ScheduleViewTool
 import com.zmf.agent.capability.tools.session.peer.PeerTool
-import com.zmf.agent.capability.tools.session.session_archive.SessionArchiveTool
-import com.zmf.agent.capability.tools.session.session_create.SessionCreateTool
-import com.zmf.agent.capability.tools.session.session_delete.SessionDeleteTool
 import com.zmf.agent.capability.tools.session.session_list.SessionListTool
-import com.zmf.agent.capability.tools.session.session_move.SessionMoveTool
-import com.zmf.agent.capability.tools.session.session_rename.SessionRenameTool
+import com.zmf.agent.capability.tools.session.session_manage.SessionManageTool
 import com.zmf.agent.capability.tools.session.session_search.SessionSearchTool
-import com.zmf.agent.capability.tools.session.session_update_settings.SessionUpdateSettingsTool
+import com.zmf.agent.capability.tools.session.session_send.SessionSendTool
 import com.zmf.agent.capability.tools.shell.job_kill.JobKillTool
 import com.zmf.agent.capability.tools.shell.job_list.JobListTool
 import com.zmf.agent.capability.tools.shell.job_output.JobOutputTool
@@ -72,11 +69,8 @@ import com.zmf.agent.capability.tools.task.todo_write.TodoTool
 import com.zmf.agent.capability.tools.web.web_fetch.WebTool
 import com.zmf.agent.capability.tools.web.web_search.WebSearchTool
 import com.zmf.agent.capability.tools.web.download_file.DownloadFileTool
-import com.zmf.agent.capability.tools.workspace.workspace_create.WorkspaceCreateTool
-import com.zmf.agent.capability.tools.workspace.workspace_delete.WorkspaceDeleteTool
 import com.zmf.agent.capability.tools.workspace.workspace_list.WorkspaceListTool
-import com.zmf.agent.capability.tools.workspace.workspace_rename.WorkspaceRenameTool
-import com.zmf.agent.capability.tools.workspace.workspace_set_root.WorkspaceSetRootTool
+import com.zmf.agent.capability.tools.workspace.workspace_manage.WorkspaceManageTool
 import com.zmf.agent.core.log.FileLog
 
 /**
@@ -109,29 +103,29 @@ object ToolPlugins {
             group = "browser",
             requires = setOf(WebDataControl::class),
             prompt = "查看、加入、改名或删除书签用 browser_bookmarks；删除需 confirm=true，" +
-                "非用户明确要求时先向用户确认。数据与浏览页书签页共用同一份。"
+                "非用户明确要求时先向用户确认。书签保持全局一份，与浏览页书签页共用。"
         ),
         ToolPlugin(BrowserClickTool(), group = "browser", requires = setOf(WebControl::class)),
         ToolPlugin(
             BrowserCookiesTool(),
             group = "browser",
             requires = setOf(WebDataControl::class),
-            prompt = "查看、写入或删除站点 Cookie 用 browser_cookies；HttpOnly 项不在可读名单内。" +
+            prompt = "查看、写入或删除当前会话的 Cookie 用 browser_cookies；HttpOnly 项不在可读名单内。" +
                 "清空与批量删除前先向用户确认（confirm=true）。"
         ),
         ToolPlugin(
             BrowserDownloadsTool(),
             group = "browser",
             requires = setOf(WebDataControl::class),
-            prompt = "查看浏览器下载并暂停、继续、重试、取消、删记录或删文件用 browser_downloads；" +
-                "删除文件与清空记录需 confirm=true，先向用户确认。"
+            prompt = "查看当前会话的浏览器下载并暂停、继续、重试、取消、删记录或删文件用 browser_downloads；" +
+                "list 同时返回待助手处理的页面下载请求 pending_downloads；删除文件与清空记录需 confirm=true，先向用户确认。"
         ),
         ToolPlugin(BrowserExtractTool(), group = "browser", requires = setOf(WebControl::class)),
         ToolPlugin(
             BrowserHistoryTool(),
             group = "browser",
             requires = setOf(WebDataControl::class),
-            prompt = "查看或删除本会话浏览记录用 browser_history；清空与批量删除前先向用户确认（confirm=true）。"
+            prompt = "查看或删除浏览记录用 browser_history；浏览记录所有会话共用，不按会话隔离。清空与批量删除前先向用户确认（confirm=true）。"
         ),
         ToolPlugin(
             BrowserOpenTool(),
@@ -139,7 +133,8 @@ object ToolPlugins {
             requires = setOf(WebControl::class),
             prompt = "操作网页时先使用 browser_open 打开地址，再以 browser_snapshot 取得可交互节点与 ref；" +
                 "点击与输入只使用 ref，页面导航后必须重新获取快照。助手操作期间该标签只读，" +
-                "用户仍可上下滚动；用户终止后当次操作返回固定文案，不得立即重试同一操作。"
+                "用户仍可上下滚动；用户终止后当次操作返回固定文案，不得立即重试同一操作。" +
+                "需要无痕标签时传 incognito=true；未传时按普通标签处理，与用户当前无痕状态相互独立。"
         ),
         ToolPlugin(
             BrowserPresentTool(),
@@ -153,7 +148,7 @@ object ToolPlugins {
             group = "browser",
             requires = setOf(WebDataControl::class, WebControl::class),
             prompt = "需要在浏览页里按搜索引擎搜索或打开输入时用 browser_search；" +
-                "只做静态检索用 web_search。foreground=false 时结果标签转静默。"
+                "只做静态检索用 web_search。foreground=false 时结果标签转静默；需要无痕标签时传 incognito=true。"
         ),
         ToolPlugin(BrowserScrollTool(), group = "browser", requires = setOf(WebControl::class)),
         ToolPlugin(
@@ -161,14 +156,14 @@ object ToolPlugins {
             group = "browser",
             requires = setOf(WebDataControl::class),
             prompt = "查看或修改浏览器设置、清除浏览器数据用 browser_settings；清除类动作不可恢复，" +
-                "先向用户确认再以 confirm=true 发送。"
+                "先向用户确认再以 confirm=true 发送。电脑模式按会话独立，搜索引擎选择态全局共用。"
         ),
         ToolPlugin(BrowserSnapshotTool(), group = "browser", requires = setOf(WebControl::class)),
         ToolPlugin(
             BrowserTabsTool(),
             group = "browser",
             requires = setOf(WebDataControl::class),
-            prompt = "管理标签用 browser_tabs：list 看 tab_id、active 与 silent；activate 切换；close 关闭；" +
+            prompt = "管理标签用 browser_tabs：list 看 tab_id、active、silent、incognito 与 owner；activate 切换；close 关闭；" +
                 "back / forward / reload 页内导航。静默占用的标签先用 browser_present 设为前台再切换。"
         ),
         ToolPlugin(BrowserTypeTool(), group = "browser", requires = setOf(WebControl::class)),
@@ -180,7 +175,9 @@ object ToolPlugins {
             ContextCompactTool(),
             group = "context",
             prompt = "上下文水位偏高、或一次大任务告一段落时，用 context_compact 压缩并写胶囊；" +
-                "capsule 必须自己写清目标、已完成与下一步，工具不代写。压缩后按胶囊继续，不要复述历史。"
+                "capsule 必须自己写清目标、已完成与下一步，工具不代写。主会话默认压到当前步之前；" +
+                "keepTurns 在压缩成功后追加最近若干轮原文，胶囊重点写窗口之外的目标、结论、约束与下一步。" +
+                "子智能体调用只压自身上下文，不写胶囊；压缩后按胶囊继续，不要复述历史。"
         ),
         ToolPlugin(
             ContextRecallTool(),
@@ -189,6 +186,14 @@ object ToolPlugins {
                 "使用 context_recall 查上下文流水；它不查对话正文，查说过什么用 session_search。"
         ),
         ToolPlugin(DeleteFileTool(), group = "file"),
+        ToolPlugin(
+            DrawFigureTool(),
+            group = "media",
+            requires = setOf(FigureRender::class),
+            prompt = "需要图形辅助讲解时使用 draw_figure；只画讲解必需的结构，标签使用用户语言；" +
+                "图示会自动显示在回复中，不要在正文写图片链接；函数表达式写显式乘号与括号；" +
+                "输出路径已存在时换一个新路径。简单问答不必绘图。"
+        ),
         ToolPlugin(
             EditFileTool(),
             group = "file",
@@ -216,7 +221,11 @@ object ToolPlugins {
             prompt = "长命令使用 job_start 转为后台任务，再以 job_output 读取输出、以 job_kill 终止；" +
                 "不得以轮询方式反复读取同一后台任务。"
         ),
-        ToolPlugin(ListAgentsTool(), group = "agent"),
+        ToolPlugin(
+            ListAgentsTool(),
+            group = "agent",
+            prompt = "查看子智能体与统计用 list_agents；需要明细时传 detail=true，历史记录默认包含归档项；本工具不返回消息正文。"
+        ),
         ToolPlugin(MemTool(), group = "memory"),
         ToolPlugin(
             NotifyUserTool(),
@@ -232,25 +241,25 @@ object ToolPlugins {
             group = "media",
             prompt = "查看图片使用 read_image，图片内容直接交给模型，不使用文字转述。"
         ),
-        ToolPlugin(ScheduleCreateTool(), group = "schedule"),
-        ToolPlugin(ScheduleDeleteTool(), group = "schedule"),
-        ToolPlugin(ScheduleEditTool(), group = "schedule"),
+        ToolPlugin(ScheduledTaskManageTool(), group = "schedule"),
         ToolPlugin(ScheduleViewTool(), group = "schedule"),
         ToolPlugin(SendMessageTool(), group = "agent"),
-        ToolPlugin(SessionArchiveTool(), group = "session"),
-        ToolPlugin(SessionCreateTool(), group = "session"),
-        ToolPlugin(SessionDeleteTool(), group = "session"),
+        ToolPlugin(
+            SessionSendTool(),
+            group = "session",
+            requires = setOf(SessionDelivery::class),
+            prompt = "向其他会话下发任务用 session_send；它只返回受理结果与节点，不返回对方正文，不得代替用户回复，也不得广播。" +
+                "组内成员不得向统筹者或组内成员发送正文，组内结果由统筹者用 peer 按节点取回。"
+        ),
+        ToolPlugin(SessionManageTool(), group = "session"),
         ToolPlugin(SessionListTool(), group = "session"),
-        ToolPlugin(SessionMoveTool(), group = "session"),
-        ToolPlugin(SessionRenameTool(), group = "session"),
         ToolPlugin(SessionSearchTool(), group = "session"),
-        ToolPlugin(SessionUpdateSettingsTool(), group = "session"),
         ToolPlugin(ShizukuTool(), group = "system"),
         ToolPlugin(
             SkillTool(),
             group = "skill",
             prompt = "技能正文只在需要时加载；加载后按其步骤执行，不得自行改写技能内容。" +
-                "技能脚本产出的文件与其他工具产出同等对待，可直接交付。"
+                "技能脚本产出的文件与其他工具产出同等对待，交付前仍须用 present 声明。"
         ),
         ToolPlugin(SkillSaveTool(), group = "skill"),
         ToolPlugin(
@@ -265,9 +274,14 @@ object ToolPlugins {
             TaskTool(),
             group = "agent",
             prompt = "子智能体拥有独立上下文，只回传结论。需要交叉验证或并行调查时使用 subagent；" +
+                "需要承接父会话上下文时传 inherit（none/summary/recent）；" +
                 "不得把同一任务重复派发给多个子智能体。"
         ),
-        ToolPlugin(SubAgentForkTool(), group = "agent"),
+        ToolPlugin(
+            SubAgentArchiveTool(),
+            group = "agent",
+            prompt = "清除或恢复子智能体用 subagent_archive：archived=true 清除（等同于归档），archived=false 恢复；清除不删除记录，历史始终保留。"
+        ),
         ToolPlugin(TerminalTool(), group = "shell"),
         ToolPlugin(TodoTool(), group = "task"),
         ToolPlugin(WebTool(), group = "web"),
@@ -277,14 +291,11 @@ object ToolPlugins {
             group = "web",
             requires = setOf(DownloadControl::class),
             prompt = "把网址指向的文件下载到设备用 download_file：start 开始（url 必填，可给定 output_path 与 connections）；" +
-                "status 查进度；pause / resume / cancel 控制任务。省略 output_path 时落到公共「下载」目录。" +
+                "status 查进度；pause / resume / cancel 控制任务。省略 output_path 时落到公共「下载」目录，当前档不能写公共目录时须指定工作区内 output_path。" +
                 "返回的 phase 为 done 表示完成，failed 表示失败并带 error；超时未完成时按返回的 id 用 status 继续查。"
         ),
-        ToolPlugin(WorkspaceCreateTool(), group = "workspace"),
-        ToolPlugin(WorkspaceDeleteTool(), group = "workspace"),
+        ToolPlugin(WorkspaceManageTool(), group = "workspace"),
         ToolPlugin(WorkspaceListTool(), group = "workspace"),
-        ToolPlugin(WorkspaceRenameTool(), group = "workspace"),
-        ToolPlugin(WorkspaceSetRootTool(), group = "workspace"),
         ToolPlugin(
             WriteFileTool(),
             group = "file",
@@ -304,9 +315,13 @@ object ToolPlugins {
     /** 已装配的工具本体。 */
     fun tools(): List<Tool> = available().map { it.tool }
 
-    /** 提示词片段；序号按 [all] 下标分配，与装配结果无关。 */
-    fun promptSections(): List<PromptSection> =
-        all.mapIndexedNotNull { index, plugin -> plugin.promptSection(index) }
+    /** 提示词片段；只输出已装配工具，序号仍按 [all] 下标分配。 */
+    fun promptSections(): List<PromptSection> {
+        val services = ToolEnv.services()
+        return all.mapIndexedNotNull { index, plugin ->
+            if (services.missing(plugin.requires).isEmpty()) plugin.promptSection(index) else null
+        }
+    }
 
     /** 启动日志：逐工具一行；依赖缺失时补记一条缺失详情。 */
     fun logSummary() {

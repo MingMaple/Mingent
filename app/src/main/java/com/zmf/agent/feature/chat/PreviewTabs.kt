@@ -6,6 +6,8 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import org.json.JSONArray
+import org.json.JSONObject
 
 /** 管理标签页的保留键：以路径里不会出现的字符开头，落盘与文件打开逻辑都按它排除。 */
 const val MANAGE_KEY = "\u0000manage"
@@ -44,9 +46,15 @@ internal object PreviewTabs {
     /** 标签打开（或上次进入页面）时记录的文件版本，用于判断「文件被改写」；键带会话，切回不丢。 */
     private val versions = mutableStateMapOf<String, Long>()
 
-    private class Parked(val paths: List<String>, val active: String?)
+    private class Parked(val tabs: List<PreviewTab>, val active: String?)
 
-    private var owner = ""
+    /**
+     * 当前持有标签的会话 id。
+     *
+     * 用 Compose 状态承载：会话首次绑定或切换时，顶栏入口的计数依赖它重新求值，
+     * 否则 owner 变化而标签表未变时会漏掉一次重组。
+     */
+    private var owner by mutableStateOf("")
     private val parked = mutableMapOf<String, Parked>()
     private var appContext: Context? = null
 
@@ -58,6 +66,19 @@ internal object PreviewTabs {
 
     /** 顶栏入口的显隐依据：标签总数（文件标签页与管理页合计）为零就不占位。 */
     val count: Int get() = tabs.size
+
+    /**
+     * 指定会话的标签数（顶栏入口判据）。
+     *
+     * 当前会话读实时表；挂起会话读内存表；本进程尚未进入的会话才读磁盘恢复表。
+     * 这样切换会话的首帧就能给出正确结果，不用等 [switchTo] 跑完再闪一下图标。
+     */
+    fun countFor(sessionId: String, context: Context): Int {
+        if (sessionId.isEmpty()) return 0
+        if (sessionId == owner) return tabs.size
+        parked[sessionId]?.let { return it.tabs.size }
+        return loadState(context, sessionId).tabs.size
+    }
 
     /** 管理标签页是否在场；文件页关闭的连带规则以它为准。 */
     val manageOpen: Boolean get() = tabs.any { it.manage }
@@ -199,28 +220,32 @@ internal object PreviewTabs {
             // 首次挂载：没有旧会话可挂起。内存里若已有标签（打开预览早于这次切换），它们属于本会话，
             // 不能清；只有确实为空时才从磁盘读回上次留下的清单
             owner = sessionId
-            if (tabs.isEmpty()) tags(context, sessionId)
+            if (tabs.isEmpty()) {
+                val saved = loadState(context, sessionId)
+                tabs.addAll(saved.tabs)
+                activePath = saved.active?.takeIf { path -> tabs.any { it.path == path } }
+                    ?: tabs.firstOrNull()?.path
+            }
             activePath = activePath ?: tabs.firstOrNull()?.path
+            // 绑定前若已通过 open/openManage 打开过标签，此前因 owner 为空未能落盘，这里补写一次
+            if (tabs.isNotEmpty()) save()
             return
         }
-        parked[owner] = Parked(tabs.map { it.path }, activePath)
+        parked[owner] = Parked(tabs.toList(), activePath)
         owner = sessionId
         trail.clear()
         val back = parked.remove(sessionId)
         tabs.clear()
         if (back != null) {
-            tabs.addAll(back.paths.map { PreviewTab(it) })
+            tabs.addAll(back.tabs)
             activePath = back.active?.takeIf { path -> tabs.any { it.path == path } }
                 ?: tabs.firstOrNull()?.path
         } else {
-            tags(context, sessionId)
-            activePath = tabs.firstOrNull()?.path
+            val saved = loadState(context, sessionId)
+            tabs.addAll(saved.tabs)
+            activePath = saved.active?.takeIf { path -> tabs.any { it.path == path } }
+                ?: tabs.firstOrNull()?.path
         }
-    }
-
-    /** 从磁盘读回某个会话上次留下的标签清单。 */
-    private fun tags(context: Context, sessionId: String) {
-        tabs.addAll(load(context, sessionId).map { PreviewTab(it) })
     }
 
     /** 删除会话：它挂起的标签清单、磁盘上的清单键与正文缓存一并清掉；
@@ -244,21 +269,44 @@ internal object PreviewTabs {
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
-    private fun load(context: Context, sessionId: String): List<String> {
-        val raw = prefs(context).getString(KEY_PREFIX + sessionId, null) ?: return emptyList()
-        return raw.split('\n').filter { it.isNotBlank() }
-    }
-
     private fun save() {
         val context = appContext ?: return
         if (owner.isEmpty()) return
-        // 路径里不含换行，直接用换行分隔即可，不需要 JSON；管理页是控制页，不落盘
-        prefs(context).edit()
-            .putString(
-                KEY_PREFIX + owner,
-                tabs.filterNot { it.manage }.joinToString("\n") { it.path }
-            )
-            .apply()
+        if (tabs.isEmpty()) {
+            prefs(context).edit().remove(KEY_PREFIX + owner).apply()
+            return
+        }
+        val array = JSONArray()
+        tabs.forEach { tab ->
+            array.put(JSONObject().put("path", tab.path).put("manage", tab.manage))
+        }
+        val root = JSONObject()
+            .put("tabs", array)
+            .put("active", activePath ?: JSONObject.NULL)
+        prefs(context).edit().putString(KEY_PREFIX + owner, root.toString()).apply()
+    }
+
+    private class SavedState(val tabs: List<PreviewTab>, val active: String?)
+
+    /** 读回某会话的标签清单与活动项；旧版按行保存的路径列表仍可读回。 */
+    private fun loadState(context: Context, sessionId: String): SavedState {
+        val raw = prefs(context).getString(KEY_PREFIX + sessionId, null) ?: return SavedState(emptyList(), null)
+        val parsed = runCatching {
+            val root = JSONObject(raw)
+            val array = root.optJSONArray("tabs") ?: return@runCatching null
+            val list = (0 until array.length()).mapNotNull { i ->
+                val item = array.optJSONObject(i) ?: return@mapNotNull null
+                val path = item.optString("path", "")
+                if (path.isEmpty()) null else PreviewTab(path, manage = item.optBoolean("manage", false))
+            }
+            val active = if (root.isNull("active")) null else root.optString("active", "").takeIf { it.isNotEmpty() }
+            SavedState(list, active)
+        }.getOrNull()
+        if (parsed != null) return parsed
+        val list = raw.split('\n').filter { it.isNotBlank() }.map {
+            PreviewTab(it, manage = it == MANAGE_KEY)
+        }
+        return SavedState(list, null)
     }
 }
 

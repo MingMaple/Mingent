@@ -23,7 +23,7 @@ class ScheduleViewTool : Tool {
 
     override val description =
         "查看定时任务：不带 id 时列出全部任务，带 id 时返回单条详情。" +
-            "本工具只读，不修改任务与闹钟；修改改用 scheduled_task_edit。" +
+            "本工具只读，不修改任务与闹钟；修改改用 scheduled_task_manage 的 edit 动作。" +
             "列表默认返回 50 条、上限 200 条；id 不存在时返回 schedule_not_found；只读档可用。"
 
     override val parametersJson = """

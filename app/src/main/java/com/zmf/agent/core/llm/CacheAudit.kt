@@ -110,7 +110,7 @@ object CacheAudit {
             return Result(missTokens = miss, reason = Reason.MODEL_CHANGED)
         }
 
-        // 本轮请求比上一轮显著缩短：前缀被改写（图片丢失、压缩、工具输出折叠等）。
+        // 本轮请求比上一轮明显缩短：前缀被改写（图片丢失、压缩、工具输出折叠等）。
         // 此时服务端缓存还活着、但上一轮独有的那段不可能被命中，不属于 TTL。
         if (input.promptTokens < prevPrompt * PREFIX_SHRINK_RATIO) {
             return Result(missTokens = miss, reason = Reason.PREFIX_CHANGED)

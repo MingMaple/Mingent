@@ -51,7 +51,6 @@ import android.graphics.BitmapFactory
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -91,7 +90,7 @@ import kotlin.math.roundToInt
  * 真正销毁仅在用户点击 × 关闭标签时发生。
  */
 @Composable
-fun BrowserPage(onBack: () -> Unit) {
+fun BrowserPage(entryToken: Any? = null, onBack: () -> Unit) {
     val tabs = BrowserState.visibleTabs
     val active = BrowserState.active
     val context = LocalContext.current
@@ -262,7 +261,12 @@ fun BrowserPage(onBack: () -> Unit) {
                             // 管理页是 Compose 正文，用 padding 让出顶栏高度，否则二级页标题行
                             // 会被标签条盖住（V5 UI-5「二级页标题装机缺失」的根因：布局遮挡）
                             WebManageBody(
-                                onOpenIncognito = { BrowserHolder.openIncognito(context, null) },
+                                onOpenIncognito = {
+                                    BrowserHolder.setUserIncognito(
+                                        context,
+                                        !BrowserState.incognitoActiveFor(BrowserState.ownerSessionId)
+                                    )
+                                },
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxWidth()
@@ -288,12 +292,17 @@ fun BrowserPage(onBack: () -> Unit) {
                 }
             }
 
-            val onSurface = MaterialTheme.colorScheme.onSurface
+    val onSurface = MaterialTheme.colorScheme.onSurface
+    LaunchedEffect(Unit) {
+        BrowserHolder.refreshProfileSupport()
+        // 降级只在首次进入浏览器时用一条弹幕说明一次；页面内不再保留明文提示。
+        if (!BrowserHolder.profileSupported && WebBrowserPrefs.claimIsolationNoticeOnce(context)) {
+            NoticeCenter.info(BrowserHolder.ISOLATION_UNAVAILABLE_NOTICE)
+        }
+    }
             // 标签行右侧面板（右键菜单式弹层）的开关与锚点：锚点取按钮在窗口中的位置
             var panelOpen by remember { mutableStateOf(false) }
             var panelAnchor by remember { mutableStateOf<Rect?>(null) }
-            // 「搜索或输入网址」弹窗：不常驻顶栏，从「更多」进入，保持标签条宽度
-            var webSearchOpen by remember { mutableStateOf(false) }
             // 浏览页**不做**玻璃：网页是 WebView（View 层），画不进 Compose 图层，没有可录制的
             // 模糊副本；只剩「页面底色 × α 渐变」一种画法，那就是洗色层，违背本项目「雾感只来自
             // 模糊 × α、没有洗色层」的口径（第三十六批椒盐连续帧规格）。所以顶栏继续自带底色、
@@ -334,6 +343,7 @@ fun BrowserPage(onBack: () -> Unit) {
                             }
                         },
                         onBack = onBack,
+                        entryToken = entryToken,
                         // 标签区加号：打开（或聚焦）web 管理标签页；已在新标签页时不再画（无处可去）
                         onAddTab = if (active?.manage == true) null else { { BrowserHolder.openManageTab(context) } }
                     ) {
@@ -364,10 +374,6 @@ fun BrowserPage(onBack: () -> Unit) {
                             panelAnchor?.let { anchor ->
                                 if (panelOpen) {
                                     SaltMenuPopover(anchor = anchor, onDismiss = { panelOpen = false }) {
-                                        SaltMenuRow("搜索或输入网址") {
-                                            panelOpen = false
-                                            webSearchOpen = true
-                                        }
                                         SaltMenuRow("分享网页") {
                                             panelOpen = false
                                             if (!BrowserHolder.shareCurrentPage(context)) {
@@ -384,15 +390,15 @@ fun BrowserPage(onBack: () -> Unit) {
                                             text = "电脑模式",
                                             trailing = {
                                                 Text(
-                                                    text = if (WebBrowserPrefs.desktopMode(context)) "开" else "关",
+                                                    text = if (WebBrowserPrefs.desktopMode(context, BrowserState.ownerSessionId)) "开" else "关",
                                                     fontSize = 11.sp,
                                                     color = UiColors.subText
                                                 )
                                             }
                                         ) {
                                             panelOpen = false
-                                            val next = !WebBrowserPrefs.desktopMode(context)
-                                            BrowserHolder.setDesktopMode(context, next)
+                                            val next = !WebBrowserPrefs.desktopMode(context, BrowserState.ownerSessionId)
+                                            BrowserHolder.setDesktopMode(context, BrowserState.ownerSessionId, next)
                                             NoticeCenter.info(if (next) "已开启电脑模式，网页将重载" else "已关闭电脑模式，网页将重载")
                                         }
                                         SaltMenuRow("外部应用打开") {
@@ -405,12 +411,6 @@ fun BrowserPage(onBack: () -> Unit) {
                                         }
                                     }
                                 }
-                            }
-                            if (webSearchOpen) {
-                                WebSearchDialog(
-                                    onDismiss = { webSearchOpen = false },
-                                    onSubmitted = { webSearchOpen = false }
-                                )
                             }
                         }
                     }

@@ -189,7 +189,7 @@ class InsightController(
                     memoryVectorStatus = "依赖正常：" + ready.detail
                     memoryVectorFailed = false
                 } else {
-                    memoryVectorStatus = "依赖安装后仍未通过检测，请稍后重试。"
+                    memoryVectorStatus = "依赖安装后仍未通过检测，请重试。"
                     memoryVectorFailed = true
                     FileLog.log(
                         "memory",

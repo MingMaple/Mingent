@@ -25,7 +25,7 @@ import java.util.Locale
 import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 
-/** 日志标签，便于按同一关键字过滤朗读链路。 */
+/** 日志标签，便于按同一关键字过滤朗读流程。 */
 private const val TAG = "MingentTts"
 
 private const val WS_URL =

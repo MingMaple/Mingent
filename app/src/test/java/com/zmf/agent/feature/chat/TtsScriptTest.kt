@@ -72,6 +72,49 @@ class TtsScriptTest {
     }
 
     @Test
+    fun `inline math is skipped from unit text`() {
+        val script = buildTtsScript(
+            listOf(TtsSource(0, "前\$x^2\$中\\(a+b\\)后，以及\$\\frac{1}{2}\$结束。"))
+        )
+        assertEquals(1, script.units.size)
+        assertEquals("前中后，以及结束。", script.units[0].text)
+    }
+
+    @Test
+    fun `block math is skipped and not mapped to a unit`() {
+        val script = buildTtsScript(
+            listOf(TtsSource(0, "前文。\n\n\$\$\n\\frac{1}{2}\n\$\$\n\n后文。"))
+        )
+        assertEquals(2, script.units.size)
+        assertEquals("前文。", script.units[0].text)
+        assertEquals("后文。", script.units[1].text)
+        // 公式块在渲染坐标中占一个下标，但不会映射到任何朗读单元
+        assertNull(script.unitOf(0, 1))
+        assertEquals(1, script.unitOf(0, 2))
+    }
+
+    @Test
+    fun `math syntax inside code stays in unit text`() {
+        val script = buildTtsScript(
+            listOf(TtsSource(0, "行内`\$x^2\$`保留。\n\n```\n\$\$y\$\$\n```"))
+        )
+        assertEquals(2, script.units.size)
+        assertEquals("行内\$x^2\$保留。", script.units[0].text)
+        assertEquals("\$\$y\$\$", script.units[1].text)
+    }
+
+    @Test
+    fun `escaped and plain currency signs are read literally`() {
+        val escaped = buildTtsScript(listOf(TtsSource(0, "价格 \\$5 与 \\$200。")))
+        assertEquals(1, escaped.units.size)
+        assertEquals("价格 \$5 与 \$200。", escaped.units[0].text)
+
+        val plain = buildTtsScript(listOf(TtsSource(1, "价格 \$5 与 \$200。")))
+        assertEquals(1, plain.units.size)
+        assertEquals("价格 \$5 与 \$200。", plain.units[0].text)
+    }
+
+    @Test
     fun `block index maps to unit with blank skip`() {
         val script = buildTtsScript(
             listOf(TtsSource(7, "甲。\n\n## 标题\n\n乙。"))

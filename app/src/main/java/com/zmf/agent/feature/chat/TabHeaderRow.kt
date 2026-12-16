@@ -18,8 +18,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.zmf.agent.uikit.common.TopIconButton
 import com.zmf.agent.uikit.glass.GlassBandOverlay
 import com.zmf.agent.uikit.icons.PlusIcon
@@ -45,8 +49,11 @@ internal fun TabHeaderRow(
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
     onAddTab: (() -> Unit)? = null,
+    entryToken: Any? = null,
     actions: @Composable RowScope.() -> Unit = {}
 ) {
+    val textMeasurer = rememberTextMeasurer()
+    val density = LocalDensity.current
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -64,9 +71,26 @@ internal fun TabHeaderRow(
             GlassBandOverlay(modifier = Modifier.matchParentSize())
             BoxWithConstraints {
                 val count = items.size.coerceAtLeast(1)
-                // 宽度自适应：可用宽度按枚数均分——少时每枚拉长（上限 190dp），多时压缩，
-                // 下限 96dp（最小长度），再往下转横向滑动。两类页面（预览/浏览）同一口径。
-                val even = ((maxWidth - 8.dp - 6.dp * (count - 1)) / count).coerceIn(96.dp, 190.dp)
+                // 先按标题内容算自然宽度（文本 + 40dp 槽位），再按可用宽度等比缩小，下限 96dp；
+                // 缩小后仍放不下时保持最小宽度并转横向滚动。短标题不再被均分宽度拉长。
+                val usable = (maxWidth - 8.dp - 6.dp * (count - 1)).coerceAtLeast(0.dp)
+                val natural = items.map { item ->
+                    val textPx = textMeasurer.measure(
+                        text = item.label,
+                        style = TextStyle(fontSize = 13.sp)
+                    ).size.width
+                    val textDp = with(density) { textPx.toDp() }
+                    (textDp + 40.dp).coerceIn(96.dp, 190.dp)
+                }
+                val naturalSum = natural.fold(0.dp) { acc, width -> acc + width }
+                val widths = if (naturalSum <= usable || naturalSum.value <= 0f) {
+                    natural
+                } else {
+                    val factor = usable.value / naturalSum.value
+                    val scaled = natural.map { (it * factor).coerceAtLeast(96.dp) }
+                    val scaledSum = scaled.fold(0.dp) { acc, width -> acc + width }
+                    if (scaledSum > usable) List(count) { 96.dp } else scaled
+                }
                 TabStrip(
                     items = items,
                     selectedKey = selectedKey,
@@ -74,8 +98,9 @@ internal fun TabHeaderRow(
                     onClose = onClose,
                     modifier = Modifier.fillMaxWidth(),
                     horizontalPadding = 4.dp,
-                    maxItemWidth = even,
-                    itemWidth = even
+                    maxItemWidth = 190.dp,
+                    itemWidths = widths,
+                    entryToken = entryToken
                 )
             }
         }

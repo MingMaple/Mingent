@@ -16,12 +16,14 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import com.zmf.agent.capability.loop.AgentLoop
 import com.zmf.agent.capability.loop.TurnOutcome
+import com.zmf.agent.capability.context.ModelSwitchBlockedException
 import com.zmf.agent.capability.runtime.AskBridge
 import com.zmf.agent.capability.subagent.SubAgentRunner
 import com.zmf.agent.capability.jobs.JobRegistry
 import com.zmf.agent.capability.tools.ToolContext
 import com.zmf.agent.capability.tools.displayName
 import com.zmf.agent.capability.tools.file.present.PresentArtifacts
+import com.zmf.agent.capability.tools.media.draw_figure.FigureArtifacts
 import com.zmf.agent.core.AppForeground
 import com.zmf.agent.core.fs.PathGate
 import com.zmf.agent.core.log.FileLog
@@ -29,6 +31,7 @@ import com.zmf.agent.core.model.BusySendMode
 import com.zmf.agent.core.model.ABORTED_BEFORE_DISPATCH
 import com.zmf.agent.core.model.ABORTED_IN_FLIGHT
 import com.zmf.agent.core.model.ChatMessage
+import com.zmf.agent.core.model.FigureRef
 import com.zmf.agent.core.model.ImageMeta
 import com.zmf.agent.core.model.PermissionLevel
 import com.zmf.agent.core.model.ProducedArtifact
@@ -403,7 +406,7 @@ class SendController(
         // 斜杠命令先拦：它们不是消息，忙的时候也该立刻生效（比如中途 /plan off）
         if (allowSlashCommands && slashCommand(text)) return true
         if (restartBlocked()) {
-            reportError("备份刚刚导入，请重启应用后再继续使用，否则新导入的数据将被覆盖")
+            reportError("备份已导入，请重启应用后再继续使用，否则新导入的数据将被覆盖")
             return false
         }
         val trimmed = text.trim()
@@ -656,7 +659,7 @@ class SendController(
         // 只看目标会话繁不繁忙：别的会话在跑不影响这条（用户 2026-11-15 要求会话各跑各的）
         if (isStreamingFor(sessionId)) return
         if (restartBlocked()) {
-            reportError("备份刚刚导入，请重启应用后再继续使用，否则新导入的数据将被覆盖")
+            reportError("备份已导入，请重启应用后再继续使用，否则新导入的数据将被覆盖")
             return
         }
         dispatch(
@@ -726,7 +729,7 @@ class SendController(
         if (text.isBlank() && files.isEmpty() && sendableImages.isEmpty()) return false
         // 会话被后台定时回合占着：在产生任何副作用（记轮次、收清单）之前就拒绝，避免白记一次
         if (SessionBusy.isBusy(sessionId)) {
-            reportError("该会话正在后台执行定时任务，请稍后重试")
+            reportError("该会话正在后台执行定时任务，请等该任务结束后重试")
             return false
         }
         // 缺件拦截必须排在一切副作用之前：图片缺失或被替换时先问用户，不静默改前缀
@@ -742,7 +745,7 @@ class SendController(
         val plan = digestPlan(sessionId, sendableImages, skipImages)
         if (plan != null) {
             if (!imageGates.add(sessionId)) {
-                reportError("正在校验图片，请稍候再发送")
+                reportError("正在校验图片，校验完成后再发送")
                 return false
             }
             val root = session.currentWorkspaceRoot()
@@ -962,7 +965,7 @@ class SendController(
         // 会话级串行：定时任务正在同一会话执行时不再起新回合，否则两侧整份覆盖写会丢消息
         val turnSessionId = sessionId
         if (!SessionBusy.tryAcquire(turnSessionId)) {
-            reportError("该会话正在后台执行定时任务，请稍后重试")
+            reportError("该会话正在后台执行定时任务，请等该任务结束后重试")
             FileLog.log("chat", "会话占用中，本回合未开始：" + turnSessionId)
             return
         }
@@ -1047,6 +1050,8 @@ class SendController(
             // 非请求失败的意外中断：与请求失败一样写进消息流，不在输入框上方内嵌
             var turnErrorText: String? = null
             var turnErrorCode: String? = null
+            // 回合执行时的工作区根：收尾挂载图示时复用，避免落盘前再解析一次会话根
+            var turnRoot: java.io.File? = null
             // 本轮新增消息的起始下标：收尾时据此定位本轮最后一条 assistant 消息。
             // 用户消息在起跑前就已追加（见上方 userMessageIndex），因此起点就是它。
             var turnStart = userMessageIndex ?: turnMessages.size
@@ -1059,6 +1064,11 @@ class SendController(
                     }
                 }
                 // 发送前置检查：命中闸门时先摘要（阻塞，失败时静默回退兜底），摘要完成后再发送主请求
+                val modelSwitch = context.ensureModelSwitchCompaction(turnSessionId)
+                if (!modelSwitch.ok) {
+                    FileLog.log("context", modelSwitch.message, sessionId = turnSessionId)
+                    throw ModelSwitchBlockedException(modelSwitch.message)
+                }
                 if (context.shouldSummarize(turnSessionId)) {
                     setActivity(turnSessionId, "正在压缩上下文…")
                     FileLog.log("context", "命中摘要闸门：" + context.contextPolicy.summary)
@@ -1067,6 +1077,7 @@ class SendController(
                 }
                 // 工具的根目录取会话自身的存储单元：分组变化不会让运行根漂移
                 val root = session.currentWorkspaceRoot()
+                turnRoot = root
                 // Files 通道：图片不在这里编码，交给 provider 按路径逐张读文件上传（请求期不驻留 base64）；
                 // 内联通道保持原行为（整批编码成 data URL）。
                 val fileImages = capabilityOf(turnSessionId).compatFlags.supportsFilesApi
@@ -1296,6 +1307,10 @@ class SendController(
                         " 条消息，答复 " + turnReply.length + " 字",
                     sessionId = turnSessionId
                 )
+            } catch (e: ModelSwitchBlockedException) {
+                turnErrorText = e.message ?: "模型切换压缩失败，目标请求已阻止。"
+                turnErrorCode = "MODEL_SWITCH_COMPACTION_FAILED"
+                FileLog.log("context", "模型切换压缩失败，阻止目标请求：" + turnErrorText, sessionId = turnSessionId)
             } catch (e: CancellationException) {
                 stopped = true
                 FileLog.log("loop", "被用户停止", sessionId = turnSessionId)
@@ -1333,6 +1348,23 @@ class SendController(
                     session.setTurnOpen(turnSessionId, false)
                     // 本轮产物：只认本回合内执行成功的 present 调用，挂到本轮最后一条 assistant 消息上
                     attachProduced(turnMessages, PresentArtifacts.collect(turnMessages.drop(turnStart)), turnStart)
+                    // 本轮图示：只认本回合内执行成功的 draw_figure 调用；挂载前重新校验 PNG 与源文件存在。
+                    // 被停止的回合只保留已成功的调用，失败调用与文件缺失都不会挂载；子智能体只写自己的回合。
+                    turnRoot?.let { root ->
+                        val collectedFigures = FigureArtifacts.collect(turnMessages.drop(turnStart), root)
+                        FileLog.log(
+                            "figure",
+                            "图示收集：新增消息 " + (turnMessages.size - turnStart) + " 条，收集 " +
+                                collectedFigures.size + " 张：" +
+                                collectedFigures.joinToString { it.image },
+                            sessionId = turnSessionId
+                        )
+                        attachFigures(
+                            turnMessages,
+                            collectedFigures,
+                            turnStart
+                        )
+                    }
                     // 终态失败写进消息流：与 DSH 的 turn-error 同口径，重进会话仍可见，
                     // 输入框上方不再内嵌「请求失败」。用户主动停止不算失败，不写。
                     if (!stopped) {
@@ -1883,6 +1915,26 @@ class SendController(
         for (item in produced) merged.putIfAbsent(item.path, item)
         if (merged.size == before) return
         turnMessages[index] = target.copy(produced = merged.values.toList())
+    }
+
+    /**
+     * 把本回合绘制的图示挂到最后一条 assistant 消息上。
+     *
+     * 合并与去重规则由 [FigureArtifacts.mount] 决定；这里只负责写回组合状态里的消息。
+     */
+    private fun attachFigures(
+        turnMessages: SnapshotStateList<ChatMessage>,
+        figures: List<FigureRef>,
+        turnStart: Int
+    ) {
+        val mount = FigureArtifacts.mount(turnMessages, figures, turnStart) ?: return
+        val target = turnMessages[mount.index]
+        FileLog.log(
+            "figure",
+            "图示挂载：挂到消息 " + mount.index + "，共 " + mount.figures.size + " 张：" +
+                mount.figures.joinToString { it.image }
+        )
+        turnMessages[mount.index] = target.copy(figures = mount.figures)
     }
 
     /**

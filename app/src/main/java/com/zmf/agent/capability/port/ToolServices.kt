@@ -17,7 +17,9 @@ data class ToolServices(
     val imageGenerator: ImageGenerator? = null,
     val webControl: WebControl? = null,
     val webData: WebDataControl? = null,
-    val downloadControl: DownloadControl? = null
+    val downloadControl: DownloadControl? = null,
+    /** 图示渲染端口：`draw_figure` 依赖它；为 null 时该工具在装配期被跳过。 */
+    val figureRender: FigureRender? = null
 ) {
     /** 尚未装配的服务类型；[requires] 为空表示无跨层依赖。 */
     fun missing(requires: Set<KClass<out Any>>): List<String> {
@@ -32,6 +34,7 @@ data class ToolServices(
                 WebControl::class -> webControl
                 WebDataControl::class -> webData
                 DownloadControl::class -> downloadControl
+                FigureRender::class -> figureRender
                 else -> null
             }
             if (installed == null) type.simpleName ?: "未知服务" else null

@@ -24,17 +24,24 @@ interface DownloadControl {
      * @param connections 连接数（1–8）。
      * @param waitSeconds 等待完成的最长秒数（0 表示只入队不等待）。
      */
-    suspend fun start(url: String, targetFile: File?, name: String?, connections: Int, waitSeconds: Int): DomResult
+    suspend fun start(
+        sessionId: String,
+        url: String,
+        targetFile: File?,
+        name: String?,
+        connections: Int,
+        waitSeconds: Int
+    ): DomResult
 
     /** 查询任务状态。 */
-    suspend fun status(id: Long): DomResult
+    suspend fun status(sessionId: String, id: Long): DomResult
 
     /** 暂停任务（保留已下载部分与分段位置）。 */
-    suspend fun pause(id: Long): DomResult
+    suspend fun pause(sessionId: String, id: Long): DomResult
 
     /** 继续或重试任务（从暂停位置续传）。 */
-    suspend fun resume(id: Long): DomResult
+    suspend fun resume(sessionId: String, id: Long): DomResult
 
     /** 取消任务并删除记录（未完成部分丢弃）。 */
-    suspend fun cancel(id: Long): DomResult
+    suspend fun cancel(sessionId: String, id: Long): DomResult
 }

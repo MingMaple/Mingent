@@ -1,6 +1,5 @@
 package com.zmf.agent.capability.context.clear
 
-import com.zmf.agent.capability.context.bands.ContextBands
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.model.ChatMessage
 import com.zmf.agent.core.store.ChatSession
@@ -11,7 +10,7 @@ import java.io.File
  * 清空上下文的触发来源。写进交接件抬头与 `CLEAR` 事件的 note，事后据此区分「谁清的」。
  *
  * 只有一种来源：助手在本回合内调用 `context_clear`。授权仍只由用户在输入框发 `/clear` 产生
- * （用户 2026-11-26 01:32 裁定：`/clear` 是允许，不是执行），但执行者始终是助手——
+ * （用户 2026-11-26 01:32 裁定：`/clear` 只表示允许，不执行清空），执行者始终是助手——
  * `/clear` 自身不执行清空，因此不再有「用户指令」「自动」两种来源。
  */
 enum class ClearTrigger(val label: String) {
@@ -28,7 +27,7 @@ enum class ClearTrigger(val label: String) {
  *   默认取快照条数；窗口化之后正文可能只载入了一部分，那时由调用方按索引给出全量条数，
  *   不能再用 `messages.size` 顶替——两者在未载满时不等。
  * @param reason 助手在 `context_clear` 里写的理由（1–200 字）：进交接件抬头与 `CLEAR` 事件，
- *   用来回答「为什么现在清」；用户指令触发时为空。
+ *   用来回答「为什么现在清」。
  */
 data class ClearInput(
     val session: ChatSession,
@@ -162,7 +161,7 @@ object ContextClear {
             recordEvent(ClearReport(false, FAIL_PREFIX + "交接件写入失败：" + sessionId, input.messages.size, stat.first, stat.second))
             return ClearResult.Failed(ClearCode.E_HANDOVER, ClearStage.HANDOVER, "交接件写入失败")
         }
-        // 只清「供助手检索的东西」：流水两代、胶囊、检索索引的内存条目。
+          // 只清「供助手检索的内容」：流水两代、胶囊、检索索引的内存条目。
         // 交接件与 APP 运行日志都不在此列——交接件是凭据，日志是排障材料。
         if (!ContextArchiveStore.clearRetrievalProductsIn(env.root, sessionId)) {
             recordEvent(ClearReport(false, FAIL_PREFIX + "检索产物清除失败：" + sessionId, input.messages.size, stat.first, stat.second))
@@ -170,7 +169,7 @@ object ContextClear {
         }
         val covered = input.total.coerceAtLeast(0)
         val cleared = input.session.copy(
-            // 正文原样留在这份快照里，只换助手下一轮看到的东西。
+              // 正文原样留在这份快照里，只替换助手下一轮看到的版本。
             // 必须用 input.messages 而不是 session.messages：会话表里那份可能不含正文。
             messages = input.messages,
             contextSummary = handover,
@@ -178,9 +177,13 @@ object ContextClear {
             summaryUpTo = covered,
             // 清空不是摘要，时刻另记 lastClearAt；这一项只表示「摘要最近一次生效」
             lastSummaryAt = input.at,
-            // 计数新一轮：不清零则上限永久失效
+            // 计数与清空评估新一轮：压缩次数只记流水，评估状态随本轮清空重置
             compactionCount = 0,
             notifiedTier = "",
+            rotationState = "",
+            waterPromptTokens = 0,
+            waterAnchorIndex = -1,
+            waterRoute = "",
             compactOpen = false,
             lastClearAt = input.at
         )

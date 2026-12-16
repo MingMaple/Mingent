@@ -51,7 +51,7 @@ internal object BrowserAutomation : WebControl {
 
     private val UNAVAILABLE = DomResult.Failure(
         "E_BROWSER_UNAVAILABLE",
-        "网页控制尚未就绪：应用上下文还没有初始化，请稍后重试"
+        "网页控制尚未就绪：应用上下文还没有初始化，待初始化完成后重试"
     )
 
     private val ABORTED = DomResult.Failure("E_USER_ABORTED", "用户手动终止了此次页面操作")
@@ -149,7 +149,9 @@ internal object BrowserAutomation : WebControl {
         sessionId: String,
         url: String,
         newTab: Boolean,
-        appContext: android.content.Context?
+        appContext: android.content.Context?,
+        incognito: Boolean,
+        allowPublicDownload: Boolean
     ): DomResult {
         val target = url.trim()
         val scheme = runCatching { Uri.parse(target).scheme?.lowercase() }.getOrNull()
@@ -169,7 +171,13 @@ internal object BrowserAutomation : WebControl {
             if (newTab) {
                 // 契约决定（调研汇总 §3.1）：建标签不再要求浏览页在前台。
                 // 非显示会话写进它自己的挂起表且不激活显示；显示会话的静默占用同样不跳页
-                BrowserHolder.openInSession(sessionId, target, byAgent = true, activate = !silent)
+                BrowserHolder.openInSession(
+                    sessionId,
+                    target,
+                    byAgent = true,
+                    activate = !silent,
+                    incognito = incognito
+                )
             } else {
                 // 站内导航只落在该会话自己的活动标签上
                 val active = BrowserState.activeFor(sessionId)
@@ -180,11 +188,12 @@ internal object BrowserAutomation : WebControl {
             }
         }
         val resolved = tab ?: return if (newTab) {
-            DomResult.Failure("E_BROWSER_NO_CONTEXT", "无法创建页面：应用上下文尚未就绪，请稍后重试")
+            DomResult.Failure("E_BROWSER_NO_CONTEXT", "无法创建页面：应用上下文尚未就绪，待初始化完成后重试")
         } else {
             NO_SESSION_PAGE
         }
         val state = stateOf(resolved.id.toString())
+        BrowserHolder.markAgentAction(resolved.id, allowPublicDownload)
         // 新地址的 DOM 与旧引用无关：先清表，避免沿用过期的 ref
         state.refs.clear()
         state.lastUrl = ""
@@ -201,12 +210,20 @@ internal object BrowserAutomation : WebControl {
         )
     }
 
-    override suspend fun act(sessionId: String, tabId: String?, action: DomAction): DomResult {
+    override suspend fun act(
+        sessionId: String,
+        tabId: String?,
+        action: DomAction,
+        allowPublicDownload: Boolean
+    ): DomResult {
         if (!ready()) return UNAVAILABLE
         val tab = resolveTab(sessionId, tabId) ?: return NO_SESSION_PAGE
         val state = stateOf(tab.id.toString())
         // 入队时记录世代号：排队期间若被终止，获得锁后直接丢弃
         val generation = state.generation
+        if (action is DomAction.Click || action is DomAction.TypeText) {
+            BrowserHolder.markAgentAction(tab.id, allowPublicDownload)
+        }
         beginLease(tab)
         state.mutex.withLock {
             if (generation != state.generation) return ABORTED

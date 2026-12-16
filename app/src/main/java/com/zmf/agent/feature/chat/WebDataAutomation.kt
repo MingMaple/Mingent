@@ -2,7 +2,6 @@ package com.zmf.agent.feature.chat
 
 import android.content.Context
 import android.webkit.CookieManager
-import android.webkit.WebStorage
 import com.zmf.agent.capability.port.DomResult
 import com.zmf.agent.capability.port.WebDataControl
 import com.zmf.agent.core.log.FileLog
@@ -32,6 +31,74 @@ internal fun isValidCookieName(name: String): Boolean =
 /** Cookie 值是否合法：不含分号、换行与空字节。 */
 internal fun isValidCookieValue(value: String): Boolean =
     value.none { it == ';' || it == '\n' || it == '\r' || it == '\u0000' }
+
+/** 待处理页面下载请求的纯数据视图，供端口返回与单测复用。 */
+internal data class PendingDownloadItem(
+    val tabId: Long,
+    val url: String,
+    val name: String,
+    val mime: String,
+    val time: Long
+)
+
+/** 书签上移计划：[found] 表示地址存在；[moved] 表示实际移动；[order] 为上移后的 1 起顺序。 */
+internal data class BookmarkMovePlan(
+    val found: Boolean,
+    val moved: Boolean,
+    val order: Int
+)
+
+/** 书签在全局书签表中的 1 起顺序；找不到返回 0。 */
+internal fun bookmarkOrderOf(entries: List<WebBookmarkEntry>, url: String): Int =
+    entries.indexOfFirst { it.url == url } + 1
+
+/** 按当前全局表计算书签上移结果，不写盘；首行成功但 moved=false。 */
+internal fun planBookmarkMoveUp(entries: List<WebBookmarkEntry>, url: String): BookmarkMovePlan {
+    val index = entries.indexOfFirst { it.url == url }
+    if (index < 0) return BookmarkMovePlan(found = false, moved = false, order = 0)
+    if (index == 0) return BookmarkMovePlan(found = true, moved = false, order = 1)
+    return BookmarkMovePlan(found = true, moved = true, order = index)
+}
+
+/** 书签清单的端口载荷：order 取全局管理页顺序（1 起），home_visible 取主页显示开关。 */
+internal fun bookmarkListJson(
+    entries: List<WebBookmarkEntry>,
+    query: String?,
+    limit: Int
+): JSONArray {
+    val word = query?.trim().orEmpty()
+    val shown = if (word.isEmpty()) entries else entries.filter {
+        it.title.contains(word, ignoreCase = true) || it.url.contains(word, ignoreCase = true)
+    }
+    val array = JSONArray()
+    shown.take(limit).forEach { entry ->
+        array.put(
+            JSONObject()
+                .put("url", entry.url)
+                .put("title", entry.title)
+                .put("time", entry.time)
+                .put("order", bookmarkOrderOf(entries, entry.url))
+                .put("home_visible", entry.homeVisible)
+        )
+    }
+    return array
+}
+
+/** 待处理页面下载请求的端口载荷。 */
+internal fun pendingDownloadsJson(items: List<PendingDownloadItem>): JSONArray {
+    val array = JSONArray()
+    items.forEach { item ->
+        array.put(
+            JSONObject()
+                .put("tab_id", item.tabId.toString())
+                .put("url", item.url)
+                .put("name", item.name)
+                .put("mime", item.mime)
+                .put("time", item.time)
+        )
+    }
+    return array
+}
 
 /**
  * 浏览器数据与标签管理端口的实现：直接复用 web 管理页的同一批存储与浏览器状态。
@@ -170,9 +237,9 @@ internal object WebDataAutomation : WebDataControl {
 
     // ── 浏览记录 ──
 
-    override suspend fun historyList(sessionId: String, query: String?, limit: Int): DomResult {
+    override suspend fun historyList(query: String?, limit: Int): DomResult {
         val context = requiredApp() ?: return unavailable()
-        val all = WebHistoryStore.entries(context, sessionId)
+        val all = WebHistoryStore.entries(context)
         val word = query?.trim().orEmpty()
         val shown = if (word.isEmpty()) all else all.filter {
             it.title.contains(word, ignoreCase = true) || it.url.contains(word, ignoreCase = true)
@@ -188,34 +255,33 @@ internal object WebDataAutomation : WebDataControl {
             )
         }
         return ok {
-            put("session_id", sessionId)
             put("total", all.size)
             put("count", array.length())
             put("entries", array)
         }
     }
 
-    override suspend fun historyRemove(sessionId: String, url: String, time: Long?): DomResult {
+    override suspend fun historyRemove(url: String, time: Long?): DomResult {
         val context = requiredApp() ?: return unavailable()
         val target = url.trim()
         if (target.isEmpty()) return fail("E_INVALID_ARGUMENT", "缺少参数 url")
-        val matches = WebHistoryStore.entries(context, sessionId)
+        val matches = WebHistoryStore.entries(context)
             .filter { it.url == target && (time == null || it.time == time) }
         if (matches.isEmpty()) {
-            return fail("E_NOT_FOUND", "该会话的浏览记录里没有这个地址：" + target)
+            return fail("E_NOT_FOUND", "浏览记录里没有这个地址：" + target)
         }
-        WebHistoryStore.removeMany(context, sessionId, matches)
+        WebHistoryStore.removeMany(context, matches)
         return ok {
             put("ok", true)
             put("removed", matches.size)
         }
     }
 
-    override suspend fun historyClear(sessionId: String, confirm: Boolean): DomResult {
+    override suspend fun historyClear(confirm: Boolean): DomResult {
         if (!confirm) return confirmRequired
         val context = requiredApp() ?: return unavailable()
-        val count = WebHistoryStore.entries(context, sessionId).size
-        WebHistoryStore.clear(context, sessionId)
+        val count = WebHistoryStore.entries(context).size
+        WebHistoryStore.clear(context)
         return ok {
             put("ok", true)
             put("cleared", count)
@@ -227,19 +293,7 @@ internal object WebDataAutomation : WebDataControl {
     override suspend fun bookmarkList(query: String?, limit: Int): DomResult {
         val context = requiredApp() ?: return unavailable()
         val all = WebBookmarkStore.entries(context)
-        val word = query?.trim().orEmpty()
-        val shown = if (word.isEmpty()) all else all.filter {
-            it.title.contains(word, ignoreCase = true) || it.url.contains(word, ignoreCase = true)
-        }
-        val array = JSONArray()
-        shown.take(limit).forEach { entry ->
-            array.put(
-                JSONObject()
-                    .put("url", entry.url)
-                    .put("title", entry.title)
-                    .put("time", entry.time)
-            )
-        }
+        val array = bookmarkListJson(all, query, limit)
         return ok {
             put("total", all.size)
             put("count", array.length())
@@ -292,6 +346,36 @@ internal object WebDataAutomation : WebDataControl {
         }
     }
 
+    override suspend fun bookmarkSetHomeVisible(url: String, visible: Boolean): DomResult {
+        val context = requiredApp() ?: return unavailable()
+        val clean = url.trim()
+        val all = WebBookmarkStore.entries(context)
+        val order = bookmarkOrderOf(all, clean)
+        if (order == 0) return fail("E_NOT_FOUND", "书签里没有这个地址：" + clean)
+        WebBookmarkStore.setHomeVisible(context, clean, visible)
+        return ok {
+            put("ok", true)
+            put("url", clean)
+            put("home_visible", visible)
+            put("order", order)
+        }
+    }
+
+    override suspend fun bookmarkMoveUp(url: String): DomResult {
+        val context = requiredApp() ?: return unavailable()
+        val clean = url.trim()
+        val all = WebBookmarkStore.entries(context)
+        val plan = planBookmarkMoveUp(all, clean)
+        if (!plan.found) return fail("E_NOT_FOUND", "书签里没有这个地址：" + clean)
+        if (plan.moved) WebBookmarkStore.moveUp(context, clean)
+        return ok {
+            put("ok", true)
+            put("url", clean)
+            put("moved", plan.moved)
+            put("order", plan.order)
+        }
+    }
+
     // ── Cookie ──
 
     override suspend fun cookieList(sessionId: String, site: String?): DomResult {
@@ -299,36 +383,67 @@ internal object WebDataAutomation : WebDataControl {
         val host = site?.trim()?.ifEmpty { null }?.let { normalizeSiteHost(it) }
         if (host != null) {
             if (!isValidSiteHost(host)) return fail("E_INVALID_ARGUMENT", "站点名不合法：" + site)
-            val pairs = withContext(Dispatchers.Main) { cookiePairsOf(host) }
+            val pairs = withContext(Dispatchers.Main) {
+                cookiePairsOf(host, BrowserHolder.cookieManagerFor(sessionId))
+            }
+            val login = WebLoginCookieStore.entries(context, sessionId, host)
             val array = JSONArray()
             pairs.forEach { pair -> array.put(JSONObject().put("name", pair.name).put("value", pair.value)) }
+            val loginArray = JSONArray()
+            login.forEach { entry ->
+                val value = pairs.firstOrNull { it.name == entry.name }?.value
+                val item = JSONObject()
+                    .put("name", entry.name)
+                    .put("captured_at", entry.capturedAt)
+                    .put("paths", JSONArray(entry.paths))
+                    .put("value_available", value != null)
+                if (value != null) item.put("value", value)
+                loginArray.put(item)
+            }
             return ok {
                 put("site", host)
                 put("count", pairs.size)
                 put("cookies", array)
+                put("login_count", login.size)
+                put("login_cookies", loginArray)
+                put(
+                    "login_note",
+                    "登录 Cookie 按页面脚本不可读识别（document.cookie 取不到）；能取得值时同时返回 value；" +
+                        "按名称发送过期指令不保证清除全部非根路径项"
+                )
             }
         }
-        val sites = cookieSites(context, sessionId)
+        val sites = cookieSites(sessionId)
         val array = JSONArray()
         sites.forEach { item ->
-            val count = withContext(Dispatchers.Main) { cookiePairsOf(item).size }
-            array.put(JSONObject().put("site", item).put("count", count))
+            val count = withContext(Dispatchers.Main) {
+                cookiePairsOf(item, BrowserHolder.cookieManagerFor(sessionId)).size
+            }
+            val loginCount = WebLoginCookieStore.entries(context, sessionId, item).size
+            array.put(
+                JSONObject()
+                    .put("site", item)
+                    .put("count", count)
+                    .put("login_count", loginCount)
+            )
         }
         return ok {
             put("count", array.length())
             put("sites", array)
-            put("note", "站点集由浏览记录与运行期记录到的站点并集得出；HttpOnly 项不在可读名单内")
+            put("note", "站点来自当前 Web 作用域的记录与标签；count 为 CookieManager 返回条目数，login_count 为识别出的登录 Cookie 名称条数")
         }
     }
 
-    /** 可管理的站点集：当前会话浏览记录 host ∪ 运行期记录到的 host。 */
-    private fun cookieSites(context: Context, sessionId: String): List<String> {
-        val hosts = WebHistoryStore.entries(context, sessionId).map { browserHostOf(it.url) } +
-            WebCookieHostStore.hosts(context)
-        return hosts.filter { it.isNotBlank() }.distinct()
+    /** 可管理的站点集：当前 Web 作用域记录的站点 ∪ 该作用域全部标签（主会话与子智能体）的站点。 */
+    private fun cookieSites(sessionId: String): List<String> {
+        val context = requiredApp() ?: return emptyList()
+        val scope = webScopeOf(sessionId)
+        val hosts = BrowserState.tabsInScope(scope).map { browserHostOf(it.url) } +
+            WebCookieHostStore.hosts(context, scope)
+        return hosts.filterNot { isInternalCookieHost(it) }.distinct()
     }
 
-    override suspend fun cookieAdd(site: String, name: String, value: String): DomResult {
+    override suspend fun cookieAdd(sessionId: String, site: String, name: String, value: String): DomResult {
         val context = requiredApp() ?: return unavailable()
         val host = normalizeSiteHost(site)
         if (!isValidSiteHost(host)) return fail("E_INVALID_ARGUMENT", "站点名不合法：" + site)
@@ -337,7 +452,7 @@ internal object WebDataAutomation : WebDataControl {
         if (!isValidCookieValue(value) || value.isEmpty()) return fail("E_INVALID_ARGUMENT", "Cookie 值不合法：" + value)
         val written = withContext(Dispatchers.Main) {
             runCatching {
-                val manager = CookieManager.getInstance()
+                val manager = BrowserHolder.cookieManagerFor(sessionId)
                 manager.setCookie("https://" + host, cleanName + "=" + value + "; path=/")
                 manager.flush()
                 // setCookie 没有返回值，回读确认写入成功
@@ -346,7 +461,9 @@ internal object WebDataAutomation : WebDataControl {
             }.getOrDefault(false)
         }
         if (!written) return fail("E_BROWSER_UNAVAILABLE", "系统 Cookie 服务未就绪，无法写入")
-        WebCookieHostStore.record(context, host)
+        WebCookieHostStore.record(context, sessionId, host)
+        // 同名项已可读，登录名称记录里不再保留旧条目
+        WebLoginCookieStore.remove(context, sessionId, host, cleanName)
         return ok {
             put("ok", true)
             put("site", host)
@@ -354,53 +471,85 @@ internal object WebDataAutomation : WebDataControl {
         }
     }
 
-    override suspend fun cookieRemove(site: String, name: String?): DomResult {
+    override suspend fun cookieRemove(sessionId: String, site: String, name: String?): DomResult {
         val context = requiredApp() ?: return unavailable()
         val host = normalizeSiteHost(site)
         if (!isValidSiteHost(host)) return fail("E_INVALID_ARGUMENT", "站点名不合法：" + site)
         val cleanName = name?.trim()?.ifEmpty { null }
-        val removed = withContext(Dispatchers.Main) {
+        val loginEntries = WebLoginCookieStore.entries(context, sessionId, host)
+        var readableRemoved = 0
+        var loginRemoved = 0
+        withContext(Dispatchers.Main) {
+            val manager = BrowserHolder.cookieManagerFor(sessionId)
             if (cleanName != null) {
-                val exists = cookiePairsOf(host).any { it.name == cleanName }
-                if (exists) expireCookie(host, cleanName)
-                if (exists) 1 else 0
+                if (cookiePairsOf(host, manager).any { it.name == cleanName }) {
+                    expireCookie(host, cleanName, manager)
+                    readableRemoved = 1
+                }
+                loginEntries.firstOrNull { it.name == cleanName }?.let { entry ->
+                    expireLoginCookie(host, cleanName, entry.paths, manager)
+                    loginRemoved = 1
+                }
             } else {
-                val pairs = cookiePairsOf(host)
-                pairs.forEach { expireCookie(host, it.name) }
-                pairs.size
+                val pairs = cookiePairsOf(host, manager)
+                pairs.forEach { expireCookie(host, it.name, manager) }
+                readableRemoved = pairs.size
+                loginEntries.forEach { expireLoginCookie(host, it.name, it.paths, manager) }
+                loginRemoved = loginEntries.size
             }
         }
-        if (removed == 0) {
-            return fail("E_NOT_FOUND", "该站点没有可读的同名 Cookie（HttpOnly 项不在可读名单内）")
+        if (readableRemoved == 0 && loginRemoved == 0) {
+            return fail(
+                "E_NOT_FOUND",
+                "该站点没有这个 Cookie 名称：可读项与已捕获的登录项里都没有；先用 action=list 核对名称"
+            )
         }
-        if (cleanName == null) WebCookieHostStore.clear(context)
-        FileLog.log(TAG, "助手删除 Cookie host=" + host + " name=" + (cleanName ?: "*") + " 数量=" + removed)
+        if (cleanName == null) {
+            WebLoginCookieStore.clearHost(context, sessionId, host)
+            WebCookieHostStore.clear(context, sessionId)
+        } else if (loginRemoved > 0) {
+            WebLoginCookieStore.remove(context, sessionId, host, cleanName)
+        }
+        FileLog.log(
+            TAG,
+            "助手删除 Cookie host=" + host + " name=" + (cleanName ?: "*") +
+                " 可读=" + readableRemoved + " 登录=" + loginRemoved
+        )
         return ok {
             put("ok", true)
             put("site", host)
-            put("removed", removed)
+            put("removed", readableRemoved)
+            put("login_removed", loginRemoved)
         }
     }
 
-    override suspend fun cookieClear(confirm: Boolean): DomResult {
+    override suspend fun cookieClear(sessionId: String, confirm: Boolean): DomResult {
         if (!confirm) return confirmRequired
         val context = requiredApp() ?: return unavailable()
         withContext(Dispatchers.Main) {
             runCatching {
-                val manager = CookieManager.getInstance()
+                val manager = BrowserHolder.cookieManagerFor(sessionId)
                 manager.removeAllCookies(null)
                 manager.flush()
             }
         }
-        WebCookieHostStore.clear(context)
-        return ok { put("ok", true) }
+        WebCookieHostStore.clear(context, sessionId)
+        WebLoginCookieStore.clearScope(context, sessionId)
+        return ok {
+            put("ok", true)
+            put("login_cleared", true)
+        }
     }
 
     // ── 下载 ──
 
-    override suspend fun downloadList(limit: Int): DomResult {
+    override suspend fun downloadList(sessionId: String, limit: Int): DomResult {
         val context = requiredApp() ?: return unavailable()
-        val all = DownloadStore.entries(context)
+        adoptLegacyBrowserDownloads(context, sessionId)
+        val scope = webScopeOf(sessionId)
+        val all = DownloadStore.entries(context).filter {
+            it.scope == DownloadHub.SCOPE_BROWSER && belongsToWebScope(it.sessionId, scope)
+        }
         val array = JSONArray()
         all.take(limit).forEach { entry ->
             val state = downloadStateOf(context, entry)
@@ -422,13 +571,47 @@ internal object WebDataAutomation : WebDataControl {
             put("total", all.size)
             put("count", array.length())
             put("downloads", array)
+            put("pending_downloads", pendingDownloadsJson(pendingDownloadItems(sessionId)))
         }
     }
 
-    override suspend fun downloadAction(id: Long, action: String, confirm: Boolean): DomResult {
+    private fun pendingDownloadItems(sessionId: String): List<PendingDownloadItem> =
+        BrowserHolder.pendingDownloads(sessionId).map { item ->
+            PendingDownloadItem(
+                tabId = item.tabId,
+                url = item.url,
+                name = item.name,
+                mime = item.mime,
+                time = item.time
+            )
+        }
+
+    override suspend fun downloadPending(sessionId: String): DomResult {
+        val array = pendingDownloadsJson(pendingDownloadItems(sessionId))
+        return ok {
+            put("session_id", sessionId)
+            put("count", array.length())
+            put("pending", array)
+            put("consumed", false)
+        }
+    }
+
+    override suspend fun downloadAction(
+        sessionId: String,
+        id: Long,
+        action: String,
+        confirm: Boolean
+    ): DomResult {
         val context = requiredApp() ?: return unavailable()
+        adoptLegacyBrowserDownloads(context, sessionId)
+        val scope = webScopeOf(sessionId)
         val entry = DownloadStore.find(context, id)
             ?: return fail("E_NOT_FOUND", "下载清单里没有这个 id：" + id + "；用 browser_downloads 的 action=list 取当前清单")
+        if (entry.scope != DownloadHub.SCOPE_BROWSER ||
+            !belongsToWebScope(entry.sessionId, scope)
+        ) {
+            return fail("E_NOT_FOUND", "当前 Web 作用域的下载清单里没有这个 id：" + id)
+        }
         when (action.lowercase()) {
             "pause" -> {
                 if (!entry.managed) return fail("E_NOT_SUPPORTED", "旧版系统下载记录不支持暂停")
@@ -447,8 +630,9 @@ internal object WebDataAutomation : WebDataControl {
                         url = entry.url,
                         name = entry.name,
                         mime = entry.mimeType.takeIf { it.isNotBlank() },
-                        subDir = WebBrowserPrefs.downloadDir(context),
-                        scope = DownloadHub.SCOPE_BROWSER
+                        subDir = "",
+                        scope = DownloadHub.SCOPE_BROWSER,
+                        sessionId = scope
                     )
                         ?: return fail("E_BROWSER_UNAVAILABLE", "无法重新开始下载：应用上下文尚未就绪")
                     DownloadHub.removeRecord(context, listOf(entry))
@@ -501,10 +685,14 @@ internal object WebDataAutomation : WebDataControl {
         }
     }
 
-    override suspend fun downloadClear(confirm: Boolean): DomResult {
+    override suspend fun downloadClear(sessionId: String, confirm: Boolean): DomResult {
         if (!confirm) return confirmRequired
         val context = requiredApp() ?: return unavailable()
-        val entries = DownloadStore.entries(context)
+        adoptLegacyBrowserDownloads(context, sessionId)
+        val scope = webScopeOf(sessionId)
+        val entries = DownloadStore.entries(context).filter {
+            it.scope == DownloadHub.SCOPE_BROWSER && belongsToWebScope(it.sessionId, scope)
+        }
         DownloadHub.clearRecords(context, entries)
         return ok {
             put("ok", true)
@@ -514,8 +702,9 @@ internal object WebDataAutomation : WebDataControl {
 
     // ── 设置与数据 ──
 
-    override suspend fun settingsGet(): DomResult {
+    override suspend fun settingsGet(sessionId: String): DomResult {
         val context = requiredApp() ?: return unavailable()
+        val scope = webScopeOf(sessionId)
         val engine = WebBrowserPrefs.searchEngine(context)
         val engines = JSONArray()
         WebSearchEngines.all(context).forEach { item ->
@@ -527,21 +716,21 @@ internal object WebDataAutomation : WebDataControl {
             )
         }
         return ok {
-            put("desktop_mode", WebBrowserPrefs.desktopMode(context))
+            put("desktop_mode", WebBrowserPrefs.desktopMode(context, scope))
             put("search_engine", JSONObject().put("id", engine.id).put("name", engine.name))
             put("search_engines", engines)
-            put("download_dir", WebBrowserPrefs.downloadDir(context))
             put("clear_on_exit", WebBrowserPrefs.clearOnExit(context))
+            put("isolation_supported", BrowserHolder.profileSupported)
         }
     }
 
-    override suspend fun settingsSet(key: String, value: String): DomResult {
+    override suspend fun settingsSet(sessionId: String, key: String, value: String): DomResult {
         val context = requiredApp() ?: return unavailable()
         val raw = value.trim()
         when (key.lowercase()) {
             "desktop_mode" -> {
                 val on = parseBool(raw) ?: return fail("E_INVALID_ARGUMENT", "value 只接受 true 或 false")
-                withContext(Dispatchers.Main) { BrowserHolder.setDesktopMode(context, on) }
+                withContext(Dispatchers.Main) { BrowserHolder.setDesktopMode(context, webScopeOf(sessionId), on) }
                 return ok {
                     put("ok", true)
                     put("desktop_mode", on)
@@ -568,26 +757,14 @@ internal object WebDataAutomation : WebDataControl {
                     put("search_engine", JSONObject().put("id", engine.id).put("name", engine.name))
                 }
             }
-            "download_dir" -> {
-                val dir = when (raw.lowercase()) {
-                    "", "root", "download", "下载" -> WebBrowserPrefs.DOWNLOAD_DIR_ROOT
-                    "mingent", "download/mingent", "下载/mingent" -> WebBrowserPrefs.DOWNLOAD_DIR_MINGENT
-                    else -> return fail("E_INVALID_ARGUMENT", "download_dir 只接受空串（下载根）或 Mingent")
-                }
-                WebBrowserPrefs.setDownloadDir(context, dir)
-                return ok {
-                    put("ok", true)
-                    put("download_dir", dir)
-                }
-            }
             else -> return fail(
                 "E_INVALID_ARGUMENT",
-                "key 只接受 desktop_mode、search_engine、download_dir 或 clear_on_exit"
+                "key 只接受 desktop_mode、search_engine 或 clear_on_exit"
             )
         }
     }
 
-    override suspend fun clearData(kinds: List<String>, confirm: Boolean): DomResult {
+    override suspend fun clearData(sessionId: String, kinds: List<String>, confirm: Boolean): DomResult {
         if (!confirm) return confirmRequired
         val context = requiredApp() ?: return unavailable()
         val wanted = kinds.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet().ifEmpty { setOf("all") }
@@ -596,21 +773,25 @@ internal object WebDataAutomation : WebDataControl {
         if (unknown.isNotEmpty()) {
             return fail("E_INVALID_ARGUMENT", "不支持的清除项：" + unknown.joinToString("、") + "；可用 cookies、storage、history、downloads、bookmarks、all")
         }
+        val scope = webScopeOf(sessionId)
         val doAll = "all" in wanted
         val cleared = mutableListOf<String>()
         if (doAll || "cookies" in wanted) {
             withContext(Dispatchers.Main) {
                 runCatching {
-                    val manager = CookieManager.getInstance()
+                    val manager = BrowserHolder.cookieManagerFor(scope)
                     manager.removeAllCookies(null)
                     manager.flush()
                 }
             }
-            WebCookieHostStore.clear(context)
+            WebCookieHostStore.clear(context, scope)
+            WebLoginCookieStore.clearScope(context, scope)
             cleared.add("cookies")
         }
         if (doAll || "storage" in wanted) {
-            withContext(Dispatchers.Main) { runCatching { WebStorage.getInstance().deleteAllData() } }
+            withContext(Dispatchers.Main) {
+                runCatching { BrowserHolder.webStorageFor(scope).deleteAllData() }
+            }
             cleared.add("storage")
         }
         if (doAll || "history" in wanted) {
@@ -618,7 +799,10 @@ internal object WebDataAutomation : WebDataControl {
             cleared.add("history")
         }
         if (doAll || "downloads" in wanted) {
-            val entries = DownloadStore.entries(context)
+            adoptLegacyBrowserDownloads(context, sessionId)
+            val entries = DownloadStore.entries(context).filter {
+                it.scope == DownloadHub.SCOPE_BROWSER && belongsToWebScope(it.sessionId, scope)
+            }
             DownloadHub.clearRecords(context, entries)
             cleared.add("downloads")
         }
@@ -647,7 +831,9 @@ internal object WebDataAutomation : WebDataControl {
         query: String,
         engineId: String?,
         newTab: Boolean,
-        foreground: Boolean
+        foreground: Boolean,
+        incognito: Boolean,
+        allowPublicDownload: Boolean
     ): DomResult {
         val context = requiredApp() ?: return unavailable()
         val text = query.trim()
@@ -661,7 +847,14 @@ internal object WebDataAutomation : WebDataControl {
         } ?: WebBrowserPrefs.searchEngine(context)
         val url = WebSearchEngines.resolve(text, engine)
             ?: return fail("E_INVALID_ARGUMENT", "无法解析输入：" + text)
-        val opened = BrowserAutomation.open(sessionId, url, newTab, context)
+        val opened = BrowserAutomation.open(
+            sessionId,
+            url,
+            newTab,
+            context,
+            incognito = incognito,
+            allowPublicDownload = allowPublicDownload
+        )
         if (opened !is DomResult.Ok) return opened
         val payload = runCatching { JSONObject(opened.payload) }.getOrNull() ?: JSONObject()
         val tabId = payload.optString("tab_id", "")
@@ -679,5 +872,5 @@ internal object WebDataAutomation : WebDataControl {
     }
 
     private fun unavailable(): DomResult =
-        DomResult.Failure("E_BROWSER_UNAVAILABLE", "浏览器服务尚未就绪：无法通过调整参数解决，请稍后重试")
+        DomResult.Failure("E_BROWSER_UNAVAILABLE", "浏览器服务尚未就绪：无法通过调整参数解决，待服务就绪后重试")
 }

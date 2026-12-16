@@ -34,7 +34,7 @@ class PreviewTabsManageTest {
         PreviewTabs.open("/w/report.md")
         assertEquals(1, PreviewTabs.count)
         PreviewTabs.close("/w/report.md")
-        // 特例：不退回主页，而是直接打开管理标签页
+        // 特例：不退回主页，直接打开管理标签页
         assertEquals(1, PreviewTabs.tabs.size)
         assertTrue(PreviewTabs.tabs.single().manage)
         assertTrue(PreviewTabs.manageOpen)

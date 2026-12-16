@@ -47,6 +47,7 @@ object ProviderCatalog {
         catalogId = CATALOG_DEEPSEEK,
         contextWindow = 1_048_576,
         maxOutput = 393_216,
+        contextWaterFromUsage = true,
         supportsThinking = true,
         supportsImage = true,
         thinkingLevelMap = mapOf(
@@ -80,6 +81,7 @@ object ProviderCatalog {
         catalogId = CATALOG_DEEPSEEK,
         contextWindow = 1_048_576,
         maxOutput = 393_216,
+        contextWaterFromUsage = true,
         supportsThinking = true,
         supportsImage = false,
         thinkingLevelMap = mapOf(

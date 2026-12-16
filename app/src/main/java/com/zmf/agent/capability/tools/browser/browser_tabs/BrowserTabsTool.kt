@@ -7,6 +7,7 @@ import com.zmf.agent.capability.tools.browser.support.data
 import com.zmf.agent.capability.tools.browser.support.tabId
 import com.zmf.agent.capability.tools.browser.support.toToolResult
 import com.zmf.agent.capability.tools.browser.support.unavailable
+import com.zmf.agent.capability.tools.browser.support.webTagSessionId
 import com.zmf.agent.core.model.PermissionLevel
 import org.json.JSONObject
 
@@ -23,7 +24,8 @@ class BrowserTabsTool : Tool {
     override val description =
         "管理内置浏览页的标签：action=list 列出标签（含 tab_id、title、url、active、silent、incognito、owner）；" +
             "activate 切换活动标签；close 关闭标签；back / forward / reload 在当前标签内后退、前进或刷新。" +
-            "只操作本会话的标签；静默占用的标签需先用 browser_present 设为前台再切换。" +
+            "只操作本调用归属的标签；子智能体使用独立的标签表，与主会话不互通。" +
+            "静默占用的标签需先用 browser_present 设为前台再切换。" +
             "关闭标签前如非用户明确要求，先向用户确认。只读档可用。"
 
     override val parametersJson = """
@@ -55,10 +57,10 @@ class BrowserTabsTool : Tool {
         web.bind(ctx.context)
         val id = args.tabId()
         val result = when (action) {
-            "list" -> web.tabsList(ctx.sessionId)
-            "activate" -> web.tabActivate(ctx.sessionId, id)
-            "close" -> web.tabClose(ctx.sessionId, id)
-            else -> web.tabNavigate(ctx.sessionId, id, action)
+            "list" -> web.tabsList(ctx.webTagSessionId())
+            "activate" -> web.tabActivate(ctx.webTagSessionId(), id)
+            "close" -> web.tabClose(ctx.webTagSessionId(), id)
+            else -> web.tabNavigate(ctx.webTagSessionId(), id, action)
         }
         return result.toToolResult()
     }

@@ -50,7 +50,7 @@ private const val PRESS_MS = 200
 /**
  * 球体的四个色块：均取自强调蓝同一色族（主蓝、青、亮蓝、深蓝）。
  *
- * 球体是唯一允许使用同色族多档颜色的装饰元素，作为品牌符号而非界面控件。
+ * 球体是唯一允许使用同色族多档颜色的装饰元素，作为品牌符号而不是界面控件。
  * 但四种颜色必须与全局强调蓝同族，否则球悬浮于页面上时会与按钮的蓝色产生冲突。
  */
 private val BallColors = listOf(
@@ -154,7 +154,7 @@ private fun DrawScope.drawSiriBall(spin: Float, breath: Float, rippleClock: Floa
     )
 
     // 2) 四个径向渐变色块：各自在半径 26% 的轨道上绕中心慢速旋转
-    //    BlendMode.Screen 使其相互叠加增亮而非相互覆盖，玻璃质感层次由此形成
+    //    BlendMode.Screen 使其相互叠加增亮而不是相互覆盖，玻璃质感层次由此形成
     val blobRadius = ballRadius * 0.78f
     val orbit = ballRadius * 0.26f
     BallColors.forEachIndexed { index, color ->

@@ -6,11 +6,13 @@ import com.zmf.agent.capability.context.recall.RecallFilter
 import com.zmf.agent.capability.context.recall.RecallMode
 import com.zmf.agent.capability.context.recall.RecallOutcome
 import com.zmf.agent.capability.context.recall.RecallRequest
+import com.zmf.agent.capability.subagent.SubAgentRegistry
 import com.zmf.agent.capability.tools.Tool
 import com.zmf.agent.capability.tools.ToolContext
 import com.zmf.agent.capability.tools.ToolResult
 import com.zmf.agent.core.model.PermissionLevel
 import com.zmf.agent.core.store.SessionIndex
+import com.zmf.agent.core.store.isSubagentSession
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -29,7 +31,7 @@ class ContextRecallTool : Tool {
 
     override val description =
         "检索上下文事件流水：按关键词或结构化条件查「何时压缩、压了哪一段、是否退兜底、清空过几次」。" +
-            "只读，不触发压缩也不修改会话；会话已删除时返回 E_SESSION_NOT_FOUND。" +
+            "只读，不触发压缩也不修改会话；子智能体调用时检索子智能体自身上下文流水；会话已删除时返回 E_SESSION_NOT_FOUND。" +
             "流水不含普通对话正文，查具体说过什么请用 session_search。只读档可用。"
 
     override val parametersJson = """
@@ -90,26 +92,44 @@ class ContextRecallTool : Tool {
                 )
             }
             val filterObject = args.optJSONObject("filter")
+            val childSessionId = if (ctx.isSubAgent) {
+                SubAgentRegistry.find(ctx.agentId)?.childSessionId
+                    ?: return@withContext ToolResult.Error(
+                        "[E_CONTEXT_UNAVAILABLE] 子智能体会话尚未绑定，无法检索自身上下文流水。"
+                    )
+            } else {
+                ""
+            }
+            val currentId = if (ctx.isSubAgent) childSessionId else ctx.sessionId
             val request = RecallRequest(
                 query = args.optString("query", "").trim(),
                 mode = mode,
                 filter = filterOf(filterObject),
-                sessionId = args.optString("session_id", "").trim().takeIf { it.isNotEmpty() },
+                sessionId = if (ctx.isSubAgent) {
+                    childSessionId
+                } else {
+                    args.optString("session_id", "").trim().takeIf { it.isNotEmpty() }
+                },
                 limit = limit,
                 orderDescending = descending,
                 around = around
             )
 
             val gate = try {
-                SessionIndexGate(SessionIndex.summaries(ctx.context))
+                SessionIndexGate(
+                    SessionIndex.summaries(ctx.context).filter { entry ->
+                        if (ctx.isSubAgent) entry.session.id == childSessionId
+                        else !entry.session.isSubagentSession()
+                    }
+                )
             } catch (e: Exception) {
                 return@withContext ToolResult.Error(
                     "[E_CONTEXT_UNAVAILABLE] 无法读取会话索引：" + (e.message ?: e.javaClass.simpleName) +
-                        "；请稍后重试，或先打开会话列表让其重建索引。"
+                        "；请先打开会话列表让其重建索引后重试。"
                 )
             }
 
-            when (val outcome = ContextRecall.recall(ctx.context, ctx.sessionId, request, gate)) {
+            when (val outcome = ContextRecall.recall(ctx.context, currentId, request, gate)) {
                 is RecallOutcome.Failure -> ToolResult.Error("[" + outcome.code + "] " + outcome.message)
                 is RecallOutcome.Hits -> ToolResult.Ok(render(outcome, request))
             }

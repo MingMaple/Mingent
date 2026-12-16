@@ -28,7 +28,7 @@ import com.zmf.agent.capability.tts.TtsStatus
  * 画进输入容器底色里会被读成输入框的一部分。
  *
  * 不在朗读中时只承载一句提示（降级、失败）；点一下即收起，避免占着位置。
- * 进度用「第 n/m 段」而非百分比：段是朗读的真实单位，用户据此判断还有多久。
+ * 进度用「第 n/m 段」而不是百分比：段是朗读的真实单位，用户据此判断还有多久。
  */
 @Composable
 internal fun SpeakBar(

@@ -248,7 +248,7 @@ fun ChatScreen(
     // 强跳过（Kotlin 2.0 起默认）会因「参数引用不同」判定 ChatComposerArea 不可跳过——
     // 即便其余参数一个都没变。lambda 里唯一随组合变化的捕获值就是 imeVisible，
     // 其余（ViewModel、Context、选择器）在整个页面生命周期内不变，故以它为键即可；
-    // imeVisible 只在键盘真正显隐时翻转，因此这里最多每次开合重建一次，而不是每帧一次。
+    // imeVisible 只在键盘真正显隐时翻转，因此这里最多每次开合重建一次，不会逐帧重建。
     val onPickFile: () -> Unit = remember(imeVisible) { { openFilePicker() } }
     // 同一条规则：这两个回调只转发给系统选择器，捕获值（launcher）在页面生命周期内不变，
     // 记忆下来后 ChatShell 子树在一次无参数变化的重组中可以被整体跳过。

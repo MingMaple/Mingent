@@ -17,7 +17,7 @@ import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -26,7 +26,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -37,6 +36,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -93,18 +93,16 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.zmf.agent.core.store.PlanDoc
 import com.zmf.agent.capability.subagent.SubAgentNotices
-import com.zmf.agent.capability.subagent.SubAgentRegistry
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.capability.jobs.JobRegistry
 import com.zmf.agent.capability.tts.TtsRuntime
 import com.zmf.agent.capability.tts.TtsScript
 import com.zmf.agent.capability.tts.TtsSource
 import com.zmf.agent.core.model.ChatMessage
+import com.zmf.agent.core.model.FigureRef
 import com.zmf.agent.core.model.ORIGIN_JOB
 import com.zmf.agent.core.model.ORIGIN_RECOVERY
 import com.zmf.agent.core.model.ORIGIN_SUBAGENT
-import com.zmf.agent.core.model.ORIGIN_TOOL_IMAGE
-import com.zmf.agent.core.model.TOOL_IMAGE_NOTICE_PREFIX
 import com.zmf.agent.core.model.isToolImageCarrier
 import com.zmf.agent.core.text.MarkdownPlainText
 import com.zmf.agent.uikit.components.salt.SaltSwitch
@@ -222,7 +220,7 @@ internal fun ChatTopBar(
             Spacer(Modifier.width(10.dp))
         }
         // 网页图标：只有存在活着的页面时才出现。它出现在「从浏览页返回主页之后」，
-        // 语义为「网页仍打开，点击即返回」，因此绘制窗口而非链接
+        // 语义为「网页仍打开，点击即返回」，因此绘制窗口而不是链接
         if (browserOpen) {
             BrowserGlyph(onClick = onBrowserClick)
             Spacer(Modifier.width(10.dp))
@@ -299,10 +297,10 @@ internal fun PlanGlyph(onClick: () -> Unit) {
 }
 
 /**
- * 右上角的「网页」图标：一个小窗口（外框 + 顶部工具栏 + 一颗小圆点）。
+ * 右上角的「网页」图标：地球形线稿（外圈圆 + 赤道线 + 经线弧）。
  *
  * 仅在浏览器存在页面时出现。用户从浏览页返回主页后，该图标是「网页仍打开，点击即返回」
- * 的唯一入口，因此绘制为窗口而非链接符号；线宽与 PlanGlyph 一致，同一行内视觉不冲突。
+ * 的唯一入口；线宽与 PlanGlyph 一致，同一行内视觉不冲突。
  */
 @Composable
 internal fun BrowserGlyph(onClick: () -> Unit) {
@@ -323,23 +321,24 @@ internal fun BrowserGlyph(onClick: () -> Unit) {
             val w = size.width
             val h = size.height
             val half = 0.5.dp.toPx()
-            drawRoundRect(
+            drawCircle(
                 color = color,
-                topLeft = Offset(half, half),
-                size = Size(w - half * 2, h - half * 2),
-                cornerRadius = CornerRadius(2.5.dp.toPx()),
+                radius = w / 2f - half,
+                center = Offset(w / 2f, h / 2f),
                 style = Stroke(width = strokeWidth)
             )
-            // 工具栏分隔线：偏上一点，下面留出「网页内容」的面积
-            val barY = h * 0.34f
             drawLine(
                 color = color,
-                start = Offset(half, barY),
-                end = Offset(w - half, barY),
+                start = Offset(half, h / 2f),
+                end = Offset(w - half, h / 2f),
                 strokeWidth = strokeWidth
             )
-            // 工具栏左侧的小圆点（标签页示意），不可多绘：该尺寸仅能容纳一颗
-            drawCircle(color = color, radius = 1.dp.toPx(), center = Offset(w * 0.2f, barY * 0.52f))
+            drawOval(
+                color = color,
+                topLeft = Offset(w * 0.28f, half),
+                size = Size(w * 0.44f, h - half * 2),
+                style = Stroke(width = strokeWidth)
+            )
         }
     }
 }
@@ -391,9 +390,6 @@ internal fun TraceGlyph(onClick: () -> Unit) {
         }
     }
 }
-
-/** 子任务面板最多显示几条。 */
-private const val SUB_AGENT_PANEL_ROWS = 5
 
 /**
  * 右上角的「预览」入口：一叠纸（前一张右上角折起，后一张只露出左边与下边）。
@@ -460,110 +456,6 @@ internal fun FilesGlyph(onClick: () -> Unit) {
         }
     }
 }
-/**
- * 右上角「子智能体」下拉卡片：只读 [SubAgentRegistry] 的快照，和 ViewModel 无关。
- *
- * 每条：描述 + 状态；点一条进详情页（对话与续聊均在该页）。
- * 卡片自己也接点击，避免点空白处透到底下「点外部收起」的遮罩上。
- */
-@Composable
-internal fun SubAgentPanel(
-    entries: List<SubAgentRegistry.Entry>,
-    onOpen: (String) -> Unit,
-    onClearFinished: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val onSurface = MaterialTheme.colorScheme.onSurface
-    val isDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
-    // 新的在前，最多 5 条
-    val shown = entries.takeLast(SUB_AGENT_PANEL_ROWS).asReversed()
-    Surface(
-        modifier = modifier
-            .widthIn(min = 200.dp, max = 280.dp)
-            .pointerInput(Unit) { detectTapGestures { } },
-        color = MaterialTheme.colorScheme.surface,
-        shape = RoundedCornerShape(14.dp),
-        shadowElevation = 2.dp,
-        border = BorderStroke(1.dp, if (isDark) Palette.DarkStroke else Palette.LightStroke)
-    ) {
-        Column(modifier = Modifier.padding(vertical = 4.dp)) {
-            if (shown.isEmpty()) {
-                Text(
-                    text = "暂无子任务",
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    fontSize = 12.sp,
-                    color = onSurface.copy(alpha = 0.45f)
-                )
-            }
-            shown.forEach { entry ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) { onOpen(entry.id) }
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = entry.description,
-                        modifier = Modifier.weight(1f),
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        color = onSurface.copy(alpha = 0.85f)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = subAgentStateText(entry.state),
-                        fontSize = 11.sp,
-                        color = subAgentStateColor(entry.state)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "›",
-                        fontSize = 13.sp,
-                        color = onSurface.copy(alpha = 0.35f)
-                    )
-                }
-            }
-            // 底部操作：没有已完成的时候位置也留着，只是点不动（选项不跳位置）
-            val hasFinished = entries.any { it.state != SubAgentRegistry.RUNNING }
-            Text(
-                text = "清空已完成",
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .alpha(if (hasFinished) 1f else 0.35f)
-                    .clickable(enabled = hasFinished, onClick = onClearFinished)
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                fontSize = 11.sp,
-                color = onSurface.copy(alpha = 0.6f)
-            )
-        }
-    }
-}
-
-/** 子智能体状态的显示文案：运行中 / 完成 / 失败。 */
-internal fun subAgentStateText(state: String): String = when (state) {
-    SubAgentRegistry.RUNNING -> "运行中"
-    SubAgentRegistry.DONE -> "完成"
-    else -> "失败"
-}
-
-/**
- * 面板里的状态文字颜色：运行蓝 / 完成中性 / 失败红。
- *
- * 只有「异常」和「进行中」值得上色；「完成」是常态，给中性即可——
- * 绿色留给 6–7dp 的状态点，11sp 的字配绿色读不清。
- */
-@Composable
-internal fun subAgentStateColor(state: String): Color = when (state) {
-    SubAgentRegistry.RUNNING -> UiColors.accentFg
-    SubAgentRegistry.DONE -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f)
-    else -> MaterialTheme.colorScheme.error
-}
-
 /** 极简弹窗：没有标题、没有按钮，只有可点的行；点外部或返回键关闭。 */
 @Composable
 internal fun MinimalDialog(
@@ -842,7 +734,7 @@ internal fun buildChatItems(all: List<ChatMessage>, hasMore: Boolean = false): L
             }
 
             // 工具图片回填：图片已画在该工具卡内部（与 DSH 的 tool.call.images 同构），
-            // 这条消息本身不画任何东西——既不画气泡，也不画触发行。
+              // 这条消息本身不渲染任何元素——既不画气泡，也不画触发行。
             isToolImageCarrier(message) -> i++
 
             message.role == "user" -> {
@@ -1489,7 +1381,7 @@ internal fun AssistantRow(
                 alignEnd = false,
                 note = if (interrupted) "已停止" else null,
                 icons = buildList {
-                    // 总开关关闭时整枚喇叭不出现：它不只是灰掉，而是这个功能此刻不存在
+                    // 总开关关闭时整枚喇叭不出现：这个功能此刻不存在，不做灰化占位
                     if (speakEnabled) add(TailIcon.SPEAK)
                     add(TailIcon.COPY)
                     add(TailIcon.SELECT_TEXT)
@@ -1936,6 +1828,127 @@ internal fun turnUsageOf(message: ChatMessage): TurnUsageInfo {
 /** 列表缩略图最长边：容器最大约 88dp，取 256px 已足够，再大只会多占内存。 */
 private const val THUMB_EDGE_PX = 256
 
+/** 图示内嵌预览的采样最长边：360dp 高、约 3 倍密度下的上限，再大只会多占内存。 */
+private const val FIGURE_PREVIEW_EDGE_PX = 1024
+
+/** 图示预览的解码状态：[bitmap] 为 null 且 [failed] 为 false 表示加载中。 */
+private data class FigurePreview(val bitmap: Bitmap?, val failed: Boolean)
+
+/**
+ * 气泡内图示：直接嵌在助手正文气泡里，排在正文之后。
+ *
+ * 宽度随气泡可用宽，预览限高并保持宽高比；点击进入现有图片查看器，
+ * 传入本气泡图示的图片路径与当前下标，返回后回到会话。
+ */
+@Composable
+internal fun FigureCards(
+    figures: List<FigureRef>,
+    root: File,
+    onOpenImage: ((List<String>, Int) -> Unit)?
+) {
+    if (figures.isEmpty()) return
+    val openCallback = onOpenImage
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        for ((index, figure) in figures.withIndex()) {
+            FigureCard(
+                figure = figure,
+                root = root,
+                onOpen = if (openCallback == null) {
+                    null
+                } else {
+                    { openCallback(figures.map { it.image }, index) }
+                }
+            )
+        }
+    }
+}
+
+/**
+ * 单张图示：图面沿用圆角与描边，采样解码在 IO 线程执行，先占位后替换。
+ *
+ * 文件缺失或解码失败时只显示一行降级文字与源路径，不崩溃，也不进入空查看器。
+ */
+@Composable
+private fun FigureCard(
+    figure: FigureRef,
+    root: File,
+    onOpen: (() -> Unit)?
+) {
+    val file = remember(figure.image, root) { File(root, figure.image) }
+    val preview by produceState(FigurePreview(null, false), file.absolutePath) {
+        value = withContext(Dispatchers.IO) {
+            val bitmap = if (!file.isFile) {
+                null
+            } else {
+                runCatching {
+                    decodeSampledBitmap(file.absolutePath, FIGURE_PREVIEW_EDGE_PX)
+                }.getOrNull()
+            }
+            FigurePreview(bitmap, bitmap == null)
+        }
+    }
+    val bitmap = preview.bitmap
+    val click = onOpen
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (bitmap != null && click != null) {
+                    Modifier.clickable { click() }
+                } else {
+                    Modifier
+                }
+            )
+    ) {
+        if (bitmap == null) {
+            if (preview.failed) {
+                Text(
+                    text = "图示无法显示，文件缺失或无法解码：" + figure.image +
+                        "（源文件：" + figure.source + "）",
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp),
+                    fontSize = 12.sp,
+                    color = UiColors.subText
+                )
+            } else {
+                Box(
+                    modifier = Modifier.fillMaxWidth().height(120.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(text = "正在加载图示…", fontSize = 12.sp, color = UiColors.subText)
+                }
+            }
+        } else {
+            Box(
+                modifier = Modifier.fillMaxWidth().heightIn(max = 360.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                val imageShape = RoundedCornerShape(6.dp)
+                Image(
+                    bitmap = bitmap.asImageBitmap(),
+                    contentDescription = figure.title ?: "图示",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(imageShape)
+                        .border(1.dp, UiColors.stroke, imageShape)
+                )
+            }
+            val caption = figure.title?.takeIf { it.isNotBlank() }
+            if (caption != null) {
+                Text(
+                    text = caption,
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
+                    fontSize = 11.sp,
+                    color = UiColors.subText
+                )
+            }
+        }
+    }
+}
+
 /**
  * 缩略图：解码放到 IO 线程，主线程只接结果。
  *
@@ -2004,4 +2017,20 @@ internal fun restoreItemIndex(targetOrdinal: Int, windowStart: Int, itemStarts: 
     var best = 0
     for (i in itemStarts.indices) if (itemStarts[i] <= local) best = i
     return RestoreTarget(best, false)
+}
+
+/**
+ * 消息区为空时显示的提示文案。
+ *
+ * 会话正文仍在从盘上载入时显示与 DSH 一致的「载入历史…」，不呈现空会话占位；
+ * 载入完成且确实是空会话（新建或尚未发过消息）时才显示「输入消息开始对话」。
+ *
+ * @param loading 当前会话正文是否正在载入（启动读盘或切换会话懒加载）
+ * @param startupReady 启动读盘是否已完成
+ * @return 应显示的提示；null 表示暂不显示
+ */
+internal fun chatEmptyHint(loading: Boolean, startupReady: Boolean): String? = when {
+    loading -> "载入历史…"
+    !startupReady -> null
+    else -> "输入消息开始对话"
 }

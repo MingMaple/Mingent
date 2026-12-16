@@ -18,55 +18,40 @@ class ContextGateAgentDrivenTest {
     private val bands = ContextBands.DEFAULT
 
     @Test
-    fun `hard line does not compact in auto mode`() {
+    fun `hard line still compacts in auto mode`() {
         val plan = bands.plan(
             tier = ContextTier.HARD,
-            compactionCount = 0,
             notifiedTier = "",
             canCompact = true,
             agentDriven = true
         )
-        assertFalse("自动式下强制线也不由闸门压缩", plan.compact)
-        assertFalse(plan.atLimit)
-        assertNotNull("但必须提示模型自己压", plan.notice)
+        assertTrue("自动式下强制线仍由机制兜底压缩", plan.compact)
+        assertNotNull("压缩前注入强制线提示", plan.notice)
         assertEquals(TIER_HARD, plan.notifiedTier)
-        assertTrue("文案不能说闸门会压", plan.notice!!.contains("不会自动压缩"))
+        assertTrue("文案说明将立即压缩", plan.notice!!.contains("立即执行压缩"))
     }
 
     @Test
     fun `hard line still compacts in mechanical mode`() {
         // 回归：不传 agentDriven 时行为与今天完全一致
-        val plan = bands.plan(ContextTier.HARD, compactionCount = 0, notifiedTier = "", canCompact = true)
+        val plan = bands.plan(ContextTier.HARD, notifiedTier = "", canCompact = true)
         assertTrue(plan.compact)
         assertNull(plan.notice)
     }
 
     @Test
     fun `soft and advise still prompt once in auto mode`() {
-        val soft = bands.plan(ContextTier.SOFT, 0, "", agentDriven = true)
+        val soft = bands.plan(ContextTier.SOFT, "", agentDriven = true)
         assertNotNull(soft.notice)
         assertEquals(tierText(ContextTier.SOFT), soft.notice)
         assertFalse(soft.compact)
 
-        val softAgain = bands.plan(ContextTier.SOFT, 0, TIER_SOFT, agentDriven = true)
+        val softAgain = bands.plan(ContextTier.SOFT, TIER_SOFT, agentDriven = true)
         assertNull("同档仍只提示一次", softAgain.notice)
 
-        val advise = bands.plan(ContextTier.ADVISE, 0, TIER_SOFT, agentDriven = true)
+        val advise = bands.plan(ContextTier.ADVISE, TIER_SOFT, agentDriven = true)
         assertNotNull(advise.notice)
         assertEquals(TIER_ADVISE, advise.notifiedTier)
-    }
-
-    @Test
-    fun `hard tier still reports limit in auto mode`() {
-        // 到 6 次上限：自动式同样只提示、不再压，文案由执行方给
-        val plan = bands.plan(
-            tier = ContextTier.HARD,
-            compactionCount = ContextBands.MAX_COMPACTIONS,
-            notifiedTier = "",
-            agentDriven = true
-        )
-        assertTrue(plan.atLimit)
-        assertFalse(plan.compact)
     }
 
     @Test

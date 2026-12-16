@@ -2,6 +2,7 @@ package com.zmf.agent.core.store
 
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.model.ChatMessage
+import com.zmf.agent.core.text.TokenEstimate
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -41,7 +42,24 @@ object SessionPaging {
      * 后台任务结算、peer 投递、计划按钮那类 App 代发的 user 消息不算用户问过一次。
      * 旧索引里存的是多算过的数，必须整份重建，否则状态行会多报。
      */
-    private const val INDEX_VERSION = 2
+    private const val INDEX_VERSION = 3
+
+    /** 侧车索引里保存的逐条估算：token 数、角色归并，以及写路径的增量操作。 */
+    sealed interface TokenOp {
+        /** 追加一条消息（`msg`）。 */
+        data class Add(val tokens: Int, val role: Char) : TokenOp
+
+        /** 替换一条消息的估算（`msg.upd`）。 */
+        data class Update(val mno: Int, val tokens: Int, val role: Char) : TokenOp
+
+        /** 截断到 [keep] 条（`trunc`）。 */
+        data class Truncate(val keep: Int) : TokenOp
+    }
+
+    /** 一段消息的估算汇总：user / assistant / tool 三类分别计数，合计为三者之和。 */
+    data class RoleTokens(val user: Int, val assistant: Int, val tool: Int) {
+        val total: Int get() = user + assistant + tool
+    }
 
     /**
      * 自上次重置以来解压了多少帧（只给测试与诊断用）。
@@ -91,7 +109,10 @@ object SessionPaging {
         /** 本帧含 `trunc`：范围读取一律回退全量。 */
         val hasTrunc: Boolean,
         /** 本帧含 `msg.upd`：若替换的是更早的消息，范围折叠需回退全量。 */
-        val hasUpd: Boolean
+        val hasUpd: Boolean,
+        /** 本帧 `msg.upd` 目标的最小与最大序号；没有更新时为 -1。 */
+        val updMinMno: Int = -1,
+        val updMaxMno: Int = -1
     ) {
         val end: Long get() = offset + ZstdFrames.HEADER_BYTES + compressedLen
     }
@@ -102,7 +123,11 @@ object SessionPaging {
         val lastFrameOffset: Long,
         val frames: List<FrameInfo>,
         val totalMessages: Int,
-        val totalTurns: Int
+        val totalTurns: Int,
+        /** 逐条消息的估算 token（下标即绝对序号）；索引升到 3 后与正文同源更新。 */
+        val messageTokens: IntArray = IntArray(0),
+        /** 逐条消息的角色归并（u / a / t / o）。 */
+        val roleCodes: CharArray = CharArray(0)
     )
 
     /** 一次分页读取的结果。 */
@@ -197,6 +222,12 @@ object SessionPaging {
         val frames = ArrayList<FrameInfo>(base.frames.size + result.frames.size)
         frames.addAll(base.frames)
         var turns = base.totalTurns
+        if (base.messageTokens.size != base.totalMessages || base.roleCodes.size != base.totalMessages) {
+            invalidate(sessionFile)
+            return
+        }
+        val tokens = base.messageTokens.toMutableList()
+        val roles = StringBuilder(String(base.roleCodes))
         for (frame in result.frames) {
             frames.add(
                 FrameInfo(
@@ -210,17 +241,26 @@ object SessionPaging {
                     firstMno = frame.firstMno,
                     lastMno = frame.lastMno,
                     hasTrunc = frame.hasTrunc,
-                    hasUpd = frame.hasUpd
+                    hasUpd = frame.hasUpd,
+                    updMinMno = frame.updMinMno,
+                    updMaxMno = frame.updMaxMno
                 )
             )
+            applyOps(tokens, roles, frame.tokenOps)
             turns += frame.users
+        }
+        if (tokens.size != result.totalMessages || roles.length != result.totalMessages) {
+            invalidate(sessionFile)
+            return
         }
         val next = Index(
             fileLen = result.fileLen,
             lastFrameOffset = frames.last().offset,
             frames = frames,
             totalMessages = result.totalMessages,
-            totalTurns = turns
+            totalTurns = turns,
+            messageTokens = tokens.toIntArray(),
+            roleCodes = roles.toString().toCharArray()
         )
         memory[key] = persist(sessionFile, next)
     }
@@ -235,6 +275,42 @@ object SessionPaging {
      * 这里只再读一次 `.idx.json`。
      */
     fun roundTotal(sessionFile: File): Int = sync(sessionFile)?.totalTurns ?: 0
+
+    /**
+     * 从侧车索引读取 `[from, to)` 的估算 token 汇总。
+     *
+     * 只用于请求视图已经落在盘上的那部分：调用方负责把窗口内未落盘或已更新的部分从内存里算，
+     * 索引只补窗口之前的历史。索引缺失、损坏或数组与条数不一致时返回 null，调用方回退旧的全量补读。
+     */
+    fun tokenTotals(sessionFile: File, from: Int, to: Int): RoleTokens? {
+        val index = sync(sessionFile) ?: return null
+        if (!tokensConsistent(index)) return null
+        val begin = from.coerceIn(0, index.totalMessages)
+        val end = to.coerceIn(begin, index.totalMessages)
+        if (begin >= end) return RoleTokens(0, 0, 0)
+        var user = 0
+        var assistant = 0
+        var tool = 0
+        for (i in begin until end) {
+            when (index.roleCodes[i]) {
+                'u' -> user += index.messageTokens[i]
+                'a' -> assistant += index.messageTokens[i]
+                't' -> tool += index.messageTokens[i]
+            }
+        }
+        return RoleTokens(user, assistant, tool)
+    }
+
+    /** 从侧车索引读第 [ordinal] 条消息的角色；索引不可用或越界返回 null。 */
+    fun roleAt(sessionFile: File, ordinal: Int): Char? {
+        val index = sync(sessionFile) ?: return null
+        if (!tokensConsistent(index) || ordinal < 0 || ordinal >= index.totalMessages) return null
+        return index.roleCodes[ordinal]
+    }
+
+    /** 索引条数与逐条估算数组必须等长，否则按不可用处理，回退旧路径。 */
+    private fun tokensConsistent(index: Index): Boolean =
+        index.messageTokens.size == index.totalMessages && index.roleCodes.size == index.totalMessages
 
     /**
      * 绝对序号 → 窗口内下标。
@@ -287,6 +363,8 @@ object SessionPaging {
         var offset = 0L
         var count = 0
         var turns = 0
+        val tokens = ArrayList<Int>()
+        val roles = StringBuilder()
         try {
             while (offset + ZstdFrames.HEADER_BYTES <= len) {
                 val frame = readFrame(raf, offset, len) ?: break
@@ -303,9 +381,12 @@ object SessionPaging {
                         firstMno = counted.firstMno,
                         lastMno = counted.lastMno,
                         hasTrunc = counted.hasTrunc,
-                        hasUpd = counted.hasUpd
+                        hasUpd = counted.hasUpd,
+                        updMinMno = counted.updMinMno,
+                        updMaxMno = counted.updMaxMno
                     )
                 )
+                applyOps(tokens, roles, counted.ops)
                 count = counted.after
                 turns += counted.users
                 offset += ZstdFrames.HEADER_BYTES + frame.compressedLen
@@ -321,7 +402,9 @@ object SessionPaging {
             lastFrameOffset = frames.last().offset,
             frames = frames,
             totalMessages = count,
-            totalTurns = turns
+            totalTurns = turns,
+            messageTokens = tokens.toIntArray(),
+            roleCodes = roles.toString().toCharArray()
         )
     }
 
@@ -336,6 +419,8 @@ object SessionPaging {
         var offset = cached.fileLen
         var count = cached.totalMessages
         var turns = cached.totalTurns
+        val tokens = cached.messageTokens.toMutableList()
+        val roles = StringBuilder(String(cached.roleCodes))
         try {
             while (offset + ZstdFrames.HEADER_BYTES <= len) {
                 val frame = readFrame(raf, offset, len) ?: return null
@@ -354,9 +439,12 @@ object SessionPaging {
                         firstMno = counted.firstMno,
                         lastMno = counted.lastMno,
                         hasTrunc = false,
-                        hasUpd = counted.hasUpd
+                        hasUpd = counted.hasUpd,
+                        updMinMno = counted.updMinMno,
+                        updMaxMno = counted.updMaxMno
                     )
                 )
+                applyOps(tokens, roles, counted.ops)
                 count = counted.after
                 turns += counted.users
                 offset += ZstdFrames.HEADER_BYTES + frame.compressedLen
@@ -367,7 +455,15 @@ object SessionPaging {
             raf.close()
         }
         if (frames.size == cached.frames.size) return null
-        return Index(offset, frames.last().offset, frames, count, turns)
+        return Index(
+            offset,
+            frames.last().offset,
+            frames,
+            count,
+            turns,
+            tokens.toIntArray(),
+            roles.toString().toCharArray()
+        )
     }
 
     // ================= 分页读取 =================
@@ -399,7 +495,8 @@ object SessionPaging {
         // 单页硬上限：帧内可能一次带入远超 max 的条数时，仍从帧边界起（整帧不可分割），
         // 但若整帧本身就超过 max，截到尾部 max 条，保证不把首屏撑爆。
         val before = ordinalBefore(index, start)
-        return foldPage(sessionFile, index, start, index.frames.size - 1, before, index.totalMessages)
+        val indices = (start until index.frames.size).toList()
+        return foldPage(sessionFile, index, indices, before, index.totalMessages)
             ?: fullPage(sessionFile, max)
     }
 
@@ -416,10 +513,20 @@ object SessionPaging {
         if (start == end) return Page(emptyList(), start, total, start > 0)
         val firstFrame = frameOf(index, start)
         val rangeEnd = frameOf(index, end - 1)
-        // 只有「区间之后还有 upd」才必须折到末尾：用量回填写在收尾帧，跳过它就读到替换前的旧内容；
-        // 反之（没有任何晚到的替换）止于区间末帧，「加载更早」不必解尾部。
-        val lastFrame = if (hasUpdAfter(index, rangeEnd)) index.frames.size - 1 else rangeEnd
-        return foldPage(sessionFile, index, firstFrame, lastFrame, start, end)
+        // 先取区间自身覆盖的帧；之后的帧里只有确实更新了区间内序号的那些才需要一起折，
+        // 不再因为文件末尾存在任意一条 `msg.upd` 就把整段尾部重解一遍。
+        val indices = ArrayList<Int>(rangeEnd - firstFrame + 1)
+        for (i in firstFrame..rangeEnd) indices.add(i)
+        for (i in rangeEnd + 1 until index.frames.size) {
+            val info = index.frames[i]
+            if (!info.hasUpd) continue
+            if (info.updMinMno < 0 || info.updMaxMno < 0 ||
+                (info.updMinMno < end && info.updMaxMno >= start)
+            ) {
+                indices.add(i)
+            }
+        }
+        return foldPage(sessionFile, index, indices, start, end)
             ?: fullPage(sessionFile, total).let { page ->
                 // 全量兜底：按序号切片，位置口径与分页一致
                 val list = page?.messages.orEmpty()
@@ -443,20 +550,6 @@ object SessionPaging {
         return if (chosen >= 0) chosen else 0
     }
 
-    /**
-     * 第 [frame] 帧里第一条消息的绝对序号。
-     *
-     * 不能直接用「上一帧的累计条数」：该帧若含 `trunc`，累计数会被拉回去，
-     * 上一帧的 `msgsAfter` 就不再是本帧第一条的序号了。帧内第一条 `msg` 的 `mno` 才是准的。
-     */
-    /** [frame] 之后是否还有帧含 `msg.upd`（原位替换可能改写区间内的旧消息）。 */
-    private fun hasUpdAfter(index: Index, frame: Int): Boolean {
-        for (i in frame + 1 until index.frames.size) {
-            if (index.frames[i].hasUpd) return true
-        }
-        return false
-    }
-
     private fun ordinalBefore(index: Index, frame: Int): Int {
         val first = index.frames[frame].firstMno
         if (first >= 0) return first
@@ -464,22 +557,15 @@ object SessionPaging {
     }
 
     /**
-     * 折叠 `[firstFrame, lastFrame]` 里序号落在 `[from, to)` 的消息。
+     * 折叠 [frameIndices] 里序号落在 `[from, to)` 的消息；调用方保证帧集合已覆盖区间与命中它的更新帧。
      *
-     * `lastFrame` 一律传最后一帧：`msg.upd` 可能出现在更晚的帧里（用量回填就写在收尾那一帧），
-     * 提前收工会读到替换前的旧内容。代价是「加载更早」要把后面的帧也解一遍——
-     * 正确性优先，这一步等有实际性能数据再优化。
-     *
-     * 任何「需要区间之外才能算对」的情形都返回 null，由调用方回退全量：
-     * - 区间内有 `trunc`（回滚会作废此前的序号）；
-     * - 区间内有指向更早序号的 `msg.upd`；
-     * - 帧读不出来或解压失败。
+     * 区间外 `msg.upd` 不影响本段结果，直接略过；只有区间内出现 `trunc`、帧读不出来或序号断续时
+     * 才返回 null，由调用方回退全量读取。
      */
     private fun foldPage(
         sessionFile: File,
         index: Index,
-        firstFrame: Int,
-        lastFrame: Int,
+        frameIndices: List<Int>,
         from: Int,
         to: Int
     ): Page? {
@@ -490,7 +576,7 @@ object SessionPaging {
         }
         val out = ArrayList<ChatMessage>(to - from)
         try {
-            for (i in firstFrame..lastFrame) {
+            for (i in frameIndices) {
                 val info = index.frames[i]
                 if (info.hasTrunc) return null
                 val frame = readFrame(raf, info.offset, index.fileLen) ?: return null
@@ -513,13 +599,12 @@ object SessionPaging {
 
                         "msg.upd" -> {
                             val mno = obj.optInt("mno", -1)
-                            // 替换的是区间之外的消息：外面那段没有，折不出正确结果
-                            if (mno < from) return null
+                            // 区间外的替换不影响本段：本函数只保证 [from, to) 正确
+                            if (mno < from || mno >= to) continue
                             val message = obj.optJSONObject("m") ?: return null
                             val decoded = SessionStore.messageFromJson(message) ?: return null
                             val at = mno - from
                             if (at in out.indices) out[at] = decoded
-                            // 区间外的替换不关心：本函数只保证 [from, to) 正确
                         }
 
                         "trunc" -> return null
@@ -587,7 +672,10 @@ object SessionPaging {
         val lastMno: Int,
         val hasTrunc: Boolean,
         val hasUpd: Boolean,
-        val rawLen: Int
+        val rawLen: Int,
+        val ops: List<TokenOp>,
+        val updMinMno: Int,
+        val updMaxMno: Int
     )
 
     /** 数一帧：事件行数、新增消息、新增轮数，以及与 [before] 叠加后的累计条数。 */
@@ -600,6 +688,9 @@ object SessionPaging {
         var lastMno = -1
         var hasTrunc = false
         var hasUpd = false
+        var updMin = -1
+        var updMax = -1
+        val ops = ArrayList<TokenOp>()
         for (line in payload.split('\n')) {
             val trimmed = line.trim()
             if (trimmed.isEmpty()) continue
@@ -616,21 +707,70 @@ object SessionPaging {
                     // 一轮 = 一条 countsAsRound 的 user 消息：与状态行、洞察页同一口径
                     // （定时唤醒算一轮，计划按钮 / 后台结算 / peer 投递不算）
                     val m = obj.optJSONObject("m")
+                    val decoded = m?.let { SessionStore.messageFromJson(it) }
+                    ops.add(
+                        TokenOp.Add(
+                            tokens = decoded?.let { TokenEstimate.message(it) } ?: 0,
+                            role = TokenEstimate.roleCode(decoded?.role ?: (m?.optString("role", "") ?: ""))
+                        )
+                    )
                     if (m != null && m.optString("role", "") == "user") {
                         val programmatic = m.optBoolean("programmatic", false)
                         if (!programmatic || m.optString("origin", "") == "schedule") users++
                     }
                 }
 
-                "msg.upd" -> hasUpd = true
+                "msg.upd" -> {
+                    hasUpd = true
+                    val mno = obj.optInt("mno", -1)
+                    if (mno >= 0) {
+                        if (updMin < 0 || mno < updMin) updMin = mno
+                        if (mno > updMax) updMax = mno
+                        val decoded = obj.optJSONObject("m")?.let { SessionStore.messageFromJson(it) }
+                        if (decoded != null) {
+                            ops.add(
+                                TokenOp.Update(
+                                    mno = mno,
+                                    tokens = TokenEstimate.message(decoded),
+                                    role = TokenEstimate.roleCode(decoded.role)
+                                )
+                            )
+                        }
+                    }
+                }
                 "trunc" -> {
                     hasTrunc = true
-                    count = obj.optInt("keep", count)
+                    val keep = obj.optInt("keep", count)
+                    count = keep
+                    ops.add(TokenOp.Truncate(keep))
                 }
             }
         }
         return Counted(lines, msgs, users, count, firstMno, lastMno, hasTrunc, hasUpd,
-            payload.toByteArray(Charsets.UTF_8).size)
+            payload.toByteArray(Charsets.UTF_8).size, ops, updMin, updMax)
+    }
+
+    /** 把一帧的增量操作应用到逐条估算数组；索引与正文使用同一组消息序号。 */
+    private fun applyOps(tokens: MutableList<Int>, roles: StringBuilder, ops: List<TokenOp>) {
+        for (op in ops) {
+            when (op) {
+                is TokenOp.Add -> {
+                    tokens.add(op.tokens)
+                    roles.append(op.role)
+                }
+                is TokenOp.Update -> {
+                    if (op.mno in tokens.indices) {
+                        tokens[op.mno] = op.tokens
+                        roles.setCharAt(op.mno, op.role)
+                    }
+                }
+                is TokenOp.Truncate -> {
+                    val keep = op.keep.coerceIn(0, tokens.size)
+                    while (tokens.size > keep) tokens.removeAt(tokens.lastIndex)
+                    if (roles.length > keep) roles.setLength(keep)
+                }
+            }
+        }
     }
 
     // ================= 索引落盘 =================
@@ -657,17 +797,25 @@ object SessionPaging {
                         firstMno = f.optInt("fm", -1),
                         lastMno = f.optInt("lm", -1),
                         hasTrunc = f.optBoolean("tr", false),
-                        hasUpd = f.optBoolean("up", false)
+                        hasUpd = f.optBoolean("up", false),
+                        updMinMno = f.optInt("ud0", -1),
+                        updMaxMno = f.optInt("ud1", -1)
                     )
                 )
             }
             if (frames.isEmpty()) return null
+            val total = obj.optInt("total", 0)
+            val tokens = parseTokens(obj.optString("tk", ""))
+            val roles = obj.optString("rl", "").toCharArray()
+            if (tokens.size != total || roles.size != total) return null
             Index(
                 fileLen = obj.getLong("len"),
                 lastFrameOffset = obj.getLong("last"),
                 frames = frames,
-                totalMessages = obj.optInt("total", 0),
-                totalTurns = obj.optInt("turns", 0)
+                totalMessages = total,
+                totalTurns = obj.optInt("turns", 0),
+                messageTokens = tokens,
+                roleCodes = roles
             )
         } catch (e: Exception) {
             FileLog.log(TAG, "索引读取失败，按缺失处理：" + file.name + "：" + describe(e))
@@ -693,6 +841,8 @@ object SessionPaging {
                         .put("lm", f.lastMno)
                         .put("tr", f.hasTrunc)
                         .put("up", f.hasUpd)
+                        .put("ud0", f.updMinMno)
+                        .put("ud1", f.updMaxMno)
                 )
             }
             val obj = JSONObject()
@@ -701,6 +851,8 @@ object SessionPaging {
                 .put("last", index.lastFrameOffset)
                 .put("total", index.totalMessages)
                 .put("turns", index.totalTurns)
+                .put("tk", index.messageTokens.joinToString(","))
+                .put("rl", String(index.roleCodes))
                 .put("frames", frames)
             val tmp = File(file.parentFile, file.name + ".tmp")
             file.parentFile?.mkdirs()
@@ -723,6 +875,12 @@ object SessionPaging {
         val c = source[offset + 2].toInt() and 0xFF
         val d = source[offset + 3].toInt() and 0xFF
         return (a or (b shl 8) or (c shl 16) or (d shl 24)).toLong() and 0xFFFFFFFFL
+    }
+
+    private fun parseTokens(raw: String): IntArray {
+        if (raw.isEmpty()) return IntArray(0)
+        val parts = raw.split(',')
+        return IntArray(parts.size) { parts[it].toIntOrNull() ?: 0 }
     }
 
     private fun describe(e: Throwable): String = e.message ?: e.javaClass.simpleName

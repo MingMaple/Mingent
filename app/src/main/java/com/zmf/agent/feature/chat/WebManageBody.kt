@@ -1,12 +1,12 @@
 package com.zmf.agent.feature.chat
 
 import android.content.Context
-import android.webkit.WebStorage
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -39,6 +39,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Rect
@@ -64,6 +65,7 @@ import com.zmf.agent.uikit.common.noticeName
 import com.zmf.agent.uikit.common.saltRowClickable
 import com.zmf.agent.uikit.components.salt.SaltSwitch
 import com.zmf.agent.uikit.icons.DshIcons
+import com.zmf.agent.uikit.icons.ChevronDownIcon
 import com.zmf.agent.uikit.theme.UiColors
 import com.zmf.agent.core.store.DownloadRecord
 import com.zmf.agent.core.store.DownloadStore
@@ -93,7 +95,7 @@ private data class PendingConfirm(
  * web 新标签页（原「管理页」）的正文。
  *
  * 信息架构为两层：一级页放各分组的入口与真实计数（高频可见、低频清单不平铺），
- * 下载、浏览记录、Cookie 与登录数据、书签与浏览器设置各有二级页；无痕窗口在一级直接建标签。
+ * 下载、浏览记录、站点数据、书签与浏览器设置各有二级页；无痕窗口在一级直接建标签。
  * 进入路径一级→二级 1 步，二级内不再有第三层（Cookie 站点展开是页内展开）。
  * 返回键先退二级页（选择态先退选择态），再走浏览页既有返回链。
  *
@@ -109,16 +111,20 @@ internal fun WebManageBody(
     // 全局清单版本：删除、恢复、清除后自增，一级摘要与当前二级页都重读
     var epoch by remember { mutableIntStateOf(0) }
     val sessionId = BrowserState.ownerSessionId
-    val incognitoMode = remember { BrowserHolder.incognitoModeLabel }
+    LaunchedEffect(Unit) { BrowserHolder.refreshProfileSupport() }
 
-    val downloads = remember(epoch) {
-        DownloadStore.entries(context).filter { it.scope == DownloadHub.SCOPE_BROWSER }
+    val downloads = remember(epoch, sessionId) {
+        adoptLegacyBrowserDownloads(context, sessionId)
+        DownloadStore.entries(context).filter {
+            it.scope == DownloadHub.SCOPE_BROWSER && belongsToWebScope(it.sessionId, sessionId)
+        }
     }
-    val history = remember(epoch, sessionId) { WebHistoryStore.entries(context, sessionId) }
+    val history = remember(epoch) { WebHistoryStore.entries(context) }
     val bookmarks = remember(epoch) { WebBookmarkStore.entries(context) }
-    val cookieSites = remember(epoch, history) {
-        (history.map { browserHostOf(it.url) } + WebCookieHostStore.hosts(context))
-            .filter { it.isNotBlank() }
+    val cookieSites = remember(epoch, sessionId) {
+            (BrowserState.tabsInScope(sessionId).map { browserHostOf(it.url) } +
+                WebCookieHostStore.hosts(context, sessionId))
+            .filterNot { isInternalCookieHost(it) }
             .distinct()
     }
 
@@ -133,7 +139,8 @@ internal fun WebManageBody(
             cookieSiteCount = cookieSites.size,
             bookmarkCount = bookmarks.size,
             bookmarks = bookmarks,
-            incognitoMode = incognitoMode,
+            sessionId = sessionId,
+            incognitoActive = BrowserState.incognitoActiveFor(sessionId),
             onOpenIncognito = onOpenIncognito,
             onOpen = { section = it }
         )
@@ -141,6 +148,7 @@ internal fun WebManageBody(
         ManageSection.DOWNLOADS -> DownloadPage(
             modifier = modifier,
             context = context,
+            sessionId = sessionId,
             entries = downloads,
             onChanged = { epoch++ },
             onBack = { section = null }
@@ -157,6 +165,7 @@ internal fun WebManageBody(
 
         ManageSection.DATA -> CookiePage(
             modifier = modifier,
+            sessionId = sessionId,
             sites = cookieSites,
             version = epoch,
             onChanged = { epoch++ },
@@ -174,6 +183,7 @@ internal fun WebManageBody(
         ManageSection.SETTINGS -> BrowserSettingsPage(
             modifier = modifier,
             context = context,
+            sessionId = sessionId,
             onBack = { section = null }
         )
     }
@@ -189,7 +199,8 @@ private fun LevelOne(
     cookieSiteCount: Int,
     bookmarkCount: Int,
     bookmarks: List<WebBookmarkEntry>,
-    incognitoMode: String,
+    sessionId: String,
+    incognitoActive: Boolean,
     onOpenIncognito: () -> Unit,
     onOpen: (ManageSection) -> Unit
 ) {
@@ -242,19 +253,24 @@ private fun LevelOne(
         if (bookmarks.isEmpty()) {
             item(key = "bookmarkEmpty") { EmptyRow("还没有书签。打开网页后，从右上角菜单加入收藏。") }
         } else {
-            // 快捷格最多两行（8 枚），全部书签在「管理」页
-            items(bookmarks.chunked(4).take(2)) { row ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    row.forEach { entry ->
-                        BookmarkTile(
-                            entry = entry,
-                            modifier = Modifier.weight(1f)
-                        ) { BrowserHolder.open(context, entry.url, activate = true) }
+            item(key = "bookmarkRow") {
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    val capacity = bookmarkHomeCapacity(maxWidth.value)
+                    val shown = bookmarks.take(capacity).filter { it.homeVisible }
+                    if (shown.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            shown.forEach { entry ->
+                                BookmarkTile(
+                                    entry = entry,
+                                    modifier = Modifier.weight(1f)
+                                ) { BrowserHolder.open(context, entry.url, activate = true) }
+                            }
+                            repeat(capacity - shown.size) { Spacer(Modifier.weight(1f)) }
+                        }
                     }
-                    repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
                 }
             }
         }
@@ -279,7 +295,7 @@ private fun LevelOne(
                 ) { onOpen(ManageSection.HISTORY) }
                 StartTile(
                     icon = DshIcons.Cookie,
-                    title = "Cookie",
+                    title = "站点数据",
                     detail = if (cookieSiteCount == 0) "还没有数据" else "$cookieSiteCount 个站点",
                     modifier = Modifier.weight(1f)
                 ) { onOpen(ManageSection.DATA) }
@@ -296,25 +312,16 @@ private fun LevelOne(
                     icon = DshIcons.Eye,
                     title = "无痕窗口",
                     detail = "不留浏览记录",
+                    selected = incognitoActive,
                     modifier = Modifier.weight(1f)
                 ) { onOpenIncognito() }
                 StartTile(
                     icon = DshIcons.Gear,
                     title = "浏览器设置",
-                    detail = if (WebBrowserPrefs.desktopMode(context)) "电脑模式开" else "电脑模式关",
+                    detail = if (WebBrowserPrefs.desktopMode(context, sessionId)) "电脑模式开" else "电脑模式关",
                     modifier = Modifier.weight(1f)
                 ) { onOpen(ManageSection.SETTINGS) }
             }
-        }
-        item(key = "incognitoNote") {
-            Text(
-                text = "隔离方式：" + incognitoMode,
-                modifier = Modifier.padding(horizontal = 4.dp),
-                fontSize = 11.sp,
-                color = UiColors.subText,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
         }
     }
 }
@@ -326,11 +333,12 @@ private fun StartTile(
     title: String,
     detail: String,
     modifier: Modifier = Modifier,
+    selected: Boolean = false,
     onClick: () -> Unit
 ) {
     Surface(
         shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surface,
+        color = if (selected) UiColors.rowSelected else MaterialTheme.colorScheme.surface,
         modifier = modifier.saltRowClickable(RoundedCornerShape(16.dp), onClick = onClick)
     ) {
         Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp)) {
@@ -344,6 +352,7 @@ private fun StartTile(
             Text(
                 text = title,
                 fontSize = 12.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -632,6 +641,7 @@ private fun RowAction(text: String, color: Color, onClick: () -> Unit) {
 private fun DownloadPage(
     modifier: Modifier,
     context: Context,
+    sessionId: String,
     entries: List<DownloadRecord>,
     onChanged: () -> Unit,
     onBack: () -> Unit
@@ -652,7 +662,9 @@ private fun DownloadPage(
     // 页面可见期间每秒重读记录并算一次状态；离开本页协程即取消，不留后台开销
     LaunchedEffect(tick) {
         val (fresh, map) = withContext(Dispatchers.IO) {
-            val list = DownloadStore.entries(context).filter { it.scope == DownloadHub.SCOPE_BROWSER }
+            val list = DownloadStore.entries(context).filter {
+                it.scope == DownloadHub.SCOPE_BROWSER && belongsToWebScope(it.sessionId, sessionId)
+            }
             list to list.associate { it.id to downloadStateOf(context, it) }
         }
         liveEntries = fresh
@@ -695,7 +707,7 @@ private fun DownloadPage(
             DownloadHub.resume(context, entry.id)
         } else {
             // 旧系统下载记录：用原地址与原名新建一个自管任务，再删掉旧记录
-            BrowserHolder.downloadAgain(context, entry.url, entry.name)
+            BrowserHolder.downloadAgain(context, entry.url, entry.name, sessionId)
             DownloadHub.removeRecord(context, listOf(entry))
         }
         onChanged()
@@ -704,7 +716,7 @@ private fun DownloadPage(
     fun cancelEntry(entry: DownloadRecord) {
         confirm = PendingConfirm(
             title = "取消下载",
-            message = "未完成的下载会被取消，已下载的部分不会保留。",
+            message = "未完成的下载会被取消，已下载的部分不会保留；此操作无法撤销。",
             label = "取消下载"
         ) {
             DownloadHub.cancelAndRemove(context, listOf(entry))
@@ -733,7 +745,7 @@ private fun DownloadPage(
         if (hasRunning) {
             confirm = PendingConfirm(
                 title = "删除所选下载",
-                message = "其中有正在进行的下载，删除记录会同时取消任务；已下载到设备上的文件不受影响。",
+                message = "其中有正在执行的下载，删除记录会同时取消任务；已下载到设备上的文件不受影响。",
                 label = "删除"
             ) {
                 DownloadHub.cancelAndRemove(context, targets)
@@ -829,6 +841,12 @@ private fun DownloadPage(
     if (target != null && anchor != null) {
         val status = statuses[target.id]
         SaltMenuPopover(anchor = anchor, onDismiss = { menuEntry = null }) {
+            SaltMenuRow("多选") {
+                menuEntry = null
+                selecting = true
+                selected.clear()
+                selected.add(target.id)
+            }
             if (status?.isDone == true) {
                 SaltMenuRow("打开") { menuEntry = null; if (!openDownloadedFile(context, target)) NoticeCenter.info("无法打开这个文件，可能已被移除") }
                 SaltMenuRow("复制链接") { menuEntry = null; copyToClipboard(context, target.url); NoticeCenter.info("已复制下载链接") }
@@ -914,12 +932,14 @@ private fun DownloadRow(
         },
         modifier = Modifier.onGloballyPositioned { bounds = it.boundsInRoot() },
         trailing = {
-            when (status?.phase) {
-                DownloadPhase.DONE -> RowAction("打开", UiColors.accentFg, onOpen)
-                DownloadPhase.FAILED -> RowAction("重试", UiColors.accentFg, onRetry)
-                DownloadPhase.RUNNING, DownloadPhase.PENDING -> RowAction("暂停", UiColors.subText, onPause)
-                DownloadPhase.PAUSED -> RowAction("继续", UiColors.accentFg, onResume)
-                else -> {}
+            if (!selecting) {
+                when (status?.phase) {
+                    DownloadPhase.DONE -> RowAction("打开", UiColors.accentFg, onOpen)
+                    DownloadPhase.FAILED -> RowAction("重试", UiColors.accentFg, onRetry)
+                    DownloadPhase.RUNNING, DownloadPhase.PENDING -> RowAction("暂停", UiColors.subText, onPause)
+                    DownloadPhase.PAUSED -> RowAction("继续", UiColors.accentFg, onResume)
+                    else -> {}
+                }
             }
         }
     ) {
@@ -979,7 +999,7 @@ private fun HistoryPage(
 
     fun delete(targets: List<WebHistoryEntry>) {
         if (targets.isEmpty()) return
-        WebHistoryStore.removeMany(context, sessionId, targets)
+        WebHistoryStore.removeMany(context, targets)
         onChanged()
         val label = if (targets.size == 1) {
             noticeName(targets.first().title.ifBlank { browserHostOf(targets.first().url) })
@@ -987,7 +1007,7 @@ private fun HistoryPage(
             "${targets.size} 项"
         }
         NoticeCenter.undo("已删除浏览记录 " + label) {
-            WebHistoryStore.restore(context, sessionId, targets)
+            WebHistoryStore.restore(context, targets)
             onChanged()
         }
     }
@@ -1075,32 +1095,46 @@ private fun HistoryPage(
     }
 }
 
-// ── Cookie 与登录数据页 ──
+// ── 站点数据页 ──
 
 @Composable
 private fun CookiePage(
     modifier: Modifier,
+    sessionId: String,
     sites: List<String>,
     version: Int,
     onChanged: () -> Unit,
     onBack: () -> Unit
 ) {
+    val context = LocalContext.current
+    val cookieManager = remember(sessionId, BrowserHolder.profileSupported) {
+        BrowserHolder.cookieManagerFor(sessionId)
+    }
+    val webStorage = remember(sessionId, BrowserHolder.profileSupported) {
+        BrowserHolder.webStorageFor(sessionId)
+    }
     var expanded by remember { mutableStateOf<String?>(null) }
     var confirm by remember { mutableStateOf<PendingConfirm?>(null) }
     // 每站点 Cookie 名单：随数据版本（onChanged 后的重组）重读
-    val pairsBySite = remember(version, sites) { sites.associateWith { cookiePairsOf(it) } }
+    val pairsBySite = remember(version, sites, cookieManager) {
+        sites.associateWith { cookiePairsOf(it, cookieManager) }
+    }
+    // 每站点已识别的登录 Cookie 名称记录；值在能取得时从 CookieManager 当前条目里取
+    val loginBySite = remember(version, sites, sessionId) {
+        sites.associateWith { WebLoginCookieStore.entries(context, sessionId, it) }
+    }
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
     ) {
-        item(key = "header") { SubpageHeader(title = "Cookie 与登录数据", onBack = onBack) }
+        item(key = "header") { SubpageHeader(title = "站点数据", onBack = onBack) }
         if (sites.isEmpty()) {
             item(key = "empty") { EmptyRow("还没有可管理的站点数据。") }
         } else {
             item(key = "note") {
                 Text(
-                    text = "Cookie 名单只显示网页可读的项；HttpOnly 项属于「清除全部」的范围。",
+                    text = "Cookie 列表来自系统 Cookie 管理器。",
                     modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
                     fontSize = 11.sp,
                     color = UiColors.subText
@@ -1108,6 +1142,7 @@ private fun CookiePage(
             }
             items(sites, key = { it }) { host ->
                 val pairs = pairsBySite[host].orEmpty()
+                val logins = loginBySite[host].orEmpty()
                 val open = expanded == host
                 Surface(
                     shape = RoundedCornerShape(16.dp),
@@ -1136,7 +1171,11 @@ private fun CookiePage(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = if (pairs.isEmpty()) "没有可读的 Cookie" else "${pairs.size} 条 Cookie",
+                                    text = if (pairs.isEmpty() && logins.isEmpty()) {
+                                        "没有 Cookie"
+                                    } else {
+                                        "Cookie ${pairs.size} 条 · 登录 ${logins.size} 条"
+                                    },
                                     fontSize = 11.sp,
                                     color = UiColors.subText
                                 )
@@ -1144,10 +1183,12 @@ private fun CookiePage(
                             RowAction("清除此站", UiColors.subText) {
                                 confirm = PendingConfirm(
                                     title = "清除此站的 Cookie",
-                                    message = "该网站需要重新登录；HttpOnly Cookie 不在其中，必要时用「清除全部 Cookie」。",
+                                    message = "将对该站 Cookie 列表中的条目与已识别的登录 Cookie 发送过期指令；删除后可能需要重新登录，且无法撤销。",
                                     label = "清除"
                                 ) {
-                                    pairs.forEach { expireCookie(host, it.name) }
+                                    pairs.forEach { expireCookie(host, it.name, cookieManager) }
+                                    logins.forEach { expireLoginCookie(host, it.name, it.paths, cookieManager) }
+                                    WebLoginCookieStore.clearHost(context, sessionId, host)
                                     onChanged()
                                 }
                             }
@@ -1179,10 +1220,10 @@ private fun CookiePage(
                                     RowAction("删除", MaterialTheme.colorScheme.error) {
                                         confirm = PendingConfirm(
                                             title = "删除这条 Cookie",
-                                            message = "删除后该网站可能需要重新登录，删除无法撤销。",
+                                            message = "删除后可能需要重新登录，且无法撤销。",
                                             label = "删除"
                                         ) {
-                                            expireCookie(host, pair.name)
+                                            expireCookie(host, pair.name, cookieManager)
                                             onChanged()
                                         }
                                     }
@@ -1190,7 +1231,61 @@ private fun CookiePage(
                             }
                             if (pairs.isEmpty()) {
                                 Text(
-                                    text = "这个站点目前没有可读的 Cookie。",
+                                    text = "系统 Cookie 管理器目前没有返回这个站点的 Cookie。",
+                                    modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
+                                    fontSize = 11.sp,
+                                    color = UiColors.subText
+                                )
+                            }
+                            Text(
+                                text = "登录 Cookie",
+                                modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 2.dp),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "由页面脚本不可读的 Cookie 识别。",
+                                modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 6.dp),
+                                fontSize = 11.sp,
+                                color = UiColors.subText
+                            )
+                            logins.forEach { entry ->
+                                val value = pairs.firstOrNull { it.name == entry.name }?.value
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 12.dp, end = 4.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = entry.name,
+                                            fontSize = 12.sp,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = (if (value != null) "值：" + value.ifBlank { "（空值）" } else "未取得值") +
+                                                " · 最近捕获 " + formatTime(entry.capturedAt),
+                                            fontSize = 11.sp,
+                                            color = UiColors.subText,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    RowAction("清除", MaterialTheme.colorScheme.error) {
+                                        expireLoginCookie(host, entry.name, entry.paths, cookieManager)
+                                        WebLoginCookieStore.remove(context, sessionId, host, entry.name)
+                                        onChanged()
+                                        NoticeCenter.info("已发送过期指令；若站点仍处于登录状态，请使用清除全部 Cookie")
+                                    }
+                                }
+                            }
+                            if (logins.isEmpty()) {
+                                Text(
+                                    text = "尚未识别出登录 Cookie。",
                                     modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
                                     fontSize = 11.sp,
                                     color = UiColors.subText
@@ -1205,17 +1300,19 @@ private fun CookiePage(
             Column(modifier = Modifier.padding(top = 10.dp, bottom = 2.dp)) {
                 ManageActionRow(
                     title = "清除全部 Cookie",
-                    detail = "所有网站的登录状态会被移除，重新打开网站需要重新登录"
+                    detail = "所有网站将退出登录，需要重新登录"
                 ) {
                     confirm = PendingConfirm(
                         title = "清除全部 Cookie",
-                        message = "所有网站的登录状态会被移除，重新打开网站需要重新登录。",
+                        message = "所有网站将退出登录，需要重新登录；此操作无法撤销。",
                         label = "清除"
                     ) {
                         runCatching {
-                            android.webkit.CookieManager.getInstance().removeAllCookies(null)
-                            android.webkit.CookieManager.getInstance().flush()
+                            cookieManager.removeAllCookies(null)
+                            cookieManager.flush()
                         }
+                        WebCookieHostStore.clear(context, sessionId)
+                        WebLoginCookieStore.clearScope(context, sessionId)
                         expanded = null
                         onChanged()
                         NoticeCenter.info("已清除全部 Cookie")
@@ -1227,14 +1324,14 @@ private fun CookiePage(
             Column(modifier = Modifier.padding(top = 2.dp)) {
                 ManageActionRow(
                     title = "清除网页存储",
-                    detail = "localStorage 与缓存数据库一并清空，网页回到首次访问状态"
+                    detail = "清空网页本地数据，回到首次访问状态"
                 ) {
                     confirm = PendingConfirm(
                         title = "清除网页存储",
-                        message = "localStorage 与缓存数据库会一并清空，网页回到首次访问状态。",
+                        message = "清空网页本地数据，回到首次访问状态；此操作无法撤销。",
                         label = "清除"
                     ) {
-                        runCatching { WebStorage.getInstance().deleteAllData() }
+                        runCatching { webStorage.deleteAllData() }
                         onChanged()
                         NoticeCenter.info("已清除网页存储")
                     }
@@ -1285,12 +1382,13 @@ private fun BookmarkPage(
 
     fun delete(targets: List<WebBookmarkEntry>) {
         if (targets.isEmpty()) return
-        val removed = WebBookmarkStore.removeAll(context, targets)
+        val removed = WebBookmarkStore.removeAllWithPositions(context, targets)
         onChanged()
-        val label = if (removed.size == 1) noticeName(removed.first().title.ifBlank { browserHostOf(removed.first().url) })
+        val removedEntries = removed.map { it.second }
+        val label = if (removedEntries.size == 1) noticeName(removedEntries.first().title.ifBlank { browserHostOf(removedEntries.first().url) })
         else "${removed.size} 项"
         NoticeCenter.undo("已删除书签 " + label) {
-            WebBookmarkStore.restore(context, removed)
+            WebBookmarkStore.restoreWithPositions(context, removed)
             onChanged()
         }
     }
@@ -1301,10 +1399,12 @@ private fun BookmarkPage(
         word.isEmpty() || e.title.contains(word, ignoreCase = true) || e.url.contains(word, ignoreCase = true)
     }
 
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
-    ) {
+    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        val capacity = bookmarkHomeCapacity(maxWidth.value)
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp)
+        ) {
         item(key = "header") {
             SubpageHeader(
                 title = "书签",
@@ -1352,7 +1452,23 @@ private fun BookmarkPage(
                             selecting = true
                         },
                         trailing = {
-                            if (!selecting) {
+                            if (selecting) {
+                                val fullIndex = entries.indexOfFirst { it.url == entry.url }
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    if (fullIndex in 0 until capacity) {
+                                        BookmarkHomeDotButton(
+                                            selected = entry.homeVisible,
+                                            onClick = {
+                                                WebBookmarkStore.setHomeVisible(context, entry.url, !entry.homeVisible)
+                                                onChanged()
+                                            }
+                                        )
+                                    }
+                                    BookmarkMoveUpButton(enabled = fullIndex > 0) {
+                                        if (WebBookmarkStore.moveUp(context, entry.url)) onChanged()
+                                    }
+                                }
+                            } else {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     RowAction("编辑", UiColors.subText) { renameTarget = entry }
                                     DeleteIconButton { delete(listOf(entry)) }
@@ -1379,6 +1495,7 @@ private fun BookmarkPage(
             }
         }
     }
+    }
 
     renameTarget?.let { target ->
         BookmarkEditDialog(
@@ -1389,6 +1506,43 @@ private fun BookmarkPage(
                 renameTarget = null
                 onChanged()
             }
+        )
+    }
+}
+
+/** 书签主页显示圆点：仅在前 N 枚范围出现；选中态只改底色与描边，不染文字。 */
+@Composable
+private fun BookmarkHomeDotButton(selected: Boolean, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(34.dp)
+            .saltRowClickable(RoundedCornerShape(10.dp), onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier
+                .size(14.dp)
+                .clip(CircleShape)
+                .background(if (selected) UiColors.accentFg else Color.Transparent)
+                .border(1.5.dp, if (selected) UiColors.accentFg else UiColors.subText, CircleShape)
+        )
+    }
+}
+
+/** 书签上移一格：首行禁用；箭头用现有下箭头图标旋转 180 度，避免引入字体字形。 */
+@Composable
+private fun BookmarkMoveUpButton(enabled: Boolean, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(34.dp)
+            .saltRowClickable(RoundedCornerShape(10.dp), enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = ChevronDownIcon,
+            contentDescription = "上移一格",
+            modifier = Modifier.size(16.dp).rotate(180f),
+            tint = if (enabled) UiColors.subText else UiColors.subText.copy(alpha = 0.35f)
         )
     }
 }
@@ -1500,10 +1654,10 @@ private fun BookmarkEditDialog(
 private fun BrowserSettingsPage(
     modifier: Modifier,
     context: Context,
+    sessionId: String,
     onBack: () -> Unit
 ) {
-    var desktop by remember { mutableStateOf(WebBrowserPrefs.desktopMode(context)) }
-    var dir by remember { mutableStateOf(WebBrowserPrefs.downloadDir(context)) }
+    var desktop by remember { mutableStateOf(WebBrowserPrefs.desktopMode(context, sessionId)) }
     var engine by remember { mutableStateOf(WebBrowserPrefs.searchEngine(context)) }
     var clearOnExit by remember { mutableStateOf(WebBrowserPrefs.clearOnExit(context)) }
     var addEngineOpen by remember { mutableStateOf(false) }
@@ -1650,66 +1804,14 @@ private fun BrowserSettingsPage(
                 checked = desktop
             ) { on ->
                 desktop = on
-                BrowserHolder.setDesktopMode(context, on)
-            }
-        }
-        item(key = "s2") { SectionHeader("下载") }
-        item(key = "dir") {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surface,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-                    Text(
-                        text = "下载目录",
-                        fontSize = 13.sp,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                    Spacer(Modifier.size(2.dp))
-                    Text(
-                        text = "文件保存到公共「下载」目录下的位置",
-                        fontSize = 11.sp,
-                        color = UiColors.subText
-                    )
-                    Spacer(Modifier.size(4.dp))
-                    listOf(
-                        WebBrowserPrefs.DOWNLOAD_DIR_ROOT to "下载",
-                        WebBrowserPrefs.DOWNLOAD_DIR_MINGENT to "下载/Mingent"
-                    ).forEach { (value, label) ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .saltRowClickable(RoundedCornerShape(10.dp)) {
-                                    dir = value
-                                    WebBrowserPrefs.setDownloadDir(context, value)
-                                }
-                                .heightIn(min = 40.dp)
-                                .padding(horizontal = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = DshIcons.Check,
-                                contentDescription = if (dir == value) "已选中" else null,
-                                modifier = Modifier.size(14.dp),
-                                tint = if (dir == value) UiColors.accentFg else Color.Transparent
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = label,
-                                fontSize = 13.sp,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                    }
-                }
+                BrowserHolder.setDesktopMode(context, sessionId, on)
             }
         }
         item(key = "s3") { SectionHeader("隐私") }
         item(key = "clearOnExit") {
             SettingSwitchCard(
                 title = "退出时清除数据",
-                detail = "关闭全部网页标签或从最近任务划掉应用时，清除 Cookie、网页存储、浏览记录与下载记录；书签与已下载的文件保留",
+                detail = "清除浏览器数据；书签与文件保留",
                 checked = clearOnExit
             ) { on ->
                 clearOnExit = on

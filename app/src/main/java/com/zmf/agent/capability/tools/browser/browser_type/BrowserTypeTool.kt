@@ -4,11 +4,13 @@ import com.zmf.agent.capability.port.DomAction
 import com.zmf.agent.capability.tools.Tool
 import com.zmf.agent.capability.tools.ToolContext
 import com.zmf.agent.capability.tools.ToolResult
+import com.zmf.agent.capability.tools.PathAccess
 import com.zmf.agent.capability.tools.browser.support.control
 import com.zmf.agent.capability.tools.browser.support.tabId
 import com.zmf.agent.capability.tools.browser.support.textOrNull
 import com.zmf.agent.capability.tools.browser.support.toToolResult
 import com.zmf.agent.capability.tools.browser.support.unavailable
+import com.zmf.agent.capability.tools.browser.support.webTagSessionId
 import com.zmf.agent.core.model.PermissionLevel
 import org.json.JSONObject
 
@@ -53,14 +55,15 @@ class BrowserTypeTool : Tool {
         }
         val web = control() ?: return unavailable()
         return web.act(
-            ctx.sessionId,
+            ctx.webTagSessionId(),
             args.tabId(),
             DomAction.TypeText(
                 ref = ref,
                 text = args.optString("text", ""),
                 clear = args.optBoolean("clear", true),
                 submit = args.optBoolean("submit", false)
-            )
+            ),
+            allowPublicDownload = PathAccess.canWritePublicDownload(ctx)
         ).toToolResult()
     }
 }

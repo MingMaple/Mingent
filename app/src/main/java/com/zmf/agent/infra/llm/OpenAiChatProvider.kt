@@ -85,7 +85,7 @@ class OpenAiChatProvider(
                 }
                 val source = response.body?.source()
                 if (source == null) {
-                    emit(LlmEvent.Failed(-1, "服务端没有返回内容，请稍后重试", LlmFailureCodes.EMPTY_RESPONSE))
+                    emit(LlmEvent.Failed(-1, "服务端没有返回内容，请重试", LlmFailureCodes.EMPTY_RESPONSE))
                     return@use
                 }
                 var finishReason: String? = null

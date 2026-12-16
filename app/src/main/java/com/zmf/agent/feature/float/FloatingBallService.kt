@@ -143,7 +143,7 @@ class FloatingBallService : Service() {
         private const val EXPANDED_FLAGS = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
             WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
 
-        /** 用户从应用内点击「悬浮小窗」时传入 expand = true：直接展开为小窗，而非先显示球。 */
+        /** 用户从应用内点击「悬浮小窗」时传入 expand = true：直接展开为小窗，不先显示球。 */
         fun start(context: Context, expand: Boolean = false) {
             // 同步记录「本次需直接展开」：服务可能已在运行，仅在 onCreate 中读取 Intent 会遗漏；
             // 且 Service.getIntent() 在本工程编译期无法解析（实测 Unresolved），因此使用静态标记。
@@ -653,7 +653,7 @@ class FloatingBallService : Service() {
     /** 「回主页」：通过 FLAG_ACTIVITY_NEW_TASK 返回 MainActivity，复用已有任务（不重建，聊天记录保留）。 */
     private fun openApp() {
         runCatching {
-            // 使用类名而非 MainActivity::class.java：feature 层不应依赖装配层的 Activity。
+            // 使用类名而不是 MainActivity::class.java：feature 层不应依赖装配层的 Activity。
             // 全工程仅两处此类字符串耦合（此处与 Notifier），修改 MainActivity 的包名或类名时需同时搜索两处。
             startActivity(
                 Intent().setClassName(this, com.zmf.agent.core.AppEntry.ACTIVITY)
@@ -728,7 +728,7 @@ class FloatingBallService : Service() {
      * 将球心对齐到当前小窗中心。
      *
      * 使用 expandedLeftX、expandedBaseY、windowWidthPx、windowHeightPx 四个逻辑值，
-     * 而非直接读取 lp：lp 中可能仍为球尺寸（展开参数延后 100ms 写入），
+     * 不直接读取 lp：lp 中可能仍为球尺寸（展开参数延后 100ms 写入），
      * 也可能包含 IME 顶起的临时 y 偏移，直接读取会导致球心计算错误。
      */
     private fun syncBallCenterToWindowCenter() {

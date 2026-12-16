@@ -60,7 +60,7 @@ data class Notice(
 /**
  * 提示通道。
  *
- * 单例而非 CompositionLocal：调用点多为普通函数，取不到组合。
+ * 单例而不是 CompositionLocal：调用点多为普通函数，取不到组合。
  */
 object NoticeCenter {
 

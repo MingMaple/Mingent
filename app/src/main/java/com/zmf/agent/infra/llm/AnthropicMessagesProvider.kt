@@ -133,7 +133,7 @@ class AnthropicMessagesProvider(
                     }
                     val source = response.body?.source()
                     if (source == null) {
-                        emit(LlmEvent.Failed(-1, "服务端没有返回内容，请稍后重试", LlmFailureCodes.EMPTY_RESPONSE))
+                        emit(LlmEvent.Failed(-1, "服务端没有返回内容，请重试", LlmFailureCodes.EMPTY_RESPONSE))
                         return@use
                     }
 
@@ -260,7 +260,7 @@ class AnthropicMessagesProvider(
                     }
                     if (!errorEmitted && stopReason == null) {
                         // 流被对端直接关闭且没有任何收尾事件：按空响应处理，交给上层重试
-                        emit(LlmEvent.Failed(-1, "服务端提前结束了响应，请稍后重试", LlmFailureCodes.EMPTY_RESPONSE))
+                        emit(LlmEvent.Failed(-1, "服务端提前结束了响应，请重试", LlmFailureCodes.EMPTY_RESPONSE))
                     }
                 }
                 if (!retry) return@flow
@@ -378,7 +378,7 @@ class AnthropicMessagesProvider(
             val bytes = runCatching { Base64.decode(parsed.second, Base64.DEFAULT) }.getOrNull()
                 ?: return fallbackToInline(urls.size, index, "图片数据无法解析")
             val fileId = DeepSeekFiles.ensureUploaded(context, root, apiKey, bytes, parsed.first)
-                ?: return fallbackToInline(urls.size, index, "未知（上传未成功，详见同轮 [files] 上传失败日志）")
+                ?: return fallbackToInline(urls.size, index, "未知（上传未成功，见同轮 [files] 上传失败日志）")
             result[url] = fileId
         }
         return result
@@ -406,7 +406,7 @@ class AnthropicMessagesProvider(
             val fileId = DeepSeekFiles.ensureUploaded(context, root, apiKey, bytes, mediaTypeOf(rel))
                 ?: return fallbackToInline(
                     paths.size, index,
-                    "未知（上传未成功，详见同轮 [files] 上传失败日志）", rel
+                    "未知（上传未成功，见同轮 [files] 上传失败日志）", rel
                 )
             result[rel] = fileId
         }

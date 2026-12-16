@@ -246,7 +246,7 @@ class ComposerState(
             // 所以宁可拒绝执行，也不能照空正文去清。
             val sessions = sessionsReferencingUploads()
             if (sessions == null) {
-                onDone("附件引用统计尚未完成，请稍后再试")
+                onDone("附件引用统计尚未完成，待完成后重试")
                 return@launch
             }
             val result = withContext(Dispatchers.IO) {

@@ -3,6 +3,7 @@ package com.zmf.agent.capability.tools.context.context_status
 import com.zmf.agent.capability.port.ContextBreakdown
 import com.zmf.agent.capability.port.ContextPolicyView
 import com.zmf.agent.capability.port.ToolEnv
+import com.zmf.agent.capability.subagent.SubAgentContextRuntimeRegistry
 import com.zmf.agent.capability.tools.Tool
 import com.zmf.agent.capability.tools.ToolContext
 import com.zmf.agent.capability.tools.ToolResult
@@ -22,7 +23,7 @@ class ContextStatusTool : Tool {
 
     override val description =
         "读取当前会话的上下文水位与分段占用，返回只读快照。" +
-            "不触发压缩，也不修改会话与策略。" +
+            "子智能体调用时读取子智能体自身的上下文；不触发压缩，也不修改会话与策略。" +
             "detail 为 true 时附带分段与策略明细；水位只计请求视图；只读档可用。"
 
     override val parametersJson = """
@@ -40,14 +41,23 @@ class ContextStatusTool : Tool {
     override val mutates = false
 
     override suspend fun invoke(args: JSONObject, ctx: ToolContext): ToolResult {
-        val metrics = ToolEnv.services().contextMetrics
-            ?: return ToolResult.Error(
-                "[E_CONTEXT_UNAVAILABLE] 上下文度量服务尚未装配，无法读取；此项不能通过调整参数解决。"
-            )
-        val reading = metrics.read(ctx.sessionId)
-            ?: return ToolResult.Error(
-                "[E_CONTEXT_UNAVAILABLE] 当前会话尚未绑定上下文读数；请在本会话内重试或稍后再试。"
-            )
+        val reading = if (ctx.isSubAgent) {
+            val runtime = SubAgentContextRuntimeRegistry.find(ctx.agentId)
+                ?: return ToolResult.Error(
+                    "[E_CONTEXT_UNAVAILABLE] 子智能体上下文运行时尚未绑定，无法读取；" +
+                        "此项不能通过调整参数解决，请继续当前任务，把情况写进最终回复。"
+                )
+            runtime.reading()
+        } else {
+            val metrics = ToolEnv.services().contextMetrics
+                ?: return ToolResult.Error(
+                    "[E_CONTEXT_UNAVAILABLE] 上下文度量服务尚未装配，无法读取；此项不能通过调整参数解决。"
+                )
+            metrics.read(ctx.sessionId)
+                ?: return ToolResult.Error(
+                    "[E_CONTEXT_UNAVAILABLE] 当前会话尚未绑定上下文读数；请在本会话内重新调用，若仍失败则把情况告知用户。"
+                )
+        }
 
         val root = JSONObject()
             .put("tokens", reading.estimatedTokens)

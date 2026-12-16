@@ -53,6 +53,7 @@ import com.zmf.agent.capability.tools.ToolCategory
 import com.zmf.agent.capability.tools.toolCategoryOf
 import com.zmf.agent.capability.tools.stepDescription
 import com.zmf.agent.core.model.ChatMessage
+import com.zmf.agent.core.model.FigureRef
 import com.zmf.agent.core.model.ToolCall
 import com.zmf.agent.uikit.common.BoundedScrollColumn
 import com.zmf.agent.uikit.common.Chevron
@@ -125,7 +126,7 @@ internal fun toolResultOf(all: List<ChatMessage>, call: ToolCall): String? =
  * 轮末折叠条：一行计数，点击展开全过程，再次点击收起。
  *
  * 计数仅统计过程（思考段数 + 工具次数），不含正文：正文为本轮产出，
- * 折叠后用户将无法看到回答，这属于隐藏而非折叠。
+ * 折叠后用户将无法看到回答，这属于隐藏而不是折叠。
  */
 @Composable
 internal fun TurnProcessSummary(
@@ -227,6 +228,7 @@ private fun runningLabel(category: ToolCategory): String =
         ToolCategory.SCHEDULE -> "正在处理定时任务"
         ToolCategory.AGENT -> "正在协调子智能体"
         ToolCategory.INTERACTION -> "正在与用户交互"
+        ToolCategory.QUESTION -> "正在等待回答"
         ToolCategory.MEDIA -> "正在处理图像"
         ToolCategory.CONTEXT -> "正在查看上下文"
         ToolCategory.CAPTURE -> "正在截取屏幕"
@@ -571,7 +573,7 @@ internal fun TurnLiveStream(
 }
 
 /**
- * 触发行：这一轮不是用户发言触发，而是后台任务结算等通知，只说明来源。
+ * 触发行：这一轮由后台任务结算等通知触发，用户发言不触发本行。该行只说明来源。
  *
  * 与 DSH 一致：通知不画成用户气泡，回合上方留一行小字（「后台任务状态更新 · 这条通知触发了本轮回复」）。
  */
@@ -642,6 +644,9 @@ internal fun TurnStream(
                         bubbleColor = bubbleColor,
                         inPanel = inPanel,
                         messageIndex = segment.messageIndex,
+                        figures = all.getOrNull(segment.messageIndex)?.figures.orEmpty(),
+                        root = imageRoot,
+                        onOpenImage = onImageClick,
                         onDoubleTap = onBodyDoubleTap?.let { callback ->
                             { block: Int -> callback(segment.messageIndex, block) }
                         }
@@ -683,7 +688,7 @@ internal fun TurnStream(
  * 展开态的过程底板。
  *
  * 展开态应呈现为铺开的底层执行日志：一眼即可辨认其已展开。
- * 因此此处不为每个子块再套一层框，而是整块更换浅灰底板 + 左侧细竖线 + 内缩，
+ * 因此此处不为每个子块再套一层框：整块更换浅灰底板 + 左侧细竖线 + 内缩，
  * 使「过程」在视觉上成为完整整体；最终回复保留在底板之外，层级因此自然区分。
  *
  * 底板与竖线都用 [BoxScope.matchParentSize] 画：它们不参与撑高，高度由内容决定，
@@ -739,6 +744,12 @@ private fun TurnBodyBubble(
     inPanel: Boolean = false,
     /** 本条正文所属消息的首条下标：双击跳段需要它把块下标换算到脚本单元。 */
     messageIndex: Int = -1,
+    /** 这条消息挂载的图示；直接嵌在气泡正文之后。 */
+    figures: List<FigureRef> = emptyList(),
+    /** 工作区根：图示按它解析成绝对路径；null 时不画图示。 */
+    root: File? = null,
+    /** 点图示进入现有图片查看器；null 表示不可点。 */
+    onOpenImage: ((List<String>, Int) -> Unit)? = null,
     /** 双击该气泡内某块时回调块下标；null 表示不挂双击手势。 */
     onDoubleTap: ((Int) -> Unit)? = null
 ) {
@@ -774,6 +785,13 @@ private fun TurnBodyBubble(
                 color = MaterialTheme.colorScheme.onSurface,
                 onBlockDoubleTap = onDoubleTap
             )
+            if (figures.isNotEmpty() && root != null) {
+                FigureCards(
+                    figures = figures,
+                    root = root,
+                    onOpenImage = onOpenImage
+                )
+            }
         }
     }
 }

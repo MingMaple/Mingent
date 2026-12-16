@@ -140,7 +140,7 @@ import kotlin.math.sign
  *     判 DOWN，而 `PointerEventKt.changedToDown` = `!isConsumed && …` ⇒ 条目 2 消费过之后，
  *     `handleDownEvent` 永不执行，`downEvent == null`，UP 也没有要配对的按压 ⇒ 点击整场丢失。
  *
- * 也就是说：**`isInProgress` 不是「有没有位移」，而是「要不要把下一次按下当成拖拽起手」**。
+ * 也就是说：**`isInProgress` 表示「要不要把下一次按下当成拖拽起手」，与「有没有位移」无关**。
  * 它同时还是短内容页（两头都滚不动）唯一能打开越界派发门（`getShouldDispatchOverscroll`）的开关，
  * 所以只保留「手指已越过触摸斜率、正在拖」这一种含义（`dragging`）：
  *  - 按下瞬间 `dragging == false` ⇒ 不消费 DOWN ⇒ 可点元素照常收到按压，点击生效；
@@ -210,7 +210,7 @@ private const val SETTLE_IDLE_MILLIS = 500L
 /**
  * 撞边阶跃系数（px 每 px/ms）：椒盐矩阵按手势真实时长重算后 `peak ≈ 19.5·v`（σ 1.1、cv 5.5%），取 20。
  *
- * 它是时间常数而非拟合系数：撞边相当于让内容以撞击速度再走 20ms 的距离。规格写的
+ * 它是时间常数而不是拟合系数：撞边相当于让内容以撞击速度再走 20ms 的距离。规格写的
  * `20·v^1.5` 是 x 轴取 `D/dur_act`（含 ≈59–109ms 加性注入延迟）后的假幂律，见文件头。
  */
 private const val IMPACT_PX_PER_MS = 20f
@@ -255,7 +255,7 @@ private const val FLING_RUNWAY_MIN_PX = 0.5f
  *
  * 两族时延相差 2.6–4 倍，中间是空档；取 50ms（≈3 帧、0.5τ）落空档中央。
  * **阈值在 40–99ms 之间取任何值，6 格分类完全相同**（34/49 是唯一贴边族上界，102 是有跑道族
- * 下界），所以它不是一个「对上表格的系数」，而是一条族界。
+ * 下界），所以它是一条族界，不属于「对上表格的系数」。
  *
  * 为什么 600/400 那格（时延 35–49ms、真衰减 21–32%）仍按贴边算：这一族的跑道是**测量残差**
  * （注入的拖动距离 D 比内容到边界的距离小 S−D），盐的对应格跑道为 0（其反推 v/入口 = 0.967，
@@ -299,7 +299,7 @@ object RubberBandOverscrollFactory : OverscrollFactory {
      * （对点按这是对的：点击生效、命中不漂移），但认领后纵向派发被截走、没人放行，
      * 椒盐口径是认领后内容继续回弹到归零，故由仲裁方调用本方法放行。
      *
-     * 效果实例经 [liveEffects] 找回而非 CompositionLocal：实例由 foundation 在容器组合内部
+     * 效果实例经 [liveEffects] 找回而不是 CompositionLocal：实例由 foundation 在容器组合内部
      * 创建，组合层没有可提供它的时机；本工厂是单例且已全局可达，仲裁方按同一模块直调即可。
      * 没有冻结位移、或回弹本就在跑的效果是无操作，跨容器群发安全。
      */
@@ -765,7 +765,7 @@ internal class RubberBandOverscrollEffect : OverscrollEffect {
             .coerceIn(-SPRING_SPEED_CAP, SPRING_SPEED_CAP)
         val omega = 1f / SPRING_TAU_MILLIS                        // 1/ms
         val fromZero = start == Offset.Zero
-        // 起点与速度都没有：没有可复位的东西
+          // 起点与速度均为零：没有需要复位的量
         if (fromZero && abs(v0) < SPRING_MIN_SPEED) {
             raw = Offset.Zero
             return

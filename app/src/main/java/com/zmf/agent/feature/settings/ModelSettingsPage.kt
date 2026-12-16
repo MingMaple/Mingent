@@ -16,10 +16,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -30,7 +28,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -72,9 +69,9 @@ import com.zmf.agent.infra.api.BalanceResult
 import com.zmf.agent.uikit.common.saltCardRow
 import com.zmf.agent.uikit.common.blockTapsOnly
 import com.zmf.agent.uikit.common.saltRowClickable
-import com.zmf.agent.uikit.common.stableStatusBarPadding
 import com.zmf.agent.uikit.components.salt.SaltSwitch
 import com.zmf.agent.uikit.gesture.blockHorizontalAtEdge
+import com.zmf.agent.uikit.gesture.blockHorizontalSwipeInField
 import com.zmf.agent.uikit.components.salt.SettingsTitleBar
 import com.zmf.agent.uikit.theme.Motion
 import com.zmf.agent.uikit.theme.Palette
@@ -90,7 +87,7 @@ import com.zmf.agent.uikit.glass.GlassScrollColumn
  *
  * 添加提供商改为列表末尾展开的单张卡片：卡片顶部一行两个页签，左「模型提供商」、
  * 右「自定义模型 API」，默认停在内置页并选中列表第一项（DeepSeek）；两页输入各自保留，
- * 切换页签不丢已填内容。表单做成页内展开卡而非新页面，展开使用 animateContentSize 与 Motion 弹簧，
+ * 切换页签不丢已填内容。表单做成页内展开卡而不是新页面，展开使用 animateContentSize 与 Motion 弹簧，
  * 与抽屉、工具卡一致。
  */
 @Composable
@@ -262,7 +259,7 @@ fun ModelSettingsPage(
                         }
                     }
                 } else {
-                    // 虚线圈按钮：明确表示此处为「新增一条」而非跳转页面
+                    // 虚线圈按钮：明确表示此处为「新增一条」而不是跳转页面
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -569,7 +566,7 @@ private fun BuiltinProviderBody(
         OutlinedTextField(
             value = apiKey,
             onValueChange = onKeyChange,
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().blockHorizontalSwipeInField(),
             singleLine = true,
             colors = fieldColors,
             textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
@@ -614,7 +611,7 @@ private fun BuiltinProviderBody(
  * 目录模板映射为编辑草稿。
  *
  * 同一厂商允许多份配置并存（例如两把不同的密钥，或一个直连地址与一个中转地址），
- * 因此目标 id 已被占用时**新建一条**，而非回落到既有条目：否则「添加」会变成
+ * 因此目标 id 已被占用时**新建一条**，不回落到既有条目：否则「添加」会变成
  * 编辑现有配置，保存后覆盖原有内容。
  */
 private fun draftFrom(template: ProviderConfig, providers: List<ProviderConfig>): ProviderConfig {
@@ -743,7 +740,7 @@ private fun ProviderFormBody(
         OutlinedTextField(
             value = state.name,
             onValueChange = { state.name = it },
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().blockHorizontalSwipeInField(),
             singleLine = true,
             colors = fieldColors,
             textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
@@ -762,7 +759,7 @@ private fun ProviderFormBody(
         OutlinedTextField(
             value = state.baseUrl,
             onValueChange = { state.baseUrl = it },
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().blockHorizontalSwipeInField(),
             singleLine = true,
             colors = fieldColors,
             textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
@@ -827,7 +824,7 @@ private fun ProviderFormBody(
         OutlinedTextField(
             value = state.apiKey,
             onValueChange = { state.apiKey = it },
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().blockHorizontalSwipeInField(),
             singleLine = true,
             colors = fieldColors,
             textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
@@ -966,7 +963,7 @@ private fun ModelRowEditor(
             OutlinedTextField(
                 value = row.id,
                 onValueChange = { onChange(row.copy(id = it)) },
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).blockHorizontalSwipeInField(),
                 singleLine = true,
                 colors = fieldColors,
                 textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
@@ -984,7 +981,7 @@ private fun ModelRowEditor(
         OutlinedTextField(
             value = row.displayName,
             onValueChange = { onChange(row.copy(displayName = it)) },
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().blockHorizontalSwipeInField(),
             singleLine = true,
             colors = fieldColors,
             textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
@@ -994,7 +991,7 @@ private fun ModelRowEditor(
             OutlinedTextField(
                 value = row.contextWindow,
                 onValueChange = { onChange(row.copy(contextWindow = it.filter { c -> c.isDigit() })) },
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).blockHorizontalSwipeInField(),
                 singleLine = true,
                 colors = fieldColors,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -1004,7 +1001,7 @@ private fun ModelRowEditor(
             OutlinedTextField(
                 value = row.maxOutput,
                 onValueChange = { onChange(row.copy(maxOutput = it.filter { c -> c.isDigit() })) },
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).blockHorizontalSwipeInField(),
                 singleLine = true,
                 colors = fieldColors,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -1188,7 +1185,7 @@ private fun SettingsCard(content: @Composable () -> Unit) {
 /**
  * 展开行：右侧只放状态值 + 会翻转的「▾」。
  *
- * 使用「▾」而非「›」：点击后是在本行下方展开，而非跳转页面，使用箭头易被理解为需要进入下一层。
+ * 使用「▾」，不使用「›」：点击后是在本行下方展开，不跳转页面，使用箭头易被理解为需要进入下一层。
  * 翻转角度走弹簧，和展开区的高度动画同一条时间线。
  */
 @Composable

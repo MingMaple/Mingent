@@ -169,6 +169,14 @@ class ToolRegistry(initial: List<Tool> = defaultTools()) {
                     "收到的原文（截断）：" + call.arguments.take(200)
             )
         }
+        // 子智能体不得再创建或管理子智能体：在执行期拦下全部子智能体入口，不依赖子模型自觉。
+        if (ctx.isSubAgent && call.name in SUBAGENT_CONTROL_TOOLS) {
+            FileLog.log(TAG, "子智能体拒绝 " + call.name + "（不得调用子智能体管理工具）")
+            return ToolResult.Error(
+                "[E_UNAUTHORIZED] 子智能体不能调用 " + call.name +
+                    "：子智能体不得再创建或管理子智能体；请自行完成当前任务，无法完成时把原因写进最终回复。"
+            )
+        }
         // 必填参数统一校验：直接读工具自己声明的 JSON Schema（tools[].function.parameters.required），
         // 不靠每个工具各写一遍判空：漏一处即产生静默默认值，且新增工具时容易遗漏。
         missingRequired(tool, args)?.let { missing ->
@@ -178,17 +186,19 @@ class ToolRegistry(initial: List<Tool> = defaultTools()) {
         if (!ctx.permission.atLeast(tool.minPermission)) {
             return ToolResult.Error(
                 "当前权限档是「" + ctx.permission.displayName() + "」，不允许使用 " + call.name +
-                    "（至少需要「" + tool.minPermission.displayName() + "」）"
+                    "（至少需要「" + tool.minPermission.displayName() + "」）；请让用户在输入区下方的权限标签中切换权限档后重试"
             )
         }
-        // 两道闸只拦**文件系统与命令**：权限档不再约束计划 / 待办 / 目标 / 记忆这类控制类工具。
+        // 两道闸只拦**文件系统与命令**：权限档不再约束计划 / 待办 / 目标这类控制类工具；
+        // 记忆的写命令按写操作处理，读命令放行。
         // 判定叠加 mutatesWith：apply_patch dry_run 不写盘，不会被当成敏感操作。
         val sandboxed = tool.sandboxSensitive && tool.mutatesWith(args)
         if (sandboxed && ctx.permission == PermissionLevel.READ_ONLY) {
             FileLog.log(TAG, "只读档拒绝 " + call.name + "（受文件/命令约束）")
             return ToolResult.Error(
                 "当前是「只读」权限档：权限档只约束文件系统写入与命令执行，不能写文件、不能执行命令，也不能做系统级操作。" +
-                    "需要动手请让用户在侧栏切到「工作区」或「完全」；计划、待办、目标、记忆等控制类工具不受此限制，不必绕路。"
+                    "需要动手请让用户在输入区下方的权限标签中切到「工作区」或「完全」；计划、待办、目标等控制类工具不受此限制，" +
+                    "记忆的读命令可用，写入命令同样需要切换权限档。"
             )
         }
         // 计划模式：工具目录里仍然看得见写 / 终端 / 系统级工具，但执行期一律拒绝。
@@ -196,7 +206,7 @@ class ToolRegistry(initial: List<Tool> = defaultTools()) {
         if (sandboxed && ctx.planMode && !tool.planModeAllowed(args)) {
             FileLog.log(TAG, "计划模式拒绝 " + call.name + "（受文件/命令约束）")
             return ToolResult.Error(
-                "当前是计划模式：只做调研，不能写文件、不能执行终端命令、不能做系统级操作（计划、待办等控制类工具不受限）。" +
+                "当前是计划模式：只做调研，不能写文件、不能执行终端命令、不能做系统级操作（计划、待办等控制类工具不受限，记忆仅读命令可用）。" +
                     "要动手请让用户先关掉计划模式；这一轮请把要做的事写成计划，用 write_plan 提交。"
             )
         }
@@ -285,6 +295,9 @@ class ToolRegistry(initial: List<Tool> = defaultTools()) {
     private companion object {
         /** 日志 tag，和 FileLog 里其他模块区分开。 */
         const val TAG = "tools"
+
+        /** 子智能体不得调用的一整套子智能体入口：新建、续聊、查看与归档。 */
+        val SUBAGENT_CONTROL_TOOLS = setOf("subagent", "send_message", "list_agents", "subagent_archive")
 
         // 权限档只约束文件与命令：由 Tool.sandboxSensitive 分类，控制类工具显式声明为 false。
         // mutates 仍用于落盘检查点，不再直接驱动这两道闸。

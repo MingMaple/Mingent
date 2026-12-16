@@ -5,7 +5,7 @@
 - `MEM_VECTOR=0` 显式关闭（评测对比、排障用），不再有"节点数不到 2300 就不许用"的门槛；
 - 向量以 float32 存 `.sqlite` 的 `vectors` 表（`id / dim / vec`），与投影一起可重建。
 
-为什么存 float32 而不是 int8：包线是 10 万条 —— 512 维 × 4B × 10 万 = 200MB，仍在 300MB 预算内；
+存储选用 float32：包线是 10 万条 —— 512 维 × 4B × 10 万 = 200MB，仍在 300MB 预算内；
 float32 让"同机同版本逐位一致"这条最干净。将来真到 30 万条以上，再把 `VECTOR_PRECISION`
 切换成 int8 是局部改动（`pack_vec/unpack_vec` 两个函数 + 一次 rebuild）。
 """

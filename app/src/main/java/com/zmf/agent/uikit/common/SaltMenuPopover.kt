@@ -41,7 +41,7 @@ import com.zmf.agent.uikit.theme.Palette
 /**
  * 伴随面板：贴着触发它的那一行弹出的小菜单，不遮整屏。
  *
- * 用 Popup 而非 Dialog / 内联 Box：
+ * 用 Popup 而不是 Dialog / 内联 Box：
  * - Dialog 会把整屏压黑并覆盖下层，无法辨识菜单属于哪一行；
  * - 内联 Box 会被列表的 verticalScroll 裁剪（菜单常需超出可见区域）；
  * - Popup 拥有独立窗口，可直接按 anchor 的窗口坐标贴边，点击外部自动关闭。

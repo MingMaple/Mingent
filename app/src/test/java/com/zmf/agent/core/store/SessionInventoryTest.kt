@@ -36,7 +36,8 @@ class SessionInventoryTest {
         title: String = "会话 $id",
         workspaceId: String? = null,
         listed: Boolean = true,
-        archived: Boolean = false
+        archived: Boolean = false,
+        blank: Boolean = false
     ) = ChatSession(
         id = id,
         title = title,
@@ -45,7 +46,8 @@ class SessionInventoryTest {
         workspaceId = workspaceId,
         turns = turns,
         listed = listed,
-        archived = archived
+        archived = archived,
+        blank = blank
     )
 
     /** 跑一次导出：只给会话目录、一个工作区根与两个工作区。 */
@@ -341,6 +343,40 @@ class SessionInventoryTest {
             .first { it.getString("name") == "默认工作区" }
         assertEquals(1, onlyW1.getInt("drawerSessions"))
         assertFalse(onlyW1.getBoolean("expandButton"))
+    }
+
+    /** 未唤醒会话不占 5 条水位：5 条已唤醒加 1 条未唤醒显示 6 条，且不出现「展开其余」。 */
+    @Test
+    fun unawakenedSessionDoesNotCountTowardWatermark() {
+        val dir = tmp.newFolder("sessions")
+        for (i in 0 until 5) {
+            assertTrue(
+                SessionLog.writeFull(
+                    File(dir, "w1_$i.jsonl"),
+                    session(
+                        "w1_$i",
+                        listOf(ChatMessage(role = "user", content = "问", createdAt = 100L + i)),
+                        workspaceId = "w1"
+                    )
+                )
+            )
+        }
+        assertTrue(
+            SessionLog.writeFull(
+                File(dir, "w1_blank.jsonl"),
+                session("w1_blank", emptyList(), workspaceId = "w1", blank = true)
+            )
+        )
+
+        val result = export(dir, tmp.newFolder("ws"))
+        val spaces = result.json.getJSONArray("workspaces")
+        val w1 = (0 until spaces.length())
+            .map { spaces.getJSONObject(it) }
+            .first { it.getString("name") == "默认工作区" }
+
+        assertEquals("6 条都进入抽屉可见计数", 6, w1.getInt("drawerSessions"))
+        assertEquals("5 条已唤醒加 1 条未唤醒，默认显示 6 条", 6, w1.getInt("drawerPreview"))
+        assertFalse("默认水位没有隐藏的已唤醒会话", w1.getBoolean("expandButton"))
     }
 
     // ------------------------------------------------------------ 落盘

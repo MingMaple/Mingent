@@ -38,7 +38,6 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.dp
 
 /**
  * 带顶部玻璃带的页面骨架（第三十六批按椒盐音乐连续帧重新扒制）。
@@ -49,7 +48,7 @@ import androidx.compose.ui.unit.dp
  *  - **模糊 σ ≈ 5.3dp**（16px @3.0x），深浅两色、全带高恒定。
  *  - **不透明度自下而上渐隐**：α(y) 从带顶 0（实测 54.3dp 处为 0）线性升到带底 0.95；
  *    空处逐位等于页面底色 ⇒ **没有白/黑洗色层**，雾感全部来自「模糊 × α」。
- *  - **带底 1 行硬切、无高光线**：那道「分界线」不是画出来的，是被切断的模糊内容本身；
+ *  - **带底 1 行硬切、无高光线**：那道「分界线」由被切断的模糊内容本身形成，并未另行绘制；
  *    没有内容经过时两边同底色，边自然消失。
  *
  * ## 机制（三层嵌套，各管一件事）
@@ -65,7 +64,7 @@ import androidx.compose.ui.unit.dp
  *  - **模糊层**比带高多留 3σ（`bleed`）：带底那几行的模糊要吃到带下的内容，才不会有拖尾；
  *    多出来的部分由最外层的 `clipToBounds` 裁掉。
  *  - **渐变层用 `DstIn` 乘 α**：必须先模糊、后上渐变（同一层里 `renderEffect` 是在整层画完之后
- *    才作用，若把渐变放在模糊层内部，模糊会把 α 斜坡糊成一条软边，带底硬切就没了）。
+ *    才作用，若把渐变放在模糊层内部，模糊会把 α 斜坡抹成一条软边，带底硬切就没了）。
  *  - **带底**：带内是 α 渐隐的模糊内容、带外是清晰内容，两者在带底一行内切换，形成硬边；不画线。
  *
  * API<31 没有 `RenderEffect`：整条玻璃面关掉（带区不画内容、不模糊），不崩。

@@ -216,7 +216,7 @@ class MainActivity : ComponentActivity() {
 
     /**
      * 回到前台、切回本应用或旋转屏幕后系统可能重新显示状态栏；重新申请隐藏，
-     * 保证每次回到聊天页都恢复沉浸式，而不是等用户再下滑一次。
+     * 保证每次回到聊天页都恢复沉浸式，无需用户再下滑一次。
      */
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)

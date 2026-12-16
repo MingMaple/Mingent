@@ -83,11 +83,12 @@ import com.zmf.agent.uikit.common.NoticeCenter
 import com.zmf.agent.uikit.glass.GlassScaffold
 import com.zmf.agent.uikit.glass.LocalGlassContentTopInset
 import com.zmf.agent.uikit.scroll.RubberBandOverscrollFactory
+import com.zmf.agent.uikit.gesture.blockHorizontalSwipeInField
 
 /**
  * 「包管理」页：Skill 与插件（MCP 服务）两个 tab，左右滑动切换。
  *
- * 版式照 Salt：整页铺满、顶部一个返回箭头 + 标题、tab 不用 Material 的 TabRow 而是自己排一行，
+ * 版式照 Salt：整页铺满、顶部一个返回箭头 + 标题、tab 不用 Material 的 TabRow，自己排一行，
  * 选中项下面一条 24×3dp 的绿条跟着手势走；内容区是 HorizontalPager，两页各自滚动。
  *
  * 约定（供上层使用）：凡修改 MCP 配置或 Skill 目录，都会回调一次 [onChanged]，
@@ -242,7 +243,7 @@ private fun PackageTab(
  *
  * 行 = 名称 + 状态（就绪 · N 个工具 / 未启用 / 连接中 / 失败：原因）+ 启停开关；
  * 点行编辑，长按或右侧「删除」走二次确认；启停、保存、删除之后都重新 reload，
- * 因为工具需要在注册表中增删，而非仅切换一个开关。
+ * 因为工具需要在注册表中增删，不能只切换一个开关。
  */
 @Composable
 private fun McpTab(registry: ToolRegistry, onChanged: () -> Unit) {
@@ -539,7 +540,7 @@ private fun McpEditorDialog(
                 colors = saltFieldColors(),
             value = name,
             onValueChange = { name = it },
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().blockHorizontalSwipeInField(),
             textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
             placeholder = { Text("名称，例如 GitHub", fontSize = 12.sp) },
             singleLine = true,
@@ -571,7 +572,7 @@ private fun McpEditorDialog(
                 colors = saltFieldColors(),
                 value = command,
                 onValueChange = { command = it },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().blockHorizontalSwipeInField(),
                 textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
                 placeholder = { Text("命令，例如 npx", fontSize = 12.sp) },
                 singleLine = true,
@@ -581,7 +582,7 @@ private fun McpEditorDialog(
                 colors = saltFieldColors(),
                 value = args,
                 onValueChange = { args = it },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().blockHorizontalSwipeInField(),
                 textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
                 placeholder = { Text("参数，空格分隔：-y @modelcontextprotocol/server-filesystem /root", fontSize = 12.sp) },
                 singleLine = true,
@@ -591,7 +592,7 @@ private fun McpEditorDialog(
                 colors = saltFieldColors(),
                 value = env,
                 onValueChange = { env = it },
-                modifier = Modifier.fillMaxWidth().height(88.dp),
+                modifier = Modifier.fillMaxWidth().height(88.dp).blockHorizontalSwipeInField(),
                 textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
                 placeholder = { Text("环境变量，每行一条：KEY=VALUE", fontSize = 12.sp) },
                 keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None)
@@ -600,7 +601,7 @@ private fun McpEditorDialog(
                 colors = saltFieldColors(),
                 value = cwd,
                 onValueChange = { cwd = it },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().blockHorizontalSwipeInField(),
                 textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
                 placeholder = { Text("工作目录，留空即 /root", fontSize = 12.sp) },
                 singleLine = true,
@@ -611,7 +612,7 @@ private fun McpEditorDialog(
                 colors = saltFieldColors(),
                 value = url,
                 onValueChange = { url = it },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().blockHorizontalSwipeInField(),
                 textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
                 placeholder = { Text("地址，例如 https://example.com/mcp", fontSize = 12.sp) },
                 singleLine = true,
@@ -622,7 +623,7 @@ private fun McpEditorDialog(
                 colors = saltFieldColors(),
                 value = headers,
                 onValueChange = { headers = it },
-                modifier = Modifier.fillMaxWidth().height(110.dp),
+                modifier = Modifier.fillMaxWidth().height(110.dp).blockHorizontalSwipeInField(),
                 textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
                 placeholder = {
                     Text("请求头，每行一条：Authorization: Bearer xxx", fontSize = 12.sp)
@@ -762,7 +763,7 @@ private fun SkillTab(onChanged: () -> Unit) {
                                         if (ok) onChanged()
                                         toast(
                                             context,
-                                            if (ok) "已删除「" + entry.name + "」" else "删除失败，请稍后重试"
+                                            if (ok) "已删除「" + entry.name + "」" else "删除失败，请重试"
                                         )
                                     }
                                 }
@@ -823,7 +824,7 @@ private fun SkillTab(onChanged: () -> Unit) {
                     }
                     val saved = result.getOrNull()
                     if (saved == null) {
-                        toast(context, "保存失败，请稍后重试")
+                        toast(context, "保存失败，请重试")
                     } else {
                         skills = readSkills(context)
                         onChanged()
@@ -971,7 +972,7 @@ private fun SkillEditorDialog(
                 colors = saltFieldColors(),
             value = name,
             onValueChange = { name = it },
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().blockHorizontalSwipeInField(),
             textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
             placeholder = { Text("名称（小写字母、数字、- _）", fontSize = 12.sp) },
             singleLine = true,
@@ -981,7 +982,7 @@ private fun SkillEditorDialog(
                 colors = saltFieldColors(),
             value = description,
             onValueChange = { description = it },
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().blockHorizontalSwipeInField(),
             textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
             placeholder = { Text("一句话描述：什么时候该用它（必填）", fontSize = 12.sp) },
             singleLine = true
@@ -990,7 +991,7 @@ private fun SkillEditorDialog(
                 colors = saltFieldColors(),
             value = whenToUse,
             onValueChange = { whenToUse = it },
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().blockHorizontalSwipeInField(),
             textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
             placeholder = { Text("适用场景（可选）：更具体的触发条件", fontSize = 12.sp) },
             singleLine = true
@@ -999,7 +1000,7 @@ private fun SkillEditorDialog(
                 colors = saltFieldColors(),
             value = body,
             onValueChange = { body = it },
-            modifier = Modifier.fillMaxWidth().height(180.dp),
+            modifier = Modifier.fillMaxWidth().height(180.dp).blockHorizontalSwipeInField(),
             textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
             placeholder = { Text("正文：给模型看的具体步骤（必填）", fontSize = 12.sp) }
         )

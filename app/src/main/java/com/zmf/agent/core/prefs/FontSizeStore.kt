@@ -39,7 +39,7 @@ object FontSizeStore {
     private const val KEY_FONT_SP = "base_font_sp"
     private const val KEY_LEGACY_SCALE = "ui_scale"
 
-    /** 进程级观察者；用普通回调而非 Compose，`core` 层不引入 Compose。 */
+    /** 进程级观察者；用普通回调而不是 Compose，`core` 层不引入 Compose。 */
     private val listeners = CopyOnWriteArrayList<(Int) -> Unit>()
 
     /** 进程内当前基准字号；由 [load] 与 [save] 更新，供没有主题参数的组件（浮窗）读取。 */

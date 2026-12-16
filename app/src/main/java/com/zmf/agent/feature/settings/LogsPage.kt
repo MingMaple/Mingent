@@ -42,6 +42,7 @@ import com.zmf.agent.uikit.common.blockTapsOnly
 import com.zmf.agent.uikit.common.saltRowClickable
 import com.zmf.agent.uikit.components.salt.SettingsTitleBar
 import com.zmf.agent.uikit.gesture.blockHorizontalAtEdge
+import com.zmf.agent.uikit.gesture.blockHorizontalSwipeInField
 import com.zmf.agent.uikit.theme.Palette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -135,7 +136,8 @@ fun LogsPage(onBack: () -> Unit) {
                         onValueChange = { query = it },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                            .padding(horizontal = 16.dp, vertical = 6.dp)
+                            .blockHorizontalSwipeInField(),
                         textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
                         placeholder = { Text("搜索日志内容…", fontSize = 12.sp) },
                         singleLine = true

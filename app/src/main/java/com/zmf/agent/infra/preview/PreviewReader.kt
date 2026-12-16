@@ -30,7 +30,7 @@ object PreviewReader {
      * 读一页 UTF-8 文本。
      *
      * 返回 null 表示「不是文本」或读失败：含 NUL 的文件（二进制）在这里就被挡住，
-     * 预览页据此显示「该格式无法预览」，而不是把乱码铺出来。
+     * 预览页据此显示「该格式无法预览」，而不是显示乱码。
      */
     fun readTextPage(open: () -> InputStream, fromLine: Int, pageLines: Int = PAGE_LINES): TextPage? {
         return runCatching {
@@ -76,7 +76,7 @@ object PreviewReader {
     /**
      * 抽 docx 的纯文本：只取 <w:t> 的字面内容，段落边界换行。
      *
-     * 不保留排版、表格与图片——要保真必须把文档转成 PDF，那属于另一条链路（宿主机转换）。
+     * 不保留排版、表格与图片——要保真必须把文档转成 PDF，那属于另一条路径（宿主机转换）。
      * 用 ZipInputStream 而不是 ZipFile：SAF 工作区的文件没有可直接打开的本地路径。
      */
     fun docxText(open: () -> InputStream): String? {

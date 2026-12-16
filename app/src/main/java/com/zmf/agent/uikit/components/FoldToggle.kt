@@ -22,7 +22,7 @@ import androidx.compose.ui.unit.dp
  *
  * 不采用圆形按钮，也不添加外圈：环状阴影与气泡的扁平风格不协调；改为圆角矩形后，视觉上相当于气泡自身的角标。
  *
- * 主页气泡与悬浮小窗共用同一组件：两处的折叠交互须保持一致，因此置于 uikit 而非某个 feature。
+ * 主页气泡与悬浮小窗共用同一组件：两处的折叠交互须保持一致，因此置于 uikit 而不是某个 feature。
  */
 @Composable
 internal fun FoldToggle(expanded: Boolean, onClick: () -> Unit) {

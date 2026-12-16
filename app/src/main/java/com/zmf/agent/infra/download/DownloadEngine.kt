@@ -23,7 +23,7 @@ import java.util.concurrent.atomic.AtomicReference
  *
  * 思路：用 `Range: bytes=0-0` 探测服务器是否支持字节区间并取得文件总长；支持且文件够大时把文件切成
  * 若干连续闭区间，多路并发各下各的区间，写入同一个临时文件的对应偏移（`RandomAccessFile.seek`）；
- * 服务器不支持区间（200 而非 206）、返回的 Content-Range 起点对不上，或文件太小，则降级为单连接。
+ * 服务器不支持区间（200 而不是 206）、返回的 Content-Range 起点对不上，或文件太小，则降级为单连接。
  * 暂停时保留临时文件与各段当前位置（写 meta JSON），继续时从各段当前位置续传（Range 从当前位置起）；
  * 进程被杀后再次继续时按 meta 与临时文件恢复。不依赖任何第三方下载库，只依赖 OkHttp（项目已有）。
  *

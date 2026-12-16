@@ -50,7 +50,7 @@ fun systemVoiceName(locale: String, systemName: String): String = when {
     locale.equals("zh-CN", ignoreCase = true) -> "中文（简体）"
     locale.equals("zh-TW", ignoreCase = true) -> "中文（繁体）"
     locale.equals("zh", ignoreCase = true) -> "中文（通用）"
-    // 部分引擎按书写系统标注：Hant 为繁体、Hans 为简体，同样是可读名而非代码
+    // 部分引擎按书写系统标注：Hant 为繁体、Hans 为简体，同样是可读名而不是代码
     locale.equals("zh-Hant", ignoreCase = true) -> "中文（繁体）"
     locale.equals("zh-Hans", ignoreCase = true) -> "中文（简体）"
     locale.startsWith("zh", ignoreCase = true) -> "中文（" + locale + "）"

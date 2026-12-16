@@ -86,7 +86,8 @@ class NotifyUserTool : Tool {
                 notifier.notify(prefixOf(category) + title, text, sessionId, category)
             }.getOrElse {
                 return@withContext ToolResult.Error(
-                    "[E_NOTIFY_FAILED] 通知发送失败：" + (it.message ?: it.javaClass.simpleName) + "；请稍后重试。"
+                    "[E_NOTIFY_FAILED] 通知发送失败：" + (it.message ?: it.javaClass.simpleName) +
+                        "；请检查通知权限后重试，或改用正文告知用户。"
                 )
             }
             if (!outcome.delivered) {

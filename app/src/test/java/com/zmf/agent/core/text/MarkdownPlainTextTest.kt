@@ -156,6 +156,12 @@ class MarkdownPlainTextTest {
     }
 
     @Test
+    fun escapedDollarSignsBecomeLiteral() {
+        val source = "价格 \\$5 与 \\$200"
+        assertEquals("价格 \$5 与 \$200", MarkdownPlainText.toPlainText(source))
+    }
+
+    @Test
     fun snakeCaseUnderscoreIsNotEmphasis() {
         val source = "foo_bar_baz 与 __强调__"
         assertEquals("foo_bar_baz 与 强调", MarkdownPlainText.toPlainText(source))

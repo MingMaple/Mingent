@@ -69,7 +69,7 @@ fun GeneralSettingsPage(
         GeneralCard {
             GeneralNavRow(
                 title = "权限",
-                // 此处进入的是系统授权状态页，而非三档权限，因此不显示当前档位：
+                // 此处进入的是系统授权状态页，与三档权限无关，因此不显示当前档位：
                 // 该行随三档变化，易被误认为可在此处修改档位，而档位只在主页浮层中修改
                 value = "管理",
                 onClick = onPermission
@@ -189,7 +189,7 @@ private fun GeneralNavRow(
 }
 
 /**
- * 展开行：右侧是当前值 + 可翻转的「▾」。使用「▾」而非「›」，
+ * 展开行：右侧是当前值 + 可翻转的「▾」。使用「▾」而不是「›」，
  * 是因为该行不打开新页面，只在原地展开选项。
  */
 @Composable

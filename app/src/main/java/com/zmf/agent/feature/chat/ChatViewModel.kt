@@ -49,6 +49,7 @@ import com.zmf.agent.core.store.Todo
 import com.zmf.agent.core.store.UsageLedger
 import com.zmf.agent.core.store.WorkspaceIo
 import com.zmf.agent.capability.subagent.SubAgentDeps
+import com.zmf.agent.capability.subagent.SubAgentRegistry
 import com.zmf.agent.capability.subagent.SubAgentRunner
 import com.zmf.agent.core.store.WorkSpace
 import com.zmf.agent.core.store.WorkSpaceStore
@@ -433,6 +434,7 @@ class ChatViewModel(context: Context) {
         clearTodos = { todoStore.clearTodos() },
         reloadTodos = { reloadTodos() },
         resetStats = { resetStats() },
+        resetStatsDeferred = { resetStats(deferContext = true) },
         reportError = { lastError = it },
         persistenceBlocked = { needsRestart },
         // 新建会话时把「此刻的全局默认值」快照进会话字段；此后的修改只影响之后新建的会话
@@ -482,6 +484,13 @@ class ChatViewModel(context: Context) {
      */
     var startupReady by mutableStateOf(false)
         private set
+
+    /**
+     * 当前会话正文是否正在载入（启动读盘或切换会话的按需加载）。
+     *
+     * 消息区据此在加载期间显示「载入历史…」，加载结束后才按是否真空会话显示占位。
+     */
+    val sessionLoading: Boolean get() = !startupReady || sessionStore.sessionLoading
 
     /**
      * 会话正文的版本号：启动预热（[SessionController.warmUpSessions]）把其余会话的正文补进内存后 +1。
@@ -811,6 +820,8 @@ class ChatViewModel(context: Context) {
                 withContext(Dispatchers.IO) {
                     // 全局总账先读回来：stats.json 坏掉 / 缺字段时里面自己回落到 0，不会影响会话表
                     UsageLedger.load(appContext)
+                    // 子智能体成员摘要索引：启动时恢复已完成/归档成员，主会话列表不读其正文
+                    SubAgentRegistry.ensureLoaded(appContext)
                     // 旧数据迁移：把「工作区自带目录」升级为「工作区 + 存储单元」，并给旧会话补上
                     // 权限与强度的快照。幂等、失败不覆盖原文件；必须先于读会话表，
                     // 否则界面会先看到一批缺 storageId 的会话
@@ -1377,13 +1388,36 @@ class ChatViewModel(context: Context) {
      *
      * 界面只在子智能体详情页调它；依赖与 [send] 同源（provider / 工具表 / 当前权限档 / 当前工作区）。
      */
-    fun continueSubAgent(id: String, text: String, scope: CoroutineScope) {
-        if (id.isBlank() || text.isBlank()) return
+    fun continueSubAgent(
+        id: String,
+        text: String,
+        scope: CoroutineScope,
+        files: List<PendingFile> = emptyList(),
+        images: List<PendingFile> = emptyList()
+    ) {
+        if (id.isBlank()) return
+        // 附件与图片按主会话同一套说明段形态交给子智能体；子智能体用 read_file / read_image 读取路径。
+        val content = buildString {
+            append(text.trim())
+            if (files.isNotEmpty()) {
+                if (isNotEmpty()) append("\n\n")
+                append(ATTACHMENT_PATHS_MARKER)
+                files.forEach { append("\n- ").append(it.relPath) }
+                append("\n（相对路径，用 read_file 读）")
+            }
+            if (images.isNotEmpty()) {
+                if (isNotEmpty()) append("\n\n")
+                append(IMAGE_PATHS_MARKER)
+                images.forEach { append("\n- ").append(it.relPath) }
+            }
+        }.trim()
+        if (content.isBlank()) return
+        subAgentError = null
         scope.launch {
             val outcome = SubAgentRunner.resume(
                 context = appContext,
                 id = id,
-                text = text,
+                text = content,
                 provider = provider,
                 tools = registry,
                 permission = permissionLevel,
@@ -1391,10 +1425,30 @@ class ChatViewModel(context: Context) {
                 sessionId = currentSessionId
             )
             // 不存在 / 正在运行 / 并发闸满这几种不会进记录表，原因只能在这里回显给用户
-            if (!outcome.ok) lastError = outcome.answer.removePrefix(SubAgentRunner.FAIL_PREFIX)
+            if (!outcome.ok) {
+                subAgentError = outcome.answer.removePrefix(SubAgentRunner.FAIL_PREFIX)
+            } else {
+                subAgentError = null
+            }
             FileLog.log("subagent", "续聊 " + id + " 结果=" + outcome.ok)
         }
     }
+
+    /** 停止一条运行中的子智能体；只停止该成员，不影响主会话回合。 */
+    fun cancelSubAgent(id: String) {
+        if (id.isBlank()) return
+        SubAgentRunner.cancel(
+            context = appContext,
+            id = id,
+            sessionId = currentSessionId
+        )
+    }
+
+    /** 子智能体统计视图的数据；只读摘要索引，不加载正文。 */
+    fun insightSubAgent(agentId: String): InsightSessionView? = context.insightSubAgent(agentId)
+
+    /** 子智能体页的操作错误（续聊失败、并发上限等），与主会话 lastError 分开存放。 */
+    var subAgentError by mutableStateOf<String?>(null)
 
     // ---- 工作区目录（实现见 SessionController.kt，这里只留调用口）----
 
@@ -1637,7 +1691,7 @@ class ChatViewModel(context: Context) {
     fun refreshStats() = context.refreshStats()
 
     /** 换会话后统计、时间账、计划/目标、上下文事件一起跟着换（见 [ContextState.resetStats]）。 */
-    private fun resetStats() = context.resetStats(currentSessionId)
+    private fun resetStats(deferContext: Boolean = false) = context.resetStats(currentSessionId, deferContext)
 
     /** 全部会话的消息总数，统计页「会话与消息」用。 */
     fun totalMessageCount(): Int = context.totalMessageCount()
@@ -1723,4 +1777,3 @@ class ChatViewModel(context: Context) {
         return provider + "/" + model
     }
 }
-

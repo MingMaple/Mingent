@@ -7,6 +7,7 @@ import com.zmf.agent.capability.tools.browser.support.data
 import com.zmf.agent.capability.tools.browser.support.textOrNull
 import com.zmf.agent.capability.tools.browser.support.toToolResult
 import com.zmf.agent.capability.tools.browser.support.unavailable
+import com.zmf.agent.capability.tools.browser.support.webTagSessionId
 import com.zmf.agent.core.model.PermissionLevel
 import org.json.JSONObject
 
@@ -16,9 +17,13 @@ class BrowserCookiesTool : Tool {
     override val name = "browser_cookies"
 
     override val description =
-        "查看或编辑内置浏览器的 Cookie。action=list 列出站点与条数（给 site 则列出该站点可读的 Cookie 名单）；" +
-            "add 给站点写入一条（site、name、value 必填）；remove 删除（site 必填，给 name 只删一条，不给则清该站可读的全部）；" +
-            "clear 清除全部 Cookie（需 confirm=true）。HttpOnly 项不在可读名单内。删除前如非用户明确要求，先向用户确认。" +
+        "查看或编辑内置浏览器当前 Web 作用域的 Cookie（子智能体与所属主会话共用，标签仍各自独立）。" +
+            "action=list 列出站点、Cookie 条数与登录 Cookie 名称数；给 site 则列出该站 Cookie（含值）与登录 Cookie（能取得值时含值，否则只列名称）。" +
+            "add 给站点写入一条（site、name、value 必填）；" +
+            "remove 删除（site 必填；给 name 时删除同名 Cookie，并对同名的登录 Cookie 发送过期指令；不给则清除该站全部 Cookie 与已识别的登录项）；" +
+            "clear 清除全部 Cookie（需 confirm=true）。" +
+            "登录 Cookie 按页面脚本不可读识别（HttpOnly）；只在能取得值时返回 value。按名称发送过期指令不保证清除全部非根路径项，清除全部 Cookie 作为兜底。" +
+            "删除前如非用户明确要求，先向用户确认。" +
             "只读档可用。"
 
     override val parametersJson = """
@@ -49,8 +54,9 @@ class BrowserCookiesTool : Tool {
         }
         val web = data() ?: return unavailable()
         web.bind(ctx.context)
+        val tagSessionId = ctx.webTagSessionId()
         val result = when (action) {
-            "list" -> web.cookieList(ctx.sessionId, args.textOrNull("site"))
+            "list" -> web.cookieList(tagSessionId, args.textOrNull("site"))
             "add" -> {
                 val site = args.textOrNull("site")
                     ?: return ToolResult.Error("[E_INVALID_ARGUMENT] add 需要 site：给出站点名后重试")
@@ -58,14 +64,14 @@ class BrowserCookiesTool : Tool {
                     ?: return ToolResult.Error("[E_INVALID_ARGUMENT] add 需要 name：给出 Cookie 名后重试")
                 val value = args.textOrNull("value")
                     ?: return ToolResult.Error("[E_INVALID_ARGUMENT] add 需要 value：给出 Cookie 值后重试")
-                web.cookieAdd(site, name, value)
+                web.cookieAdd(tagSessionId, site, name, value)
             }
             "remove" -> {
                 val site = args.textOrNull("site")
                     ?: return ToolResult.Error("[E_INVALID_ARGUMENT] remove 需要 site：给出站点名后重试")
-                web.cookieRemove(site, args.textOrNull("name"))
+                web.cookieRemove(tagSessionId, site, args.textOrNull("name"))
             }
-            else -> web.cookieClear(args.optBoolean("confirm", false))
+            else -> web.cookieClear(tagSessionId, args.optBoolean("confirm", false))
         }
         return result.toToolResult()
     }

@@ -13,8 +13,8 @@ import com.zmf.agent.infra.llm.ProviderCatalog
  *   工具总则、沙箱与删除、沟通、记忆、计划确认、各工具规则、Skill 目录、用户附加指令。它位于请求最前缀，
  *   只有逐字节不变才能命中 provider 的前缀缓存。
  * - **运行时快照** [buildRuntimeSnapshot]：不进 system，拼在**请求最末尾**（当前用户消息之后）。
- *   权限档、工作区路径、计划模式、当前时间、会话摘要这些会变的都在这里，并用一句
- *   「以下为最新状态，覆盖此前所有状态」将其与此前的历史隔开。
+ *   权限档、工作区路径、计划模式、当前时间、当前目标与状态变化这些会变的都在这里，抬头
+ *   「本轮运行状态（以此为准；历史消息里更早的状态块只描述当时，已经作废）」将其与此前的历史隔开。
  *
  * 为什么这样切：DeepSeek 的缓存按「缓存前缀单元」完整匹配，system 位于最前缀。若把分钟级的
  * 「当前时间」拼在第 2 段，用户稍后再发一句，system 即发生变化，整个请求连同全部历史都不命中缓存。
@@ -93,9 +93,7 @@ object PromptBuilder {
         sections += PromptSection(PromptOrders.PLAN_RULES, "计划确认", DefaultPrompts.PLAN_RULES)
         // 各工具的专有规则：由单工具插件提供，顺序按工具名固定，便于增删工具而不改动本文件
         sections += ToolPlugins.promptSections()
-         // 计划模式段**不进 system**：请求走 OpenAI 兼容 chat/completions，
-         // 未验证「user 之后插入第二条 system」是否被接受，因此改用等价方案：
-         // 规则文本由运行时快照承载（仅在开启时出现，关闭时不输出任何内容）。
+         // 计划模式段不进 system：规则文本由运行时快照承载（仅在开启时出现，关闭时不输出任何内容）。
         skillText(input.skills)?.let {
             sections += PromptSection(PromptOrders.SKILLS, "Skill", it)
         }
@@ -110,7 +108,7 @@ object PromptBuilder {
     /**
      * 运行时快照：拼在请求最末尾的那一份（不进 system）。
      *
-     * 内容按「变化频率」从低到高排列：权限档 / 工作区 / 计划模式 / 时间 / 摘要。
+     * 内容按「变化频率」从低到高排列：权限档 / 计划模式 / 工作区 / 时间 / 目标 / 变化。
      * 用户整份覆盖提示词时不注入：覆盖模式不再追加任何内容。
      */
     fun buildRuntimeSnapshot(

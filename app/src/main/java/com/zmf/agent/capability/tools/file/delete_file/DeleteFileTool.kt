@@ -46,7 +46,7 @@ class DeleteFileTool : Tool {
     override val description =
         "删除工作区内的一个文件或目录，能进回收站的删除先移入回收站。" +
             "删除前需要确认范围时先用 glob 查看目录内容；只删单个文件用它，不要用 terminal 的 rm。" +
-            "删目录必须传 recursive=true；工作区外删除需要一次授权码与「完全」权限。"
+            "删目录必须传 recursive=true；工作区外删除需要「完全」权限，无法进入回收站时还需一次授权码。"
 
     override val parametersJson = """
         {

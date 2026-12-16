@@ -192,7 +192,7 @@ object ScheduleStore {
      * 按任务自身规则计算 [now] 之后的下一次触发时刻；无法计算时返回 0。
      *
      * 此处刻意不参考 [ScheduleTask.nextAt] 以外的内容：调用方无论是新建、重排还是刚执行完，
-     * 都需要从当前时刻起的下一次，而非上次安排的时刻。
+     * 都需要从当前时刻起的下一次，而不是上次安排的时刻。
      */
     fun nextAfter(task: ScheduleTask, now: Long = System.currentTimeMillis()): Long =
         when (task.kind) {
@@ -204,7 +204,7 @@ object ScheduleStore {
         }
 
     /**
-     * 周期任务：以计划时刻而非实际触发时刻为锚计算下一次。
+     * 周期任务：以计划时刻而不是实际触发时刻为锚计算下一次。
      *
      * 真机实测（`dumpsys alarm`）：`setExactAndAllowWhileIdle` 在本机 ROM 上被降级为 45 秒窗口的
      * 模糊闹钟（`exactAllowReason=compat`），实际稳定延迟约 45 秒；若以实际触发时刻加间隔计算，
@@ -236,7 +236,7 @@ object ScheduleStore {
         cal.set(Calendar.MINUTE, parsed.second)
         cal.set(Calendar.SECOND, 0)
         cal.set(Calendar.MILLISECOND, 0)
-        // 使用 Calendar 增加一天而非 +86400000：跨夏令时地区不会产生一小时偏差
+        // 使用 Calendar 增加一天而不是 +86400000：跨夏令时地区不会产生一小时偏差
         if (cal.timeInMillis <= now) cal.add(Calendar.DAY_OF_YEAR, 1)
         return cal.timeInMillis
     }

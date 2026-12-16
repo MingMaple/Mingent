@@ -7,7 +7,7 @@ import com.zmf.agent.core.model.TextMode
 /**
  * 通用设置中部分开关的持久化。
  *
- * 发送流程的繁忙策略与设置页使用同一份数据，属于数据容器而非页面私有。
+ * 发送流程的繁忙策略与设置页使用同一份数据，属于数据容器而不是页面私有。
  *
  * 与 ThemeStore / FontSizeStore 共用 "app_prefs" 文件：备份导出的是整个 app_prefs.xml，
  * 独立文件会增加备份逻辑的登记项。
@@ -32,7 +32,7 @@ object GeneralPrefs {
     fun loadBusyMode(context: Context): BusySendMode =
         BusySendMode.fromName(prefs(context).getString(KEY_BUSY_SEND, null))
 
-    /** 写入繁忙发送策略：存储枚举名而非界面文案，修改文案不影响旧值读取。 */
+    /** 写入繁忙发送策略：存储枚举名而不是界面文案，修改文案不影响旧值读取。 */
     fun saveBusyMode(context: Context, mode: BusySendMode) {
         prefs(context).edit().putString(KEY_BUSY_SEND, mode.name).apply()
     }
@@ -48,7 +48,7 @@ object GeneralPrefs {
     fun loadTextMode(context: Context): TextMode =
         TextMode.fromName(prefs(context).getString(KEY_TEXT_MODE, null))
 
-    /** 写入展示模式：存枚举名而非界面文案，切换后下次打开任意会话沿用该值。 */
+    /** 写入展示模式：存枚举名而不是界面文案，切换后下次打开任意会话沿用该值。 */
     fun saveTextMode(context: Context, mode: TextMode) {
         prefs(context).edit().putString(KEY_TEXT_MODE, mode.name).apply()
     }

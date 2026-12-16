@@ -77,7 +77,7 @@ class CaptureAccessibilityService : AccessibilityService() {
         return withTimeoutOrNull(TIMEOUT_MS) { requestScreenshot() }
             ?: CaptureResult.Failure(
                 "E_CAPTURE_TIMEOUT",
-                "截屏请求超过 5 秒未返回：必须稍后重试；若持续超时，应在系统设置中重新开启本应用的无障碍服务。"
+                "截屏请求超过 5 秒未返回：请重试截屏；若持续超时，应在系统设置中重新开启本应用的无障碍服务。"
             )
     }
 
@@ -99,7 +99,7 @@ class CaptureAccessibilityService : AccessibilityService() {
                                 continuation.resume(
                                     CaptureResult.Failure(
                                         "E_CAPTURE_FAILED",
-                                        "系统未能返回可用的屏幕图像：必须稍后重试；" +
+                                        "系统未能返回可用的屏幕图像：请重试截屏；" +
                                             "若持续失败，应重新开启本应用的无障碍服务。"
                                     )
                                 )
@@ -127,7 +127,7 @@ class CaptureAccessibilityService : AccessibilityService() {
                             CaptureResult.Failure(
                                 "E_CAPTURE_FAILED",
                                 "系统截屏回调返回错误码 " + errorCode +
-                                    "：必须稍后重试；若持续失败，应重新开启本应用的无障碍服务。"
+                                    "：请重试截屏；若持续失败，应重新开启本应用的无障碍服务。"
                             )
                         )
                     }

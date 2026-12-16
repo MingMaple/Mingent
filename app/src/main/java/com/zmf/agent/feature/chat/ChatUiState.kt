@@ -36,7 +36,7 @@ internal data class ImageMenuTarget(
 /**
  * 图片详情的入参：这条消息的全部图片（缩略图顺序 = 选择/发送顺序）与被点开图片的下标。
  *
- * 一并传入而非仅传一张：详情中需支持左右切换查看，仅给一张则无法切换。
+ * 一并传入而不是仅传一张：详情中需支持左右切换查看，仅给一张则无法切换。
  */
 internal data class ViewerTarget(
     val paths: List<String>,
@@ -196,6 +196,12 @@ internal class ChatUiState(context: Context, private val sessionIdOf: () -> Stri
 
     val subAgentPanelOpen: MutableState<Boolean> = mutableStateOf(false)
     val subAgentDetailId: MutableState<String?> = mutableStateOf(null)
+    /** 子智能体页内的轨迹层是否打开；返回键与返回箭头按「轨迹 → 子智能体页 → 来路」处理。 */
+    val subAgentTraceOpen: MutableState<Boolean> = mutableStateOf(false)
+    /** 子智能体页的来路是否为上下文洞察页。 */
+    val subAgentReturnToInsight: MutableState<Boolean> = mutableStateOf(false)
+    /** 上下文洞察页当前查看的子智能体 id；null 表示查看主会话当前上下文。 */
+    val insightSubAgentId: MutableState<String?> = mutableStateOf(null)
 
     // 数据备份：导出选项 / 导入确认 / 导入报告
     val showExportDialog: MutableState<Boolean> = mutableStateOf(false)
@@ -276,6 +282,7 @@ internal class ChatUiState(context: Context, private val sessionIdOf: () -> Stri
     fun openContextHub(fromHome: Boolean) {
         contextHubFromHome.value = fromHome
         drawerOpen.value = false
+        insightSubAgentId.value = null
         page.value = AppPage.CONTEXT_HUB
     }
 

@@ -81,9 +81,15 @@ fun ComposerCommandPanel(
     onPickTemplate: (String) -> Unit = {},
     slashMode: Boolean = false,
     filter: String = "",
+    allowedCommands: Set<ComposerCommand>? = null,
     modifier: Modifier = Modifier
 ) {
-    val entries = buildPanelEntries(skills = skills, slashMode = slashMode, filter = filter)
+    val entries = buildPanelEntries(
+        skills = skills,
+        slashMode = slashMode,
+        filter = filter,
+        allowedCommands = allowedCommands
+    )
     PanelCard(modifier = modifier) {
         if (slashMode) {
             PanelEntryList(
@@ -140,13 +146,20 @@ internal sealed class PanelEntry {
 internal fun buildPanelEntries(
     skills: List<String>,
     slashMode: Boolean,
-    filter: String
+    filter: String,
+    allowedCommands: Set<ComposerCommand>? = null
 ): List<PanelEntry> = buildList {
-    val attach = ATTACH_COMMANDS.filter { it.matches(filter) }
-    val directives = DIRECTIVE_COMMANDS.filter { it.matches(filter) }
-    val contexts = CONTEXT_COMMANDS.filter { it.matches(filter) }
-    val templates = if (slashMode) SLASH_TEMPLATES.filter { it.matches(filter) } else emptyList()
-    val skillHits = skills.filter { skillMatches(it, filter) }
+    fun PanelCommand.allowed(): Boolean = allowedCommands?.contains(command) != false
+
+    val attach = ATTACH_COMMANDS.filter { it.matches(filter) && it.allowed() }
+    val directives = DIRECTIVE_COMMANDS.filter { it.matches(filter) && it.allowed() }
+    val contexts = CONTEXT_COMMANDS.filter { it.matches(filter) && it.allowed() }
+    val templates = if (slashMode && allowedCommands == null) {
+        SLASH_TEMPLATES.filter { it.matches(filter) }
+    } else {
+        emptyList()
+    }
+    val skillHits = if (allowedCommands == null) skills.filter { skillMatches(it, filter) } else emptyList()
 
     if (attach.isNotEmpty()) {
         add(PanelEntry.Title(PANEL_SECTION_ADD))
@@ -276,12 +289,19 @@ private val CONTEXT_COMMANDS = listOf(
 )
 
 /** 斜杠面板是否还有内容可显示；全空时调用方直接不画，省掉一条空卡片。 */
-internal fun composerPanelHasMatch(skills: List<String>, filter: String): Boolean =
-    ATTACH_COMMANDS.any { it.matches(filter) } ||
-        DIRECTIVE_COMMANDS.any { it.matches(filter) } ||
-        CONTEXT_COMMANDS.any { it.matches(filter) } ||
-        SLASH_TEMPLATES.any { it.matches(filter) } ||
-        skills.any { skillMatches(it, filter) }
+internal fun composerPanelHasMatch(
+    skills: List<String>,
+    filter: String,
+    allowedCommands: Set<ComposerCommand>? = null
+): Boolean {
+    fun PanelCommand.showable(): Boolean =
+        allowedCommands?.contains(command) != false && matches(filter)
+    return ATTACH_COMMANDS.any { it.showable() } ||
+        DIRECTIVE_COMMANDS.any { it.showable() } ||
+        CONTEXT_COMMANDS.any { it.showable() } ||
+        (allowedCommands == null && SLASH_TEMPLATES.any { it.matches(filter) }) ||
+        (allowedCommands == null && skills.any { skillMatches(it, filter) })
+}
 
 /**
  * 斜杠模板行：左边一根斜线 + 命令名，右侧说明它怎么接着写。

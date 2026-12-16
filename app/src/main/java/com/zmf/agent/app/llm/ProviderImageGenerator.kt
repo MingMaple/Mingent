@@ -83,7 +83,10 @@ class ProviderImageGenerator(private val context: Context) : ImageGenerator {
             // call.cancel() 引发的连接关闭同样是取消路径：先把取消语义传出去
             currentCoroutineContext().ensureActive()
             FileLog.log(TAG, "生图请求异常：" + (e.message ?: e.javaClass.simpleName))
-            ImageResult.Failure("E_IMAGE_REQUEST_FAILED", "图像请求失败：" + (e.message ?: "网络异常"))
+            ImageResult.Failure(
+                "E_IMAGE_REQUEST_FAILED",
+                "图像请求失败：" + (e.message ?: "网络异常") + "；请检查网络与模型配置后重试"
+            )
         } finally {
             // 正常读完也要收起钩子；此时响应体已关闭，call.cancel() 无副作用
             cancelHook.cancel()
@@ -92,21 +95,30 @@ class ProviderImageGenerator(private val context: Context) : ImageGenerator {
 
     private suspend fun decode(text: String, model: String): ImageResult {
         val root = runCatching { JSONObject(text) }.getOrNull()
-            ?: return ImageResult.Failure("E_IMAGE_REQUEST_FAILED", "图像服务返回的内容不是合法 JSON。")
+            ?: return ImageResult.Failure(
+                "E_IMAGE_REQUEST_FAILED",
+                "图像服务返回的内容不是合法 JSON：请核对模型接口是否兼容，或更换图像模型后重试。"
+            )
         val data = root.optJSONArray("data")?.optJSONObject(0)
-            ?: return ImageResult.Failure("E_IMAGE_REQUEST_FAILED", "图像服务未返回图像数据。")
+            ?: return ImageResult.Failure(
+                "E_IMAGE_REQUEST_FAILED",
+                "图像服务未返回图像数据：请重试，仍失败时更换图像模型或联系服务提供方。"
+            )
         val b64 = data.optString("b64_json", "")
         if (b64.isNotEmpty()) {
             val bytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()
             return if (bytes == null) {
-                ImageResult.Failure("E_IMAGE_REQUEST_FAILED", "图像数据解码失败。")
+                ImageResult.Failure("E_IMAGE_REQUEST_FAILED", "图像数据解码失败：请重试，仍失败时更换图像模型。")
             } else {
                 ImageResult.Success(bytes, "image/png", model)
             }
         }
         val url = data.optString("url", "")
         if (url.isEmpty()) {
-            return ImageResult.Failure("E_IMAGE_REQUEST_FAILED", "图像服务未返回 b64_json 或 url。")
+            return ImageResult.Failure(
+                "E_IMAGE_REQUEST_FAILED",
+                "图像服务未返回 b64_json 或 url：请核对模型接口是否兼容，或更换图像模型后重试。"
+            )
         }
         val download = Request.Builder().url(url).get().build()
         val call = client.newCall(download)
@@ -122,9 +134,9 @@ class ProviderImageGenerator(private val context: Context) : ImageGenerator {
             call.execute().use { response ->
                 val bytes = response.body?.bytes()
                 if (!response.isSuccessful || bytes == null) {
-                    ImageResult.Failure("E_IMAGE_REQUEST_FAILED", "图像下载失败。")
+                    ImageResult.Failure("E_IMAGE_REQUEST_FAILED", "图像下载失败：请检查网络后重试。")
                 } else if (bytes.size > MAX_BYTES) {
-                    ImageResult.Failure("E_IMAGE_TOO_LARGE", "图像超过 20 MB 上限。")
+                    ImageResult.Failure("E_IMAGE_TOO_LARGE", "图像超过 20 MB 上限：请降低尺寸后重试。")
                 } else {
                     ImageResult.Success(bytes, "image/png", model)
                 }
@@ -133,7 +145,10 @@ class ProviderImageGenerator(private val context: Context) : ImageGenerator {
             throw e
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
-            ImageResult.Failure("E_IMAGE_REQUEST_FAILED", "图像下载失败：" + (e.message ?: "网络异常"))
+            ImageResult.Failure(
+                "E_IMAGE_REQUEST_FAILED",
+                "图像下载失败：" + (e.message ?: "网络异常") + "；请检查网络后重试。"
+            )
         } finally {
             cancelHook.cancel()
         }

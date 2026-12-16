@@ -18,7 +18,7 @@ class BackupDataEntryTest {
         listOf(
             "sessions.json", "workspaces.json", "drafts.json", "queues.json", "stats.json",
             "schedules.json", "mcp.json", "goals.json", "plans.json", "todos.json",
-            "context_events.json"
+            "context_events.json", "subagents.json"
         ).forEach { name ->
             assertTrue("应接受：" + name, BackupArchive.dataEntryAllowed(name))
         }

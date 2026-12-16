@@ -382,7 +382,7 @@ internal fun ColumnScope.ChatMessageList(
         }
     }
 
-    // 冷启动 / 切换会话的首次落位：必须直接落在最后一条，而非列表顶部。
+    // 冷启动 / 切换会话的首次落位：必须直接落在最后一条，不停在列表顶部。
     // 为什么不能仅依赖上述跟随逻辑：该逻辑需读取 wasAtBottom，而 wasAtBottom 由下方
     // 「是否贴底」采样写入：重新打开 App 时列表仍在顶部，采样先行得出 false，
     // 跟随逻辑因此被抵消，最终停留在顶部。
@@ -605,17 +605,18 @@ internal fun ColumnScope.ChatMessageList(
                                 bottom = listBottomInset
                             )
                         },
-                        // 内容不足一屏时贴底（Bottom）：新消息应从底部向上增长，而非悬于半空。
+                        // 内容不足一屏时贴底（Bottom）：新消息应从底部向上增长，不悬于半空。
                         // 内容超过一屏后 Bottom 对齐无法生效，滚动行为与原先的 spacedBy 完全一致。
                         verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.Bottom)
                     ) {
-                        // 启动读盘完成前不显示占位文案：此时 messages 仍为空，
-                        // 先显示「输入消息开始对话」再被历史替换，会短暂呈现空会话状态
-                        if (items.isEmpty() && viewModel.startupReady) {
+                        // 启动读盘或切换会话的按需加载期间显示「载入历史…」，不显示空会话占位；
+                        // 只有载入完成且确实没有消息时才显示「输入消息开始对话」。
+                        val emptyHint = chatEmptyHint(viewModel.sessionLoading, viewModel.startupReady)
+                        if (items.isEmpty() && emptyHint != null) {
                             item {
                                 Box(Modifier.fillParentMaxSize(), contentAlignment = Alignment.Center) {
                                     Text(
-                                        text = "输入消息开始对话",
+                                        text = emptyHint,
                                         fontSize = 14.sp,
                                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
                                     )

@@ -214,6 +214,16 @@ internal fun ChatComposer(
     onAskGoto: (Int) -> Unit = {},
     /** 未决提问期间禁止发送／插话（输入框仍可输入，停止键仍可用）。 */
     sendBlocked: Boolean = false,
+    /** 输入框与发送是否可用；子智能体单轮终态与归档态置为 false。 */
+    inputEnabled: Boolean = true,
+    /** 模型与思考强度入口是否可改；单轮终态与归档态只读。 */
+    modelEnabled: Boolean = true,
+    /** 权限入口是否可改；子智能体页始终只读显示。 */
+    permissionEnabled: Boolean = true,
+    /** 「＋」面板可用的命令集合；null 表示主会话全量。 */
+    allowedCommands: Set<ComposerCommand>? = null,
+    /** 空草稿占位文案；null 时沿用主会话文案。 */
+    placeholderOverride: String? = null,
     modifier: Modifier = Modifier,
     // 父层拿它铺遮罩：不给也不会坏（自建一份就没人看）。给了就由本组件单向写 open、父层回调 dismiss
     panelHost: ComposerPanelHost = remember { ComposerPanelHost() }
@@ -233,7 +243,7 @@ internal fun ChatComposer(
     // 草稿为空但队列非空时同样可用：此时发送键的语义是「发送（插话）排队消息」，与占位提示一致
     // 未决提问期间不投递：DSH 在提问卡占用编辑器期间也是「能打字、发不出去」
     // 中止中一律不可发：取消与落盘尚未收尾，会话占用还没释放
-    val canSend = turnPhase != TurnPhase.ABORTING &&
+    val canSend = inputEnabled && !sendBlocked && turnPhase != TurnPhase.ABORTING &&
         (value.text.isNotBlank() || hasAttachment || queue.isNotEmpty()) && !sendBlocked
     // 运行中与中止中都算「本回合还在」，停止键／中止中的槽位据此常驻
     val streaming = turnPhase != TurnPhase.IDLE
@@ -257,7 +267,8 @@ internal fun ChatComposer(
     // 斜杠指令：以 "/" 开头就把同一张面板当过滤结果用；删掉 "/" 或一条都不命中时它自己就收了，
     // 所以不需要额外的关闭状态，输入框里的文本就是唯一真相
     val slashQuery: String? = if (value.text.startsWith("/")) value.text.drop(1).trim() else null
-    val slashActive = !slashClosed && slashQuery != null && composerPanelHasMatch(skills, slashQuery)
+    val slashActive = inputEnabled && !slashClosed && slashQuery != null &&
+        composerPanelHasMatch(skills, slashQuery, allowedCommands)
     val commandPanelOpen = panel == ComposerPanelKind.PLUS || slashActive
 
     Column(modifier = modifier.fillMaxWidth()) {
@@ -334,6 +345,7 @@ internal fun ChatComposer(
                             skills = skills,
                             planMode = planMode,
                             activeGoal = activeGoal,
+                            allowedCommands = allowedCommands,
                             onPick = { command ->
                                 // 斜杠调出来的那一条选完必须抹掉 "/xxx"，否则这句话会连着发第二次
                                 if (slashActive) onValueChange(TextFieldValue(""))
@@ -406,17 +418,22 @@ internal fun ChatComposer(
                     slashClosed = false
                     onValueChange(updated)
                 },
+                enabled = inputEnabled,
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 22.dp, max = 128.dp),
-                textStyle = TextStyle(fontSize = 15.sp, lineHeight = 21.sp, color = onSurface),
+                textStyle = TextStyle(
+                    fontSize = 15.sp,
+                    lineHeight = 21.sp,
+                    color = if (inputEnabled) onSurface else onSurface.copy(alpha = 0.40f)
+                ),
                 cursorBrush = SolidColor(accent),
                 maxLines = 6,
                 decorationBox = { inner ->
                     Box {
                         if (value.text.isEmpty()) {
                             Text(
-                                text = if (queue.isEmpty()) {
+                                text = placeholderOverride ?: if (queue.isEmpty()) {
                                     "发消息，/ 调用指令"
                                 } else {
                                     "发送排队消息，长按 ↑ 插话发送全部"
@@ -439,7 +456,7 @@ internal fun ChatComposer(
                     modifier = Modifier
                         .size(36.dp)
                         .clip(CircleShape)
-                        .clickable {
+                        .clickable(enabled = allowedCommands?.isNotEmpty() != false) {
                             panel = if (panel == ComposerPanelKind.PLUS) {
                                 ComposerPanelKind.NONE
                             } else {
@@ -458,6 +475,7 @@ internal fun ChatComposer(
                 }
                 PermissionChip(
                     label = permissionLabel,
+                    enabled = permissionEnabled,
                     onClick = {
                         panel = if (panel == ComposerPanelKind.PERMISSION) {
                             ComposerPanelKind.NONE
@@ -491,7 +509,7 @@ internal fun ChatComposer(
                         // 面板展开时给底色：DSH 的触发按钮在 aria-expanded 时同样吃 interactive-bg-hover，
                         // 让「这个按钮正开着」不必只靠面板本身表达
                         .background(if (panel == ComposerPanelKind.MODEL) UiColors.rowSelected else Color.Transparent)
-                        .clickable {
+                        .clickable(enabled = modelEnabled) {
                             panel = if (panel == ComposerPanelKind.MODEL) {
                                 ComposerPanelKind.NONE
                             } else {
@@ -500,7 +518,10 @@ internal fun ChatComposer(
                         },
                     contentAlignment = Alignment.Center
                 ) {
-                    ModelGlyph(tint = onSurface.copy(alpha = 0.72f), iconSize = 20.dp)
+                    ModelGlyph(
+                        tint = onSurface.copy(alpha = if (modelEnabled) 0.72f else 0.40f),
+                        iconSize = 20.dp
+                    )
                 }
                 // 第二颗：上下文占用。缩略态就是一个圆环：底环是暗的，亮起来的弧长就是占比
                 Box(
@@ -1026,7 +1047,7 @@ private fun QueueAction(onClick: () -> Unit, glyph: @Composable (Color) -> Unit)
 
 /** 权限芯片：「仅可查看」，点击后弹出三档选择器。 */
 @Composable
-private fun PermissionChip(label: String, onClick: () -> Unit) {
+private fun PermissionChip(label: String, enabled: Boolean = true, onClick: () -> Unit) {
     val onSurface = MaterialTheme.colorScheme.onSurface
     Row(
         modifier = Modifier
@@ -1034,7 +1055,7 @@ private fun PermissionChip(label: String, onClick: () -> Unit) {
             .height(28.dp)
             .clip(RoundedCornerShape(9.dp))
             .background(onSurface.copy(alpha = 0.06f))
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -1063,7 +1084,7 @@ private fun PermissionChip(label: String, onClick: () -> Unit) {
         Text(
             text = label,
             fontSize = 12.sp,
-            color = onSurface.copy(alpha = 0.75f),
+            color = onSurface.copy(alpha = if (enabled) 0.75f else 0.40f),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )

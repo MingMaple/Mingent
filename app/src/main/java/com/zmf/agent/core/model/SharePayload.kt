@@ -9,7 +9,7 @@ import android.net.Uri
  *
  * 它是「外部内容」的规范化结构：来源应用、标题、正文、图片地址、接收时间与去重签名。
  * 解析 Intent 的部分属于 feature（需要 Android 组件语义与工作区落盘），但结构本身会被
- * 界面状态、发送链路与日志多处引用，若放在 feature 就会迫使 app 层跨 feature 取类型；
+ * 界面状态、发送流程与日志多处引用，若放在 feature 就会迫使 app 层跨 feature 取类型；
  * 它又不读写文件、不弹界面，因此也不属于 infra 或 capability。按 `_Docs/模块化.md` §3
  * 的落位决策树第 3 条，纯数据落 core。
  *
@@ -17,13 +17,13 @@ import android.net.Uri
  *
  * 分享内容常含私人对话与代码片段。本类型不提供任何日志格式化方法：调用方写日志时
  * **只允许记录 MIME、字符数 / 字节数、图片张数与来源包名**，不得输出 [text] 正文。
- * 发送链路同样以「不记录正文」的方式写 `[chat]` 日志（见 `SendController` 的分享入口）。
+ * 发送流程同样以「不记录正文」的方式写 `[chat]` 日志（见 `SendController` 的分享入口）。
  *
  * @param sourcePackage 发起分享的应用包名；系统未提供时为 null
  * @param title 发送方给出的标题或主题；仅用于日志与兜底，不写入消息正文
  * @param text 分享正文；发送方未提供时为 null
  * @param imageUris 图片地址（按发送顺序去重）；可来自 `ClipData` 与 `EXTRA_STREAM` 两处
- * @param fileUris 非图片的文件地址（按发送顺序去重）；与 [imageUris] 分开存放，图片仍走图片链路
+ * @param fileUris 非图片的文件地址（按发送顺序去重）；与 [imageUris] 分开存放，图片仍走图片上传路径
  * @param mimeTypes 解析过程中出现过的 MIME（宿主类型与每个条目的类型），用于去重与日志
  * @param receivedAt 接收时刻的墙钟毫秒，用于去重窗口与面板展示
  * @param signature 去重签名，由 [signatureOf] 生成，不含正文原文

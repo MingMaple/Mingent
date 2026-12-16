@@ -25,6 +25,11 @@ data class ModelCapability(
     val contextWindow: Int = 0,
     /** 单次请求最大输出 token。设为 0 表示未知。 */
     val maxOutput: Int = 0,
+    /**
+     * 是否用服务端返回的真实输入 tokens 校正上下文水位。
+     * 目前只在 DeepSeek预设启用；其他模型没有该返回或口径不同，继续用分段估算。
+     */
+    val contextWaterFromUsage: Boolean = false,
 
     // ---- 模态 & 思考 ----
 

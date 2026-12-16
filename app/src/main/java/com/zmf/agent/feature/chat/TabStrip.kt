@@ -70,6 +70,8 @@ data class TabStripItem(
  * @param itemWidth 单枚条目的**定宽**（宽度自适应口径）：给出时每枚条目按它取宽——
  *   空间充足时条目较长、条目多时按均分压缩、下限由调用方钳好（96dp 最小长度）；
  *   null 保持按内容收窄、只受 [maxItemWidth] 限制的旧口径（计划页等按内容变化的条目）
+ * @param itemWidths 逐枚定宽；非空时优先于 [itemWidth]，供调用方按标题内容计算比例宽度
+ * @param entryToken 页面进入信号；变化时重置横向滚动并把活动标签滚入可见区
  */
 @Composable
 fun TabStrip(
@@ -80,19 +82,26 @@ fun TabStrip(
     modifier: Modifier = Modifier,
     horizontalPadding: Dp = 16.dp,
     maxItemWidth: Dp = 190.dp,
-    itemWidth: Dp? = null
+    itemWidth: Dp? = null,
+    itemWidths: List<Dp>? = null,
+    entryToken: Any? = null
 ) {
     val scroll = rememberScrollState()
     // 每枚条目在滚动内容中的位置：自动滚动据此判断是否可见
     val bounds = remember(items) { mutableMapOf<String, TabBounds>() }
     // 用户手动点选条目时保留其滑动位置，不被自动滚动拉回
     var autoScrollOnSelect by remember { mutableStateOf(true) }
-    LaunchedEffect(selectedKey, items) {
-        if (!autoScrollOnSelect) {
+    var lastEntryToken by remember { mutableStateOf(entryToken) }
+    LaunchedEffect(selectedKey, items, entryToken) {
+        val entryChanged = entryToken != lastEntryToken
+        lastEntryToken = entryToken
+        if (!entryChanged && !autoScrollOnSelect) {
             // 本次为用户点选：仅复位开关，不改变位置
             autoScrollOnSelect = true
             return@LaunchedEffect
         }
+        autoScrollOnSelect = true
+        if (entryChanged) scroll.scrollTo(0)
         val key = selectedKey ?: return@LaunchedEffect
         // 首帧时条目尚未测量位置、视口宽度为 0：等待数帧后测量并滚动
         repeat(8) {
@@ -122,14 +131,14 @@ fun TabStrip(
         // 压缩：条目间距 8→6dp，同等宽度下多容纳一枚条目
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        items.forEach { item ->
+        items.forEachIndexed { index, item ->
             TabChip(
                 label = item.label,
                 selected = item.key == selectedKey,
                 muted = item.muted,
                 stop = item.stop,
                 maxWidth = maxItemWidth,
-                exactWidth = itemWidth,
+                exactWidth = itemWidths?.getOrNull(index) ?: itemWidth,
                 modifier = Modifier.onGloballyPositioned { coords ->
                     bounds[item.key] = TabBounds(
                         x = coords.positionInParent().x,
@@ -164,7 +173,7 @@ private fun TabChip(
     label: String,
     selected: Boolean,
     muted: Boolean,
-    /** 尾部按钮显示终止方框而非叉号：助手前台占用的标签。 */
+    /** 尾部按钮显示终止方框而不是叉号：助手前台占用的标签。 */
     stop: Boolean,
     /** 整枚条目的宽度上限；文本区的上限由它减去内距与尾部按钮的热区得出。 */
     maxWidth: Dp,
@@ -195,15 +204,20 @@ private fun TabChip(
             .saltRowClickable(shape, onClick = onClick)
     ) {
         Row(
-            modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
+            modifier = Modifier
+                .then(if (exactWidth != null) Modifier.fillMaxWidth() else Modifier)
+                .padding(start = 10.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
                 text = label,
-                // 10dp 左内距 + 26dp 的 × 热区 + 4dp 右内距；定宽按同一式子截断
-                modifier = Modifier.widthIn(
-                    max = ((exactWidth ?: maxWidth) - 40.dp).coerceAtLeast(48.dp)
-                ),
+                // 定宽标签：标题占满剩余空间，关闭按钮固定在标签最右端；
+                // 自适应宽度标签：10dp 左内距 + 26dp 的 × 热区 + 4dp 右内距，按上限截断
+                modifier = if (exactWidth != null) {
+                    Modifier.weight(1f)
+                } else {
+                    Modifier.widthIn(max = (maxWidth - 40.dp).coerceAtLeast(48.dp))
+                },
                 fontSize = 13.sp,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                 maxLines = 1,

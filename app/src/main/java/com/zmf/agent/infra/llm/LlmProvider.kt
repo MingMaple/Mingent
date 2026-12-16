@@ -61,7 +61,7 @@ sealed interface LlmEvent {
 
     /**
      * 一次请求收尾。`cachedTokens` 是这次输入里命中**提示词缓存**的那部分 token：
-     * 服务端未返回（非 DeepSeek、旧接口或未启用缓存）时为 0，界面应显示「—」而非「0%」。
+     * 服务端未返回（非 DeepSeek、旧接口或未启用缓存）时为 0，界面应显示「—」而不是「0%」。
      *
      * 其余三个字段用于在其他模型下完整记账：各家上报用量的位置与口径不同，
      * 归一化在此处完成，上层（循环、界面、落盘）仅面对一套统一结构。
@@ -71,7 +71,7 @@ sealed interface LlmEvent {
         val promptTokens: Int,
         val completionTokens: Int,
         val cachedTokens: Int = 0,
-        /** 服务端是否上报缓存字段：未上报时不得计入，界面显示「—」而非 0%。 */
+        /** 服务端是否上报缓存字段：未上报时不得计入，界面显示「—」而不是 0%。 */
         val cacheReported: Boolean = false,
         /** 写入缓存的 tokens：Anthropic 系会报，DeepSeek / OpenAI 没有这一项（null = 不报）。 */
         val cacheWriteTokens: Int? = null,
@@ -193,7 +193,7 @@ data class UsageBuckets(
     val uncachedInputTokens: Int,
     /** 命中缓存的输入 token 数；[cacheReadReported] 为 false 时恒为 0。 */
     val cacheReadTokens: Int,
-    /** 服务端是否上报缓存读取：未上报时面板不显示该行，而非写入 0。 */
+    /** 服务端是否上报缓存读取：未上报时面板不显示该行，不写入 0。 */
     val cacheReadReported: Boolean,
     /** 缓存写入：null = 这家服务商没有这一项（DeepSeek / OpenAI），面板上不显示这一行。 */
     val cacheWriteTokens: Int? = null,
@@ -253,7 +253,7 @@ interface LlmProvider {
     /**
      * 发起一次流式请求，按到达顺序推送 [LlmEvent]。
      *
-     * 错误不通过抛异常上抛，而是以 [LlmEvent.Failed] 结束流。
+     * 错误不以抛异常上抛，改以 [LlmEvent.Failed] 结束流。
      */
     fun stream(request: ChatRequest): Flow<LlmEvent>
 }

@@ -29,7 +29,7 @@ class ContextClearTool : Tool {
 
     override val description =
         "清空本会话的助手侧上下文，正文一条不删，用户仍可翻阅历史。需要用户先在输入框发送 /clear 授权：" +
-            "授权 5 分钟内有效、一次性、用后即失效，未授权调用会被拒绝。受理后清空在本回合结束执行，" +
+            "授权 5 分钟内有效、一次性、用后即失效，未授权调用会被拒绝；子智能体不接受清空授权。受理后清空在本回合结束执行，" +
             "交接件与一条 CLEAR 事件留给事后查证。至少需要工作区权限档。"
 
     override val parametersJson = """
@@ -56,11 +56,11 @@ class ContextClearTool : Tool {
     override suspend fun invoke(args: JSONObject, ctx: ToolContext): ToolResult {
         validationError(args)?.let { return ToolResult.Error(it) }
         val reason = args.optString("reason", "").trim()
-        // 子智能体没有自己的会话，也看不到授权行：替父会话清空属越权，直接拒绝
+        // 子智能体不接收主会话的清空授权：拒绝，避免误清父会话或自身上下文
         if (ctx.isSubAgent) {
             return ToolResult.Error(
                 "[E_UNAUTHORIZED] 现象：子智能体不能清空上下文。原因：清空只对本会话有效，" +
-                    "子智能体没有自己的会话，也看不到授权行。处置：把「需要清空」这一结论回给父会话，" +
+                    "子智能体不接收主会话的清空授权。处置：把「需要清空」这一结论回给父会话，" +
                     "由父会话自行处理。"
             )
         }

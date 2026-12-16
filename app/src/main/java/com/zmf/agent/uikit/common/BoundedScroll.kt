@@ -36,7 +36,7 @@ import androidx.compose.ui.unit.Dp
 /**
  * 接收内层滚动到边界后的剩余位移，使其不再向上传递。
  *
- * 判定条件置于事件中（state.maxValue > 0），而非「是否挂载该连接」：
+ * 判定条件置于事件中（state.maxValue > 0），不按「是否挂载该连接」判定：
  * 若按 overflowing 条件增删 nestedScroll，折叠动画期间 modifier 链会随之变化，
  * 同一次布局需要重建节点，表现为动画结束后出现跳动。将条件判断移入事件后，
  * modifier 链始终保持不变，短内容仍将滑动交由外层处理（行为一致）。

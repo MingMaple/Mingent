@@ -9,6 +9,7 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.activity.compose.BackHandler
@@ -112,14 +113,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
-/** 工作区展开后先只显示这么多条会话；「展开其余」每次也只多放这么多条（与 DSH 的水位步长一致）。 */
-private const val SESSION_PREVIEW = 5
-
 /** 搜索结果上限，与 DSH 的 resultLimit 同义；超出时提示缩小范围。 */
 private const val SEARCH_RESULT_LIMIT = 50
 
 /** 正文命中片段截取的字数。 */
 private const val SEARCH_SNIPPET_CHARS = 60
+
+/** 工作区会话列中的一项：会话行或「展开其余」行；两者处在同一份增删与位移动画列表中。 */
+private sealed interface SessionTreeEntry {
+    data class Session(val session: ChatSession) : SessionTreeEntry
+    data class Overflow(val hidden: Int, val expanded: Boolean) : SessionTreeEntry
+}
 
 /**
  * 非当前会话的「⋯」在抬手之后继续显示的时间。
@@ -403,7 +407,7 @@ fun AppDrawerContent(
     // 不落盘、进程内有效，重启回到 5 条
     val watermark = remember { mutableStateMapOf<String, Int>() }
     var themeExpanded by remember { mutableStateOf(false) }
-    // 「⋯」使用伴随面板而非弹窗（理由见 DrawerMenuPopover）：工作区与会话两个层级一致。
+    // 「⋯」使用伴随面板而不是弹窗（理由见 DrawerMenuPopover）：工作区与会话两个层级一致。
     // anchor 记录该行「⋯」在窗口中的矩形，面板据此贴左下/左上弹出；点击空白处或按返回键收起。
     var sessionMenu by remember { mutableStateOf<ChatSession?>(null) }
     var sessionMenuAnchor by remember { mutableStateOf(Rect.Zero) }
@@ -960,7 +964,7 @@ fun AppDrawerContent(
     deletingWorkspace?.let { space ->
         AlertDialog(
             onDismissRequest = { deletingWorkspace = null },
-            title = { Text("删除工作区？", fontSize = 17.sp) },
+            title = { Text("删除工作区", fontSize = 17.sp) },
             text = {
                 Text(
                     text = onDeleteWorkspacePrompt(space.id),
@@ -1026,7 +1030,7 @@ private fun WorkspaceSection(
     expanded: Boolean,
     /** 当前放出的会话条数（水位）。默认 [SESSION_PREVIEW]，点一次「展开其余」加一档。 */
     watermark: Int,
-    /** 冷启动待回位的会话：若它排在水位之外，固定用它占据第 5 个位置。 */
+    /** 冷启动待回位的会话：已唤醒且排在水位之外时，替换当前窗口里最后一条已唤醒会话。 */
     revealSessionId: String?,
     /** 目标会话行的窗口矩形：由上层据此滚动到它。 */
     onRevealBounds: (Rect) -> Unit,
@@ -1122,60 +1126,76 @@ private fun WorkspaceSection(
     }
 
     if (expanded) {
-        // 水位：放出的会话条数。冷启动回位目标是自然序第 5 名之后时，固定让它占第 5 位；
-        // 之后每展开一档，它仍留在第 5 位，其余会话在它两侧按自然序补进来（不再跳回原位置）
-        val limit = watermark.coerceIn(SESSION_PREVIEW, maxOf(sessions.size, SESSION_PREVIEW))
-        val visible = run {
-            val index = revealSessionId?.let { id -> sessions.indexOfFirst { it.id == id } } ?: -1
-            if (index < SESSION_PREVIEW) {
-                sessions.take(limit)
-            } else if (index < limit) {
-                sessions.take(limit).toMutableList().apply {
-                    removeAt(index)
-                    add(SESSION_PREVIEW - 1, sessions[index])
-                }
-            } else {
-                // 目标在水位之外：顶掉水位末位，其余原位顺延，被挤出的那条下一档再出现
-                sessions.take(limit).toMutableList().apply {
-                    removeAt(lastIndex)
-                    add(SESSION_PREVIEW - 1, sessions[index])
-                }
+        val window = drawerSessionWindow(sessions, watermark, revealSessionId)
+        val entries = buildList<SessionTreeEntry> {
+            window.visible.forEach { add(SessionTreeEntry.Session(it)) }
+            // 与 DSH 同口径：默认水位仍有隐藏会话时才保留这一行；展开到全部可见时改为「收起」
+            if (window.baselineHiddenCount > 0) {
+                add(SessionTreeEntry.Overflow(window.hiddenCount, window.hiddenCount == 0))
             }
         }
-        val hidden = sessions.size - visible.size
-        // 会话行也走增删动画：新建 / 分叉从 0 高度展开，归档 / 移出工作区时收缩后再移除，
-        // 余下的行平滑补位，不会出现「整列瞬间跳一格」
-        AnimatedPresenceColumn(items = visible, keyOf = { it.id }) { session ->
-            SessionTreeRow(
-                session = session,
-                isCurrent = session.id == currentSessionId,
-                archived = session.archived,
-                onBounds = if (session.id == revealSessionId) onRevealBounds else null,
-                menuOpen = menuSessionId == session.id,
-                revealed = revealedSessionId == session.id,
-                onHoldChange = { pressed -> onSessionHold(session.id, pressed) },
-                onClick = {
-                    if (session.archived) onArchivedSessionOpen() else onPickSession(session.id)
-                },
-                onMenu = { anchor -> onSessionMenu(session, anchor) },
-                waiting = session.id in waitingSessionIds
-            )
-        }
-        if (sessions.size > SESSION_PREVIEW) {
-            Text(
-                text = if (hidden == 0) "收起" else "展开其余 " + hidden + " 个会话",
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .saltCardRow() { if (hidden == 0) onCollapse() else onExpandMore() }
-                    // 固定容器高 34dp：行高 24sp，上下余量由居中分配，文字垂直居中
-                    .height(34.dp)
-                    .wrapContentHeight(Alignment.CenterVertically)
-                    .padding(start = 34.dp, end = 12.dp),
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
-            )
+        // 会话行与「展开其余」走同一份增删与位移动画：新建 / 分叉从 0 高度展开，
+        // 归档 / 移出工作区时收缩后再移除；「展开其余」作为稳定 key 的行随列表平滑换位
+        AnimatedPresenceColumn(
+            items = entries,
+            keyOf = { entry ->
+                when (entry) {
+                    is SessionTreeEntry.Session -> entry.session.id
+                    is SessionTreeEntry.Overflow -> "overflow"
+                }
+            },
+            // 与 DSH 一致：新会话只淡入，不展开高度；已有行用位移动画让位，避免新行与旧行重叠
+            enter = fadeIn(tween(100, easing = LinearEasing))
+        ) { entry ->
+            when (entry) {
+                is SessionTreeEntry.Session -> {
+                    val session = entry.session
+                    SessionTreeRow(
+                        session = session,
+                        isCurrent = session.id == currentSessionId,
+                        archived = session.archived,
+                        onBounds = if (session.id == revealSessionId) onRevealBounds else null,
+                        menuOpen = menuSessionId == session.id,
+                        revealed = revealedSessionId == session.id,
+                        onHoldChange = { pressed -> onSessionHold(session.id, pressed) },
+                        onClick = {
+                            if (session.archived) onArchivedSessionOpen() else onPickSession(session.id)
+                        },
+                        onMenu = { anchor -> onSessionMenu(session, anchor) },
+                        waiting = session.id in waitingSessionIds
+                    )
+                }
+                is SessionTreeEntry.Overflow -> SessionOverflowRow(
+                    hidden = entry.hidden,
+                    expanded = entry.expanded,
+                    onExpandMore = onExpandMore,
+                    onCollapse = onCollapse
+                )
+            }
         }
     }
+}
+
+/** 「展开其余 N 个会话」与「收起」共用的一行；作为会话列的一员参与位移动画。 */
+@Composable
+private fun SessionOverflowRow(
+    hidden: Int,
+    expanded: Boolean,
+    onExpandMore: () -> Unit,
+    onCollapse: () -> Unit
+) {
+    Text(
+        text = if (expanded) "收起" else "展开其余 " + hidden + " 个会话",
+        modifier = Modifier
+            .fillMaxWidth()
+            .saltCardRow { if (expanded) onCollapse() else onExpandMore() }
+            // 固定容器高 34dp：行高 24sp，上下余量由居中分配，文字垂直居中
+            .height(34.dp)
+            .wrapContentHeight(Alignment.CenterVertically)
+            .padding(start = 34.dp, end = 12.dp),
+        fontSize = 12.sp,
+        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
+    )
 }
 
 /**

@@ -62,7 +62,7 @@ import com.zmf.agent.uikit.theme.UiColors
 /**
  * 「提示词」折叠卡：追加指令 / 整份覆盖 / 生效预览。
  *
- * 独立成一个 composable（而不是并进某一页），是因为它既是上下文配置页的第一段，
+ * 独立成一个 composable（并未并进某一页），因为它既是上下文配置页的第一段，
  * 也可能被其它入口复用；页面只负责传当前值、收回保存结果，读写落盘交给调用方。
  *
  * 草稿状态以传入值作为 remember key：父页面换值（重新读盘 / 恢复默认）时草稿必须跟着重置。
@@ -83,7 +83,7 @@ fun PromptSection(
     var extraDraft by remember(extraPrompt) { mutableStateOf(extraPrompt) }
     var overrideDraft by remember(overridePrompt) { mutableStateOf(overridePrompt) }
 
-    // 预览始终基于草稿而非已保存值，输入后即可看到拼接的实际结果
+    // 预览始终基于草稿而不是已保存值，输入后即可看到拼接的实际结果
     val preview = remember(extraDraft, overrideDraft) {
         PromptBuilder.build(
             PromptInput(extraInstructions = extraDraft, systemOverride = overrideDraft)

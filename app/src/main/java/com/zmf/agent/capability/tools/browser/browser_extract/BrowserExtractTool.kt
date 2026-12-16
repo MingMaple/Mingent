@@ -8,6 +8,7 @@ import com.zmf.agent.capability.tools.browser.support.control
 import com.zmf.agent.capability.tools.browser.support.textOrNull
 import com.zmf.agent.capability.tools.browser.support.toToolResult
 import com.zmf.agent.capability.tools.browser.support.unavailable
+import com.zmf.agent.capability.tools.browser.support.webTagSessionId
 import com.zmf.agent.core.model.PermissionLevel
 import org.json.JSONObject
 
@@ -42,7 +43,7 @@ class BrowserExtractTool : Tool {
         val maxChars = args.optInt("max_chars", 8000).coerceIn(1, 20_000)
         val web = control() ?: return unavailable()
         return web.act(
-            ctx.sessionId,
+            ctx.webTagSessionId(),
             null,
             DomAction.Extract(
                 ref = args.textOrNull("ref"),

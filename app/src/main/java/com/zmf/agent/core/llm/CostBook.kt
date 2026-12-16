@@ -114,7 +114,7 @@ object CostBook {
      * 2. 周末 → 空闲，但**调休补班日**例外，那天按工作日算；
      * 3. 其余按工作日时段判定。
      *
-     * 表外年份不做推测：只按周末与时段判断，不会整年落进空闲价。
+     * 表外年份不做推测：只按周末与时段判断，不会把整年按空闲价计费。
      */
     fun isPeak(atMillis: Long): Boolean {
         val time = Instant.ofEpochMilli(atMillis).atZone(zone)

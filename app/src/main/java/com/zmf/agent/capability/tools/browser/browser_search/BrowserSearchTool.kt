@@ -3,10 +3,12 @@ package com.zmf.agent.capability.tools.browser.browser_search
 import com.zmf.agent.capability.tools.Tool
 import com.zmf.agent.capability.tools.ToolContext
 import com.zmf.agent.capability.tools.ToolResult
+import com.zmf.agent.capability.tools.PathAccess
 import com.zmf.agent.capability.tools.browser.support.data
 import com.zmf.agent.capability.tools.browser.support.textOrNull
 import com.zmf.agent.capability.tools.browser.support.toToolResult
 import com.zmf.agent.capability.tools.browser.support.unavailable
+import com.zmf.agent.capability.tools.browser.support.webTagSessionId
 import com.zmf.agent.core.model.PermissionLevel
 import org.json.JSONObject
 
@@ -22,6 +24,7 @@ class BrowserSearchTool : Tool {
     override val description =
         "在浏览页里搜索关键词或打开输入：像网址的输入直接打开，其余按当前或指定搜索引擎搜索。" +
             "engine 可选，取 browser_settings 列出的引擎 id；new_tab 默认 true；" +
+            "incognito 为 true 时结果标签按无痕打开，缺省为 false；" +
             "foreground=false 时结果标签转静默（用户看不到），需要用户看到时传 true。" +
             "只查资料不操作页面时优先用 web_search；只读档可用。"
 
@@ -33,6 +36,7 @@ class BrowserSearchTool : Tool {
             "engine": {"type": "string", "description": "搜索引擎 id（如 baidu、bing）；缺省用当前引擎"},
             "new_tab": {"type": "boolean", "description": "为 true 时新建标签，默认 true"},
             "foreground": {"type": "boolean", "description": "true 时标签对用户可见（默认），false 转静默占用"},
+            "incognito": {"type": "boolean", "description": "为 true 时按无痕打开标签，默认 false"},
             "description": {"type": "string", "description": "这一步在做什么，5–10 个词"}
           },
           "required": ["query"]
@@ -51,11 +55,13 @@ class BrowserSearchTool : Tool {
         val web = data() ?: return unavailable()
         web.bind(ctx.context)
         return web.search(
-            sessionId = ctx.sessionId,
+            sessionId = ctx.webTagSessionId(),
             query = query,
             engineId = args.textOrNull("engine"),
             newTab = args.optBoolean("new_tab", true),
-            foreground = args.optBoolean("foreground", true)
+            foreground = args.optBoolean("foreground", true),
+            incognito = args.optBoolean("incognito", false),
+            allowPublicDownload = PathAccess.canWritePublicDownload(ctx)
         ).toToolResult()
     }
 }

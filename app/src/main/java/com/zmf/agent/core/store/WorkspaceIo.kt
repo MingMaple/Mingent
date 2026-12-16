@@ -271,30 +271,32 @@ class SafWorkspaceIo internal constructor(
     override fun readText(rel: String): String {
         val located = locate(rel) ?: throw FileNotFoundException("文件不存在：" + displayPath(rel))
         return located.first.readText(located.second)
-            ?: throw IOException("读这个文件失败：" + displayPath(rel))
+            ?: throw IOException("读这个文件失败：" + displayPath(rel) + "；请确认文件存在且可读后重试")
     }
 
     override fun openReader(rel: String): BufferedReader {
         val located = locate(rel) ?: throw FileNotFoundException("文件不存在：" + displayPath(rel))
         val input = located.first.openInputStream(located.second)
-            ?: throw IOException("打不开这个文件：" + displayPath(rel))
+            ?: throw IOException("打不开这个文件：" + displayPath(rel) + "；请确认文件存在且可读后重试")
         return input.bufferedReader(Charsets.UTF_8)
     }
 
     override fun openStream(rel: String): InputStream {
         val located = locate(rel) ?: throw FileNotFoundException("文件不存在：" + displayPath(rel))
         return located.first.openInputStream(located.second)
-            ?: throw IOException("打不开这个文件：" + displayPath(rel))
+            ?: throw IOException("打不开这个文件：" + displayPath(rel) + "；请确认文件存在且可读后重试")
     }
 
     override fun writeText(rel: String, text: String) {
         val clean = cleanRel(rel)
-        if (clean.isEmpty()) throw IOException("不能把内容写到工作区根目录上")
+        if (clean.isEmpty()) throw IOException("不能把内容写到工作区根目录上：请指定工作区内的文件路径后重试")
         val parentRel = clean.substringBeforeLast('/', "")
         val parent = ensureDir(parentRel)
-            ?: throw IOException("建不了上级目录：" + displayPath(parentRel))
+            ?: throw IOException("无法创建上级目录：" + displayPath(parentRel) + "；请检查父目录路径与存储授权后重试")
         val name = clean.substringAfterLast('/')
-        if (!parent.writeText(name, text)) throw IOException("写这个文件失败：" + displayPath(clean))
+        if (!parent.writeText(name, text)) {
+            throw IOException("写这个文件失败：" + displayPath(clean) + "；请检查存储空间与目录授权后重试")
+        }
     }
 
     override fun mkdirs(rel: String): Boolean = ensureDir(rel) != null
@@ -472,7 +474,7 @@ internal fun cleanRel(raw: String): String {
     if (text.endsWith("/")) text = text.dropLast(1)
     if (text == ".") text = ""
     if (text.split('/').any { it == ".." }) {
-        throw IllegalArgumentException("相对路径不能含 ..（越出工作区）")
+        throw IllegalArgumentException("相对路径不能含 ..（越出工作区）：请改用工作区内的相对路径")
     }
     return text
 }

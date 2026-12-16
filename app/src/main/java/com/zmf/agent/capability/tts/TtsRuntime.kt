@@ -101,7 +101,7 @@ object TtsRuntime {
 
     private const val DEGRADE_NOTICE = "在线合成失败，已改用手机内置引擎。"
     private const val SYSTEM_FAIL_NOTICE = "手机内置引擎不可用，朗读已停止。"
-    private const val FAIL_NOTICE = "朗读失败，请稍后重试。"
+    private const val FAIL_NOTICE = "朗读失败，请检查网络或系统语音数据后重试。"
     private const val PREVIEW_FAIL_NOTICE = "试听失败，请检查网络或系统语音数据。"
 
     private const val PAUSED_TITLE = "已暂停"

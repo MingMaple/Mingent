@@ -8,8 +8,8 @@ import com.zmf.agent.infra.llm.ProviderCatalog
  * 调用方可直接构造 `PromptInput()` 得到一份可用的提示词，不会因缺少参数而无法生成主提示词。
  *
  * @param model 当前对话模型（写进提示词超长告警日志，方便排查「换个模型提示词是否生效」）
- * @param workspacePath 当前工作区绝对路径，写进环境段
- * @param permission 当前权限档，决定用哪一档的能力边界说明
+ * @param workspacePath 当前工作区绝对路径，写进运行时快照
+ * @param permission 当前权限档，写进运行时快照的状态行（三档能力事实静态写在 system）
  * @param androidVersion 系统版本号（例如「14」），空串 = 未知
  * @param nowText 当前时间（调用方格式化好，含星期与时区偏移），空串 = 不注入时间行
  * @param skills 可用 Skill：名称 to 描述；空列表则不出 Skill 段

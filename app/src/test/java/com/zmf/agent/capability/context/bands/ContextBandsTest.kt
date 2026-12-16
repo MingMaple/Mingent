@@ -68,26 +68,12 @@ class ContextBandsTest {
         assertFalse(bands.prompts(ContextTier.HARD))
     }
 
-    /** 计数边界：4 次关助手入口、6 次不再压缩。 */
+    /** 对齐 dsh-handover 1.4.0：次数只记流水，不设上限；强制线在任何历史次数下都照样压缩。 */
     @Test
-    fun `assistant entry closes at four compactions`() {
-        assertTrue(ContextBands.assistantEntryOpen(0))
-        assertTrue(ContextBands.assistantEntryOpen(3))
-        assertFalse(ContextBands.assistantEntryOpen(4))
-        assertFalse(ContextBands.assistantEntryOpen(6))
-    }
-
-    @Test
-    fun `compaction stops at six`() {
-        assertTrue(ContextBands.compactionAllowed(4))
-        assertTrue(ContextBands.compactionAllowed(5))
-        assertFalse(ContextBands.compactionAllowed(6))
-        assertFalse(ContextBands.compactionAllowed(9))
-    }
-
-    /** 两档上限是有序的：助手入口先关，总上限后到；否则「4 关入口」这条判据永远走不到。 */
-    @Test
-    fun `assistant limit comes before the hard limit`() {
-        assertTrue(ContextBands.MAX_ASSISTANT_COMPACTIONS < ContextBands.MAX_COMPACTIONS)
+    fun `compaction never stops because of a count cap`() {
+        for (count in listOf(0, 3, 4, 6, 9, 99)) {
+            val plan = bands.plan(ContextTier.HARD, "", agentDriven = false)
+            assertTrue("计数 $count 时强制线仍须压缩", plan.compact)
+        }
     }
 }

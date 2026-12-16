@@ -24,7 +24,7 @@ import org.json.JSONObject
 /**
  * 会话协同工具：一个入口按 action 分流。
  *
- * 协同以节点为中心：send_message 投递成功返回节点，collect/peek 按节点读取目标会话的落盘消息，
+ * 协同以节点为中心：session_send 投递成功返回节点，collect/peek 按节点读取目标会话的落盘消息，
  * 结合进程内的 SessionBusy 判定轮次状态。显式给出节点时不需要预先建组；
  * 组只用于补全省略的 targets 与 nodes，并限制组内明文互发。
  */
@@ -35,7 +35,7 @@ class PeerTool : Tool {
     override val description =
         "跨会话协同：按 action 建立或解散协同组、等待或查看成员轮次、查看组状态。" +
             "没有协同组时须在 nodes 中显式给出节点；一个会话只能属于一个组，成员间不得明文互发。" +
-            "节点取自 send_message 受理回执，进程重启后仍有效；组仅存内存，30 分钟无活动自动解散；只读档可用。"
+            "节点取自 session_send 受理回执，进程重启后仍有效；组仅存内存，30 分钟无活动自动解散；只读档可用。"
 
     override val parametersJson = """
         {
@@ -66,12 +66,12 @@ class PeerTool : Tool {
               "items": {
                 "type": "object",
                 "properties": {
-                  "session_id": {"type": "string", "description": "目标会话 id，取自 send_message 回执中的 node.session_id"},
-                  "at": {"type": "integer", "description": "节点时间戳，单位毫秒，取 send_message 回执中的 node.at，必须为非负整数"}
+                  "session_id": {"type": "string", "description": "目标会话 id，取自 session_send 回执中的 node.session_id"},
+                  "at": {"type": "integer", "description": "节点时间戳，单位毫秒，取 session_send 回执中的 node.at，必须为非负整数"}
                 },
                 "required": ["session_id", "at"]
               },
-              "description": "collect、peek 的投递节点数组；省略时取每个目标最近一次 send_message 成功投递的节点"
+              "description": "collect、peek 的投递节点数组；省略时取每个目标最近一次 session_send 成功投递的节点"
             },
             "timeout_seconds": {
               "type": "integer",

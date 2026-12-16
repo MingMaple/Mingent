@@ -65,7 +65,10 @@ class JobOutputTool : Tool {
 
         val current = JobRegistry.find(id) ?: return ToolResult.Error("[E_NOT_FOUND] 后台任务已移出内存：" + id + "；可用 job_list 查看当前任务")
         // since 用「上次交付到哪」：同一任务连续读两次，第二次只给新增的部分
-        val (delta, _) = JobRegistry.read(id, current.deliveredBytes) ?: return ToolResult.Error("[E_NOT_FOUND] 读不到任务输出：" + id + "；稍后重试")
+        val (delta, _) = JobRegistry.read(id, current.deliveredBytes)
+            ?: return ToolResult.Error(
+                "[E_NOT_FOUND] 读不到任务输出：" + id + "；等任务产生新输出后再读，或用 job_list 确认任务状态"
+            )
 
         val body = if (delta.isEmpty()) "（暂无新增输出）" else delta
         val statusText = statusLine(current.status, current.note)

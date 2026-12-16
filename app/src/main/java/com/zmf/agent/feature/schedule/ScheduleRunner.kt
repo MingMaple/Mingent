@@ -38,7 +38,6 @@ import com.zmf.agent.core.model.ToolCall
 import com.zmf.agent.core.model.permissionLevelOfWire
 import com.zmf.agent.core.model.wireName
 import com.zmf.agent.capability.context.ContextCompactor
-import com.zmf.agent.capability.context.contextSummarySystemText
 import com.zmf.agent.capability.context.validSummaryUpTo
 import com.zmf.agent.capability.prompt.PromptBuilder
 import com.zmf.agent.core.llm.CostBook
@@ -1663,7 +1662,7 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
         val system = ((promptText?.let { ContextCompactor.estimateText(it) } ?: 0) - skills)
             .coerceAtLeast(0)
         val inject = if (start > 0) {
-            ContextCompactor.estimateText(contextSummarySystemText(summary.text))
+            ContextCompactor.estimateText(PromptBuilder.checkpointText(summary.text))
         } else {
             0
         }
@@ -1702,4 +1701,3 @@ object ScheduleRunner : SessionDelivery, SessionDispatchBridge.Port {
         )
     }
 }
-

@@ -95,7 +95,7 @@ private val CARD_MIN_HEIGHT = 200.dp
 private val RECOMMENDED_SUFFIX = Regex("\\s*[(（](?:推荐|recommended)[)）]\\s*$", RegexOption.IGNORE_CASE)
 
 private const val CUSTOM_PLACEHOLDER = "输入你的答案"
-private const val SUBMIT_LABEL = "提交"
+private const val SUBMIT_LABEL = "发送答案"
 private const val NEXT_LABEL = "下一题"
 private const val SKIP_LABEL = "跳过"
 private const val RECOMMENDED_LABEL = "推荐"
@@ -108,7 +108,7 @@ private const val RECOMMENDED_LABEL = "推荐"
  * 头部＝短标题 + 右侧「收起/展开」与「叉号」（**不含**扩大窗口按钮，用户明确剔除）；
  * 正文＝问题（16sp/22sp Medium）+ 选项（序号块 + 可换行标签 +「推荐」徽标 + 灰描述）
  * + 自定义答案行（图标块 + 内联输入框，占位「输入你的答案」）；正文整体区内滚动；
- * 底部＝左侧翻页器 `‹ x / N ›` + 右侧「跳过」与「下一题/提交」（末题才是提交）。
+ * 底部＝左侧翻页器 `‹ x / N ›` + 右侧「跳过」与「下一题/发送答案」（末题才是发送答案）。
  *
  * 与 DSH 的差别只有两处，都是本工程的既有约定：面板外壳用 `PanelCard`、动效用跟随面板那套弹出。
  */

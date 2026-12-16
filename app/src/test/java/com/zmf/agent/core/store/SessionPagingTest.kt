@@ -1,6 +1,7 @@
 package com.zmf.agent.core.store
 
 import com.zmf.agent.core.model.ChatMessage
+import com.zmf.agent.core.text.TokenEstimate
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -216,6 +217,73 @@ class SessionPagingTest {
         assertEquals("u5-updated", again.messages[5].content)
         assertTrue("存在晚到替换时必须折到末尾（实际 ${SessionPaging.framesDecoded}）",
             SessionPaging.framesDecoded > withoutUpd)
+    }
+
+    @Test
+    fun `range read skips later update frames that do not touch its ordinals`() {
+        val file = newFile()
+        writeHeader(file)
+        appendMessages(file, 0, 600, perFrame = 50)
+        SessionPaging.sync(file)
+        val updated = ChatMessage("user", "u5-updated")
+        writeFrame(file, listOf(SessionLog.updEvent(seq++, 3L, 5, SessionStore.messageToJson(updated))))
+        SessionPaging.sync(file)
+
+        SessionPaging.resetFrameCounter()
+        val unrelated = SessionPaging.readRange(file, 200, 220)!!
+        val unrelatedFrames = SessionPaging.framesDecoded
+        assertEquals(20, unrelated.messages.size)
+        assertTrue(
+            "区间无关的更新帧不应被解压（实际 ${SessionPaging.framesDecoded}）",
+            SessionPaging.framesDecoded <= 2
+        )
+
+        SessionPaging.resetFrameCounter()
+        val hit = SessionPaging.readRange(file, 0, 20)!!
+        assertEquals("u5-updated", hit.messages[5].content)
+        assertTrue("命中区间的更新帧必须一起折（无关 ${unrelatedFrames}，命中 ${SessionPaging.framesDecoded}）",
+            SessionPaging.framesDecoded > unrelatedFrames)
+    }
+
+    @Test
+    fun `token index follows appends updates and truncation`() {
+        val file = newFile()
+        writeHeader(file)
+        appendMessages(file, 0, 40, perFrame = 20)
+        val first = SessionPaging.sync(file)!!
+        assertEquals(40, first.messageTokens.size)
+        assertEquals(40, first.roleCodes.size)
+        var expectedUser = 0
+        var expectedAssistant = 0
+        for (i in 0 until 40) {
+            val message = ChatMessage(if (i % 2 == 0) "user" else "assistant", "u$i")
+            if (i % 2 == 0) expectedUser += TokenEstimate.message(message)
+            else expectedAssistant += TokenEstimate.message(message)
+        }
+        val before = SessionPaging.tokenTotals(file, 0, 40)!!
+        assertEquals(expectedUser, before.user)
+        assertEquals(expectedAssistant, before.assistant)
+
+        val longer = ChatMessage("user", "u4-" + "x".repeat(80))
+        writeFrame(file, listOf(SessionLog.updEvent(seq++, 2L, 4, SessionStore.messageToJson(longer))))
+        SessionPaging.sync(file)
+        val afterUpdate = SessionPaging.tokenTotals(file, 0, 40)!!
+        assertEquals(before.user - TokenEstimate.message(ChatMessage("user", "u4")) +
+            TokenEstimate.message(longer), afterUpdate.user)
+        assertEquals('u', SessionPaging.roleAt(file, 4))
+
+        writeFrame(
+            file,
+            listOf(
+                SessionLog.truncEvent(seq++, 3L, 10),
+                SessionLog.msgEvent(seq++, 3L, 10, SessionStore.messageToJson(ChatMessage("tool", "after-trunc")))
+            )
+        )
+        val rebuilt = SessionPaging.sync(file)!!
+        assertEquals(11, rebuilt.totalMessages)
+        assertEquals(11, rebuilt.messageTokens.size)
+        val all = SessionPaging.tokenTotals(file, 0, 11)!!
+        assertEquals(TokenEstimate.message(ChatMessage("tool", "after-trunc")), all.tool)
     }
 
     /**

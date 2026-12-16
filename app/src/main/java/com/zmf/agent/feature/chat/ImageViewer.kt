@@ -362,7 +362,7 @@ fun ImageViewer(
                         if (neighbor && (far || fast)) {
                             val target = if (dx < 0f) index + 1 else index - 1
                             val off = if (target > index) -size.width.toFloat() else size.width.toFloat()
-                            // 滑出使用定长而非弹簧：弹簧需 300ms 停止，换图等待会明显迟滞
+                            // 滑出使用定长而不是弹簧：弹簧需 300ms 停止，换图等待会明显迟滞
                             cancelAnimation()
                             val token = animationToken
                             dragJob = scope.launch {

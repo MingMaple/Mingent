@@ -35,7 +35,7 @@ class EditFileTool : Tool {
     override val description =
         "按字面量精确替换已有文件中的一段内容，保留原换行符与 BOM。" +
             "改前先用 read_file 读取原文；新建文件或整篇重写改用 write_file。" +
-            "old_string 须与原文逐字一致，replace_all=false 时要求恰好命中 1 处；工作区档可用，越界需要「完全」权限。"
+            "old_string 须与原文逐字一致，replace_all=false 时要求恰好命中 1 处；单文件上限 8 MB；工作区档可用，越界需要「完全」权限。"
 
     override val parametersJson = """
         {

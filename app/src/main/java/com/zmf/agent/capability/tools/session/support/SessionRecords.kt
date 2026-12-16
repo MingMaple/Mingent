@@ -12,13 +12,14 @@ import com.zmf.agent.core.store.GoalStore
 import com.zmf.agent.core.store.PlanStore
 import com.zmf.agent.core.store.QueueStore
 import com.zmf.agent.core.store.SessionStore
+import com.zmf.agent.core.store.SubAgentContentLoader
 import com.zmf.agent.core.store.TodoStore
 import org.json.JSONArray
 
 /**
  * 一条会话在磁盘上的全部记录，一处清光。
  *
- * 为什么单独抽出来：会话可能在三个地方消失——归档页删除、工具 `session_delete`、
+ * 为什么单独抽出来：会话可能在三个地方消失——归档页删除、工具 `session_manage` 的 delete 动作、
  * 删工作区时被一并丢弃的空白会话。三条路径此前各写一遍清理，漏项各不相同
  * （待办清单三处都没清，空白会话的正文文件与人机界面格局键两处都没清），
  * 而漏掉的记录会一直随备份迁移。清单一处维护，路径只剩「谁调用」的差别。
@@ -39,6 +40,13 @@ internal object SessionRecords {
         PlanStore.clearPlans(context, sessionId)
         GoalStore.clear(context, sessionId)
         TodoStore.clear(context, sessionId)
+        // 主会话删除时隐藏子会话随父级联清理，不单独留在磁盘或恢复列表
+        val children = runCatching { SessionStore.loadSubagentSessions(context, sessionId) }
+            .getOrDefault(emptyList())
+        for (child in children) {
+            purge(context, child.id)
+            SubAgentContentLoader.releaseIf(child.id, "删除父会话")
+        }
         ContextEventStore.clear(context, sessionId)
         UiStateStore.forget(context, sessionId)
         DraftStore.remove(context, listOf(sessionId))

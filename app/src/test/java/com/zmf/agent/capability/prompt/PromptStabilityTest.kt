@@ -117,7 +117,7 @@ class PromptStabilityTest {
     @Test
     fun `checkpoint and runtime snapshot are separate message texts`() {
         val system = PromptBuilder.buildStable(input())!!
-        // system 的正文会引用「本轮运行状态」这个说法，但不得包含快照块本身（判断真实抬头而非词）
+        // system 的正文会引用「本轮运行状态」这个说法，但不得包含快照块本身（只看是否以快照抬头开头）
         listOf(
             PromptBuilder.CHECKPOINT_PREAMBLE,
             PromptBuilder.CHECKPOINT_OPEN,

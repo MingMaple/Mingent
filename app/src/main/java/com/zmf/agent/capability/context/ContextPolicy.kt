@@ -3,8 +3,90 @@ package com.zmf.agent.capability.context
 import android.content.Context
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.model.ChatMessage
+import com.zmf.agent.core.text.TokenEstimate
 import kotlin.math.round
 import com.zmf.agent.infra.llm.ProviderCatalog
+import org.json.JSONArray
+import org.json.JSONObject
+
+/**
+ * 按模型路由覆盖的压缩策略，对应 DSH 的 modelPolicies。
+ *
+ * 空值表示继承全局值；provider 与 model 同时匹配才生效。
+ */
+data class ModelCompactionPolicy(
+    val provider: String = "",
+    val model: String = "",
+    val triggerRatio: Float? = null,
+    val headroomTokens: Int? = null,
+    val outputReserveTokens: Int? = null,
+    val retainRatio: Float? = null,
+    val retainTokens: Int? = null,
+    val auto: Boolean? = null
+)
+
+/** 当前路由实际生效的压缩参数。 */
+data class EffectiveContextPolicy(
+    val triggerRatio: Float,
+    val headroomTokens: Int,
+    val outputReserveTokens: Int,
+    val retainRatio: Float,
+    val retainTokens: Int,
+    val auto: Boolean
+)
+
+/** 模型切换前压缩的结果；失败时调用方必须阻止目标请求。 */
+data class ModelSwitchOutcome(
+    val ok: Boolean,
+    val message: String = ""
+)
+
+/** 模型切换压缩失败，阻止目标请求并保留原请求头。 */
+class ModelSwitchBlockedException(message: String) : Exception(message)
+
+/** 模型切换压缩判定结果。 */
+data class ModelSwitchDecision(
+    val needsCompaction: Boolean = false,
+    val rejectMessage: String = ""
+) {
+    val allowed: Boolean get() = rejectMessage.isEmpty()
+}
+
+/** 模型切换压缩的纯判定：目标路由、目标窗口、稳定层、总水位、阈值与可压区间。 */
+object ModelSwitchGate {
+
+    fun decide(
+        previousRoute: String?,
+        targetRoute: String,
+        auto: Boolean,
+        windowTokens: Int,
+        stableTokens: Int,
+        totalTokens: Int,
+        thresholdTokens: Int,
+        canCompact: Boolean
+    ): ModelSwitchDecision {
+        if (previousRoute == null || previousRoute == targetRoute) return ModelSwitchDecision()
+        if (!auto) return ModelSwitchDecision()
+        if (windowTokens <= 0) {
+            return ModelSwitchDecision(
+                rejectMessage = "[MODEL_SWITCH_COMPACTION_FAILED] 目标模型上下文窗口不可用：" + targetRoute
+            )
+        }
+        if (stableTokens >= windowTokens || thresholdTokens <= 0) {
+            return ModelSwitchDecision(
+                rejectMessage = "[MODEL_SWITCH_COMPACTION_FAILED] 目标模型窗口 " + windowTokens +
+                    " 无法容纳当前稳定层（约 " + stableTokens + " tokens），请换用窗口更大的模型或修正模型策略后重试。"
+            )
+        }
+        if (totalTokens < thresholdTokens) return ModelSwitchDecision()
+        if (!canCompact) {
+            return ModelSwitchDecision(
+                rejectMessage = "[MODEL_SWITCH_COMPACTION_FAILED] 目标模型仍超过阈值且没有可压缩区间：" + targetRoute
+            )
+        }
+        return ModelSwitchDecision(needsCompaction = true)
+    }
+}
 
 /**
  * 上下文压缩策略（摘要式滚动压缩）。
@@ -19,8 +101,8 @@ data class ContextPolicy(
     /**
      * 闸门①：估算 tokens / 上下文窗口达到这个比例就摘要（0.1..0.95）。
      *
-     * 默认 0.4：DeepSeek 是 1M 窗口，0.4 约等于 419k tokens 才摘要，
-     * 太早摘要会多消耗一次模型请求，太晚又接近上限，40% 是留足余量的水位线。
+     * 默认 0.8：与 DSH 内置压缩阈值一致，同时受输出预留与 headroomTokens 约束。
+     * 太早摘要会多消耗一次模型请求，太晚又接近上限，80% 留出请求输出与压力余量。
      */
     val triggerRatio: Float = DEFAULT_TRIGGER_RATIO,
     /** 闸门②开关：关掉就只按比例触发（长对话里对「条数」不敏感时用）。 */
@@ -50,6 +132,14 @@ data class ContextPolicy(
      * 摘要请求按该提供商的 Key / 端点发；旧版本落盘的裸模型名按当前 provider 解释。
      */
     val summaryModel: String = "",
+    /** 压力余量：触发阈值同时受「窗口 − 输出预留 − 余量」约束。默认 65536，对齐 DSH。 */
+    val headroomTokens: Int = DEFAULT_HEADROOM_TOKENS,
+    /** 请求输出预留；App 对话请求不设 max_tokens，默认 0，可按模型覆盖。 */
+    val outputReserveTokens: Int = 0,
+    /** 助手线默认全量压到当前步之前；关闭时退回保留尾部策略。 */
+    val fullCompact: Boolean = true,
+    /** 按模型路由的策略覆盖。 */
+    val modelPolicies: List<ModelCompactionPolicy> = emptyList(),
     /**
      * 由模型自主压缩（自动式），对应「启用压缩」下方那个子开关。
      *
@@ -84,21 +174,22 @@ data class ContextPolicy(
             if (agentDriven) return "由模型自主"
             // 只留两位小数：0.4f 直接 toString 可能变成 0.40000001
             val ratioText = (round(triggerRatio * 100f).toInt() / 100f).toString()
-            val countText = if (triggerByCount) " · " + triggerCount + " 条" else ""
             // 绝对预算优先显示 token，否则显示百分比：和逐字保留的实际口径一致
             val retainText = if (retainTokens > 0) {
                 retainTokens.toString() + " tok"
             } else {
                 round(retainRatio * 100f).toInt().toString() + "%"
             }
-            return ratioText + " 窗口" + countText + " · 留 " + fallbackKeepRounds + " 轮 / " + retainText
+            return ratioText + " 窗口 · 余 " + headroomTokens + " · 留 " +
+                fallbackKeepRounds + " 轮 / " + retainText
         }
 
     companion object {
-        /** 40% 窗口（1M 窗口 ≈ 419k tokens）才触发摘要，参数可在设置页改。 */
-        const val DEFAULT_TRIGGER_RATIO = 0.4f
+        /** 80% 窗口，与 DSH 内置压缩默认阈值一致；同时受输出预留与余量约束。 */
+        const val DEFAULT_TRIGGER_RATIO = 0.8f
         const val DEFAULT_TRIGGER_COUNT = 16
         const val DEFAULT_KEEP_ROUNDS = 8
+        const val DEFAULT_HEADROOM_TOKENS = 65_536
 
         /** 逐字保留的默认比例：0.16，约占可动窗口的六分之一。 */
         const val DEFAULT_RETAIN_RATIO = 0.16f
@@ -161,6 +252,10 @@ object ContextStore {
      * 两个语义必须分开存。
      */
     private const val KEY_AGENT_DRIVEN = "context_agent_driven"
+    private const val KEY_HEADROOM = "context_headroom_tokens"
+    private const val KEY_OUTPUT_RESERVE = "context_output_reserve_tokens"
+    private const val KEY_FULL_COMPACT = "context_full_compact"
+    private const val KEY_MODEL_POLICIES = "context_model_policies"
 
     /**
      * 策略 → 键值对：落盘与单测共用。
@@ -177,7 +272,11 @@ object ContextStore {
         KEY_RETAIN_RATIO to policy.retainRatio,
         KEY_RETAIN_TOKENS to policy.retainTokens,
         KEY_SUMMARY_MODEL to policy.summaryModel,
-        KEY_AGENT_DRIVEN to policy.agentDriven
+        KEY_AGENT_DRIVEN to policy.agentDriven,
+        KEY_HEADROOM to policy.headroomTokens,
+        KEY_OUTPUT_RESERVE to policy.outputReserveTokens,
+        KEY_FULL_COMPACT to policy.fullCompact,
+        KEY_MODEL_POLICIES to encodeModelPolicies(policy.modelPolicies)
     )
 
     /**
@@ -202,7 +301,14 @@ object ContextStore {
             summaryModel = read(KEY_SUMMARY_MODEL, defaults.summaryModel) as? String
                 ?: defaults.summaryModel,
             agentDriven = read(KEY_AGENT_DRIVEN, defaults.agentDriven) as? Boolean
-                ?: defaults.agentDriven
+                ?: defaults.agentDriven,
+            headroomTokens = read(KEY_HEADROOM, defaults.headroomTokens) as? Int
+                ?: defaults.headroomTokens,
+            outputReserveTokens = read(KEY_OUTPUT_RESERVE, defaults.outputReserveTokens) as? Int
+                ?: defaults.outputReserveTokens,
+            fullCompact = read(KEY_FULL_COMPACT, defaults.fullCompact) as? Boolean
+                ?: defaults.fullCompact,
+            modelPolicies = decodeModelPolicies(read(KEY_MODEL_POLICIES, "") as? String ?: "")
         )
     )
 
@@ -257,13 +363,64 @@ object ContextStore {
             ContextPolicy.MAX_RETAIN_RATIO
         ),
         // 负数 token 预算无意义：按 0 处理（表示改用比例）
-        retainTokens = policy.retainTokens.coerceAtLeast(0)
+        retainTokens = policy.retainTokens.coerceAtLeast(0),
+        headroomTokens = policy.headroomTokens.coerceAtLeast(0),
+        outputReserveTokens = policy.outputReserveTokens.coerceAtLeast(0),
+        modelPolicies = policy.modelPolicies.map { p ->
+            p.copy(
+                triggerRatio = p.triggerRatio?.coerceIn(
+                    ContextPolicy.MIN_RATIO,
+                    ContextPolicy.MAX_RATIO
+                ),
+                retainRatio = p.retainRatio?.coerceIn(
+                    ContextPolicy.MIN_RETAIN_RATIO,
+                    ContextPolicy.MAX_RETAIN_RATIO
+                ),
+                headroomTokens = p.headroomTokens?.coerceAtLeast(0),
+                outputReserveTokens = p.outputReserveTokens?.coerceAtLeast(0),
+                retainTokens = p.retainTokens?.coerceAtLeast(0)
+            )
+        }
     )
 
     /** 未校正的保留预算（token）：绝对值为优先，否则按 (W − 输出预留) × 比例。 */
     private fun rawRetainBudget(policy: ContextPolicy, windowTokens: Int, outputReserveTokens: Int): Int {
         val usable = (windowTokens - outputReserveTokens.coerceAtLeast(0)).coerceAtLeast(0)
         return if (policy.retainTokens > 0) policy.retainTokens else (usable * policy.retainRatio).toInt()
+    }
+
+    /**
+     * 自动压缩触发阈值（token）：`floor(min(W × 比例, W − O − 余量))`。
+     *
+     * 与 DSH 0.3.0-rc.1 的口径一致；结果小于等于 0 时表示该路由无法计算阈值，
+     * 调用方应跳过自动压缩并给出配置告警，不能按余量负数反复触发。
+     */
+    fun thresholdTokens(
+        policy: ContextPolicy,
+        windowTokens: Int,
+        providerId: String = "",
+        modelId: String = ""
+    ): Int {
+        val effective = resolveEffective(policy, providerId, modelId)
+        return thresholdTokens(
+            windowTokens = windowTokens,
+            outputReserveTokens = effective.outputReserveTokens,
+            headroomTokens = effective.headroomTokens,
+            triggerRatio = effective.triggerRatio
+        )
+    }
+
+    /** 纯函数阈值计算；[explicitOutputReserve] 非负时覆盖策略中的输出预留。 */
+    fun thresholdTokens(
+        windowTokens: Int,
+        outputReserveTokens: Int,
+        headroomTokens: Int,
+        triggerRatio: Float
+    ): Int {
+        if (windowTokens <= 0) return 0
+        val byRatio = (windowTokens * triggerRatio).toInt()
+        val byHeadroom = windowTokens - outputReserveTokens.coerceAtLeast(0) - headroomTokens.coerceAtLeast(0)
+        return minOf(byRatio, byHeadroom).coerceAtLeast(0)
     }
 
     /**
@@ -282,7 +439,7 @@ object ContextStore {
         val window = windowTokens.coerceAtLeast(0)
         if (window <= 0) return 0
         val raw = rawRetainBudget(policy, window, outputReserveTokens).coerceAtLeast(0)
-        val threshold = (window * policy.triggerRatio).toInt()
+        val threshold = thresholdTokens(policy, window)
         if (threshold <= 0) return 0
         return if (raw >= threshold) (threshold * 0.8f).toInt().coerceAtLeast(1) else raw
     }
@@ -293,7 +450,7 @@ object ContextStore {
         windowTokens: Int = ProviderCatalog.DEFAULT_CONTEXT_WINDOW
     ): Boolean {
         val window = windowTokens.coerceAtLeast(1)
-        val threshold = (window * policy.triggerRatio).toInt()
+        val threshold = thresholdTokens(policy, window)
         if (threshold <= 0) return false
         return rawRetainBudget(policy, window, 0) >= threshold
     }
@@ -308,7 +465,7 @@ object ContextStore {
     private fun warnIfRetainClamped(policy: ContextPolicy) {
         if (!retainClamped(policy)) return
         val window = ProviderCatalog.DEFAULT_CONTEXT_WINDOW
-        val threshold = (window * policy.triggerRatio).toInt()
+        val threshold = thresholdTokens(policy, window)
         FileLog.log(
             "context",
             "保留预算 " + rawRetainBudget(policy, window, 0) + " 不小于触发阈值 " + threshold +
@@ -318,16 +475,71 @@ object ContextStore {
 
     private fun prefs(context: Context) =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-}
 
-/**
- * 摘要注入请求时的 system 消息文本。
- *
- * 放成同一个函数：AgentLoop（真发请求）和 ChatViewModel（算 tokens）口径必须一致，
- * 否则水位估算和实际请求会对不上。抬头写清楚「不是用户新发言」，避免模型把摘要当成新指令。
- */
-fun contextSummarySystemText(summary: String): String =
-    "以下是本次会话更早对话的摘要（由你此前生成，不是用户的新发言，供你续接任务用）：\n" + summary
+    /** 按当前路由解析覆盖项；没有命中则返回全局策略。 */
+    fun resolveForRoute(policy: ContextPolicy, providerId: String, modelId: String): ModelCompactionPolicy? =
+        policy.modelPolicies.firstOrNull { it.provider == providerId && it.model == modelId }
+
+    /** 当前路由生效的压缩参数；空值逐项继承全局值。 */
+    fun resolveEffective(policy: ContextPolicy, providerId: String, modelId: String): EffectiveContextPolicy {
+        val override = resolveForRoute(policy, providerId, modelId)
+        return EffectiveContextPolicy(
+            triggerRatio = override?.triggerRatio ?: policy.triggerRatio,
+            headroomTokens = override?.headroomTokens ?: policy.headroomTokens,
+            outputReserveTokens = override?.outputReserveTokens ?: policy.outputReserveTokens,
+            retainRatio = override?.retainRatio ?: policy.retainRatio,
+            retainTokens = override?.retainTokens ?: policy.retainTokens,
+            auto = override?.auto ?: true
+        )
+    }
+
+    private fun encodeModelPolicies(list: List<ModelCompactionPolicy>): String {
+        if (list.isEmpty()) return ""
+        val array = JSONArray()
+        for (p in list) {
+            val obj = JSONObject()
+            obj.put("provider", p.provider)
+            obj.put("model", p.model)
+            p.triggerRatio?.let { obj.put("triggerRatio", it.toDouble()) }
+            p.headroomTokens?.let { obj.put("headroomTokens", it) }
+            p.outputReserveTokens?.let { obj.put("outputReserveTokens", it) }
+            p.retainRatio?.let { obj.put("retainRatio", it.toDouble()) }
+            p.retainTokens?.let { obj.put("retainTokens", it) }
+            p.auto?.let { obj.put("auto", it) }
+            array.put(obj)
+        }
+        return array.toString()
+    }
+
+    private fun decodeModelPolicies(raw: String): List<ModelCompactionPolicy> {
+        if (raw.isBlank()) return emptyList()
+        return try {
+            val array = JSONArray(raw)
+            buildList {
+                for (i in 0 until array.length()) {
+                    val obj = array.optJSONObject(i) ?: continue
+                    add(
+                        ModelCompactionPolicy(
+                            provider = obj.optString("provider", ""),
+                            model = obj.optString("model", ""),
+                            triggerRatio = obj.optDouble("triggerRatio", Double.NaN)
+                                .takeIf { !it.isNaN() }?.toFloat(),
+                            headroomTokens = obj.optInt("headroomTokens", -1).takeIf { it >= 0 },
+                            outputReserveTokens = obj.optInt("outputReserveTokens", -1)
+                                .takeIf { it >= 0 },
+                            retainRatio = obj.optDouble("retainRatio", Double.NaN)
+                                .takeIf { !it.isNaN() }?.toFloat(),
+                            retainTokens = obj.optInt("retainTokens", -1).takeIf { it >= 0 },
+                            auto = if (obj.has("auto")) obj.optBoolean("auto") else null
+                        )
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+}
 
 /**
  * 分界校验：`saved` 是「已覆盖条数」，不是数组下标。
@@ -339,15 +551,28 @@ fun contextSummarySystemText(summary: String): String =
  * 必须先短路再判角色：`saved == total` 时根本不存在 `messages[saved]`，先取下标就必然越界。
  * `saved < total` 时才要求分界落在整轮开头（user 消息），否则宁可退回全量也不把一轮切成半截。
  */
-fun validSummaryUpTo(total: Int, saved: Int, roleAt: (Int) -> String?): Int {
+fun validSummaryUpTo(
+    total: Int,
+    saved: Int,
+    allowAssistantStepAt: (Int) -> Boolean = { false },
+    roleAt: (Int) -> String?
+): Int {
     if (saved <= 0 || saved > total) return 0
     if (saved == total) return saved
-    return if (roleAt(saved) == "user") saved else 0
+    return if (roleAt(saved) == "user" || allowAssistantStepAt(saved)) saved else 0
 }
 
 /** 完整正文场景的便捷重载：列表长度即总量，角色直接从列表取。 */
 fun validSummaryUpTo(messages: List<ChatMessage>, saved: Int): Int =
-    validSummaryUpTo(messages.size, saved) { messages.getOrNull(it)?.role }
+    validSummaryUpTo(
+        messages.size,
+        saved,
+        { index ->
+            val message = messages.getOrNull(index)
+            message?.role == "assistant" && message.toolCalls.isNotEmpty()
+        },
+        { messages.getOrNull(it)?.role }
+    )
 
 /**
  * 请求视图的工具配对清洗：丢弃空 assistant 占位、孤立的 tool 消息，以及「有 tool_calls 但结果不完整」的整组。
@@ -480,6 +705,72 @@ object ContextCompactor {
     }
 
     /**
+     * 手动压缩（`/compact` 与设置页「立即压缩」）的分界。
+     *
+     * 与 DSH `compactNow` 一致：不按自动压缩的保留预算截留，只逐字保留最后一轮，
+     * 以便在上下文远低于自动阈值时也能显式压出摘要。
+     *
+     * @return 保留区起点；0 表示没有可压缩的历史（只有一轮或为空）
+     */
+    fun manualStart(history: List<ChatMessage>): Int = tailStartIndex(history, 1)
+
+    /**
+     * 助手线全量压缩的终点：当前步之前的最后一个节点。
+     *
+     * 当前步是正在执行工具调用的 assistant 消息；终点取它的下标，压缩区间为 [start, 终点)。
+     * 找不到带工具调用的 assistant 时返回 -1，由调用方退回保留尾部策略。
+     */
+    fun fullCompactEnd(history: List<ChatMessage>): Int {
+        if (history.isEmpty()) return -1
+        for (i in history.indices.reversed()) {
+            val m = history[i]
+            if (m.role == "assistant" && m.toolCalls.isNotEmpty()) return i
+        }
+        return -1
+    }
+
+    /**
+     * 强制线保留尾部预算，按 dsh-handover 1.4.0 沿用的公式：
+     * `min(used × 0.6, max(used × (1 − shadowTarget), 最近 keepMinMessages 条 token, minKeepTokens))`。
+     *
+     * [lastMinMessagesTokens] 由调用方按最近若干条消息估算后传入，缺省按 0 处理。
+     */
+    fun forceKeepTokens(
+        usedTokens: Int,
+        shadowTarget: Float = 0.55f,
+        keepMinMessages: Int = 20,
+        minKeepTokens: Int = 8000,
+        lastMinMessagesTokens: Int = 0
+    ): Int {
+        if (usedTokens <= 0) return 0
+        val shadow = shadowTarget.coerceIn(0f, 0.99f)
+        val keep = maxOf(
+            usedTokens * (1f - shadow),
+            lastMinMessagesTokens.toFloat(),
+            minKeepTokens.toFloat()
+        )
+        return minOf(usedTokens * 0.6f, keep).toInt().coerceAtLeast(0)
+    }
+
+    /**
+     * 强制线尾部起点：按预算从后向前取整轮，切点必须落在 user 边界或工具配对完整的位置。
+     * 返回 0 表示没有可压缩前缀。
+     */
+    fun forceTailStart(history: List<ChatMessage>, keepTokens: Int): Int {
+        if (history.isEmpty() || keepTokens <= 0) return 0
+        var used = 0
+        var start = history.size
+        for (i in history.indices.reversed()) {
+            val cost = estimate(history[i])
+            if (start < history.size && used + cost > keepTokens) break
+            used += cost
+            start = i
+        }
+        while (start > 0 && history[start].role != "user") start--
+        return if (start >= history.size) 0 else start
+    }
+
+    /**
      * 摘要区间的末端安全对齐：区间 [start, end) 若停在未闭合的工具组上，按整轮前移到轮首。
      *
      * 触发条件（任一）：末条是带 `tool_calls` 的 assistant（结果落在区间之外）；
@@ -529,13 +820,7 @@ object ContextCompactor {
 
     /** 单条消息的估算 tokens：固定开销 + 正文 + 推理 + 工具名与参数。 */
     fun estimate(message: ChatMessage): Int {
-        var tokens = 8 // 每条消息的固定开销（role 等）
-        tokens += estimateText(message.content)
-        message.reasoningContent?.let { tokens += estimateText(it) }
-        for (call in message.toolCalls) {
-            tokens += estimateText(call.name) + estimateText(call.arguments)
-        }
-        return tokens
+        return TokenEstimate.message(message)
     }
 
     /**
@@ -545,15 +830,6 @@ object ContextCompactor {
      * 也得用同一套口径量，否则三段加起来和水位对不上。
      */
     fun estimateText(text: String): Int {
-        if (text.isEmpty()) return 0
-        var wide = 0
-        var narrow = 0
-        for (ch in text) {
-            val code = ch.code
-            if (code in 0x2E80..0x9FFF || code in 0xF900..0xFAFF || code in 0xFF00..0xFFEF) wide++
-            else narrow++
-        }
-        return wide + narrow / 4
+        return TokenEstimate.text(text)
     }
 }
-

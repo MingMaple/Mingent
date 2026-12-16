@@ -28,6 +28,9 @@ object CapsuleWriter {
     /** 胶囊正文上限：与论文 §4.1 一致，4000 字。 */
     const val MAX_BODY_CHARS = 4000
 
+    /** 机制兜底胶囊渲染上限：与 dsh-handover 1.4.0 的 capsuleMaxChars 一致。 */
+    const val MECHANISM_MAX_BODY_CHARS = 4600
+
     /** 触发来源的固定说法，写进胶囊抬头，便于日后回看「这份是谁让写的」。 */
     const val TRIGGER_GATE = "闸门强制压缩"
     const val TRIGGER_ASSISTANT = "助手自主压缩"
@@ -45,7 +48,8 @@ object CapsuleWriter {
         sessionId: String,
         body: String,
         trigger: String,
-        at: Long = System.currentTimeMillis()
+        at: Long = System.currentTimeMillis(),
+        limit: Int = MAX_BODY_CHARS
     ): Boolean {
         if (sessionId.isBlank()) return false
         val trimmed = body.trim()
@@ -53,12 +57,12 @@ object CapsuleWriter {
             FileLog.log(TAG, "胶囊正文为空，不写：" + sessionId)
             return false
         }
-        val text = render(sessionId, trimmed, trigger, at)
+        val text = render(sessionId, trimmed, trigger, at, limit)
         val ok = ContextArchiveStore.writeCapsule(context, sessionId, text, at)
         if (ok) {
             FileLog.log(
                 TAG,
-                "胶囊已写入：" + sessionId + "（" + trigger + "，正文 " + trimmed.take(MAX_BODY_CHARS).length +
+                "胶囊已写入：" + sessionId + "（" + trigger + "，正文 " + trimmed.take(limit).length +
                     " 字，旧份已归档）"
             )
         }
@@ -70,16 +74,22 @@ object CapsuleWriter {
      *
      * 抬头与召回行是固定结构，正文才是唯一的变量：检索时按抬头就能判断「这份是不是这次压缩的产物」。
      */
-    fun render(sessionId: String, body: String, trigger: String, at: Long): String {
+    fun render(
+        sessionId: String,
+        body: String,
+        trigger: String,
+        at: Long,
+        limit: Int = MAX_BODY_CHARS
+    ): String {
         val time = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault())
             .format(java.util.Date(at))
-        val clipped = fitBody(body)
+        val clipped = fitBody(body, limit)
         return buildString {
             append("# 上下文胶囊 · 会话 ").append(sessionId).append('\n')
             append('\n')
             append("- 写入时间：").append(time).append('\n')
             append("- 触发来源：").append(trigger).append('\n')
-            append("- 正文上限：").append(MAX_BODY_CHARS).append(" 字（超出截断）\n")
+            append("- 正文上限：").append(limit).append(" 字（超出截断）\n")
             append("- 事件流水：appdata/context/events/").append(sessionId).append(".jsonl\n")
             append('\n')
             append("---\n")
@@ -126,12 +136,12 @@ object CapsuleWriter {
      * 3. 没有标题结构（自由正文，例如摘要直接充当正文）或约束块本身就超上限：
      *    按原文顺序保留，末尾写明省略的字数或「已超上限」，不猜哪一句更重要。
      */
-    private fun fitBody(body: String): String {
-        if (body.length <= MAX_BODY_CHARS) return body
+    private fun fitBody(body: String, limit: Int = MAX_BODY_CHARS): String {
+        if (body.length <= limit) return body
         val blocks = body.split(BLOCK_SEPARATOR)
         val priorities = blocks.map { priorityOf(it) }
         if (priorities.all { it == PRIORITY_REST }) {
-            return body.take(MAX_BODY_CHARS) + "\n\n" + overflowCharsNote(body.length - MAX_BODY_CHARS)
+            return body.take(limit) + "\n\n" + overflowCharsNote(body.length - limit, limit)
         }
         // 按「优先级升序、同级保持原顺序」挑块：先约束，再目标与状态，最后其余。
         val order = blocks.indices.sortedWith(compareBy<Int> { priorities[it] }.thenBy { it })
@@ -148,7 +158,7 @@ object CapsuleWriter {
                 continue
             }
             // 其余块要为省略说明预留位置，预留下限按「省略段数」的最大位数估：多留几个字不算浪费
-            if (used + cost + overflowNote(blocks.size).length + 2 > MAX_BODY_CHARS) continue
+            if (used + cost + overflowNote(blocks.size, limit).length + 2 > limit) continue
             keep[index] = true
             used += cost
             keptCount++
@@ -156,19 +166,19 @@ object CapsuleWriter {
         val omitted = blocks.size - keptCount
         val text = blocks.filterIndexed { index, _ -> keep[index] }.joinToString("\n\n")
         // 约束本身已超上限：不再裁别的，只注明「已超上限」，否则下一步会缺了目标。
-        if (used >= MAX_BODY_CHARS) {
-            return text + "\n\n（正文已超过 " + MAX_BODY_CHARS + " 字渲染上限，约束原文完整保留，其余段落未纳入）"
+        if (used >= limit) {
+            return text + "\n\n（正文已超过 " + limit + " 字渲染上限，约束原文完整保留，其余段落未纳入）"
         }
-        return text + "\n\n" + overflowNote(omitted)
+        return text + "\n\n" + overflowNote(omitted, limit)
     }
 
     /** 省略说明：只说「省了几段」，不列被省内容，避免说明本身又占掉一段正文的位置。 */
-    private fun overflowNote(omitted: Int): String =
-        "（正文超过 " + MAX_BODY_CHARS + " 字渲染上限，已省略 " + omitted + " 段；约束原文优先保留）"
+    private fun overflowNote(omitted: Int, limit: Int = MAX_BODY_CHARS): String =
+        "（正文超过 " + limit + " 字渲染上限，已省略 " + omitted + " 段；约束原文优先保留）"
 
     /** 无标题结构时的省略说明：按字计，因为此时裁掉的是同一段正文的尾部。 */
-    private fun overflowCharsNote(omitted: Int): String =
-        "（正文超过 " + MAX_BODY_CHARS + " 字渲染上限，已省略 " + omitted + " 字）"
+    private fun overflowCharsNote(omitted: Int, limit: Int = MAX_BODY_CHARS): String =
+        "（正文超过 " + limit + " 字渲染上限，已省略 " + omitted + " 字）"
 
     /** 块的优先级：按段首标题判定，认不出标题的归入「其余」。 */
     private fun priorityOf(block: String): Int {

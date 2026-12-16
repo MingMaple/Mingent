@@ -119,7 +119,7 @@ class WebSearchTool : Tool {
                     FileLog.log(TAG, "检索失败（" + endpoint + "）：query「" + failed.first + "」" + reason)
                     return@coroutineScope ToolResult.Error(
                         "[E_SERVICE_UNAVAILABLE] 检索失败（端点 " + endpoint + "）：query「" + failed.first + "」" + reason +
-                            "；调整参数无法解决，可稍后重试"
+                            "；调整参数无法解决，请检查网络后重试"
                     )
                 }
 
@@ -160,7 +160,7 @@ class WebSearchTool : Tool {
             // 先确认不是取消引发的连接关闭，再按业务失败上报
             currentCoroutineContext().ensureActive()
             FileLog.log(TAG, "检索异常（" + endpoint + "）：" + describe(e))
-            ToolResult.Error("[E_SERVICE_UNAVAILABLE] 检索失败（端点 " + endpoint + "）：" + describe(e) + "；调整参数无法解决，可稍后重试")
+            ToolResult.Error("[E_SERVICE_UNAVAILABLE] 检索失败（端点 " + endpoint + "）：" + describe(e) + "；调整参数无法解决，请检查网络后重试")
         }
     }
 
@@ -477,7 +477,7 @@ class WebSearchTool : Tool {
     private companion object {
         const val TAG = "websearch"
 
-        /** 一条 query 一次请求；超过 4 条会显著消耗配额，且结果难以收敛。 */
+        /** 一条 query 一次请求；超过 4 条会明显消耗配额，且结果难以收敛。 */
         const val MAX_QUERIES = 4
 
         const val DEFAULT_MAX_RESULTS = 8
@@ -505,7 +505,7 @@ class WebSearchTool : Tool {
 
         /**
          * 单次请求上限：官方检索通常在 5-15 秒返回；4 条 query 并发执行，
-         * 整次调用的最长等待为 60 秒，而非 4 倍。
+         * 整次调用的最长等待为 60 秒，不会按 4 倍叠加。
          */
         const val TIMEOUT_SECONDS = 60L
 
@@ -521,4 +521,3 @@ class WebSearchTool : Tool {
             .build()
     }
 }
-

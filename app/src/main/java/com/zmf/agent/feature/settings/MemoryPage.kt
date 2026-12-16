@@ -134,7 +134,7 @@ fun MemoryPage(
             if (state.error.isNotEmpty()) {
                 // 内核原文含命令名与退出码，只放进详情弹窗；此处给可执行的说明
                 Text(
-                    text = "记忆服务运行失败，请稍后重试；点击可查看错误详情。",
+                    text = "记忆服务运行失败，请重试；点击可查看错误详情。",
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 20.dp, vertical = 6.dp)
@@ -791,7 +791,7 @@ private fun hitTime(ts: String): String {
     val minutes = Duration.between(instant, Instant.now()).toMinutes()
     return when {
         // 负数表示时钟回拨（内核与手机时钟不同步时会出现），此时不显示「-3 分钟前」
-        minutes < 1L -> "刚刚"
+        minutes < 1L -> "不足 1 分钟"
         minutes < 60L -> minutes.toString() + " 分钟前"
         minutes < 60L * 24L -> (minutes / 60L).toString() + " 小时前"
         minutes < 60L * 24L * 7L -> (minutes / (60L * 24L)).toString() + " 天前"

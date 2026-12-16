@@ -91,10 +91,12 @@
                 out.className = "";
                 out.innerHTML = result.value || '<p class="hint">这份文档没有可显示的文字。</p>';
             }).catch(function (error) {
-                fail("文档解析失败：" + (error && error.message ? error.message : error));
+                fail("文档解析失败：" + (error && error.message ? error.message : error) +
+                    "。请确认文件为有效的 .docx 文档，仍无法显示时改用其他应用打开。");
             });
         } catch (error) {
-            fail("文档解析失败：" + (error && error.message ? error.message : error));
+            fail("文档解析失败：" + (error && error.message ? error.message : error) +
+                "。请确认文件为有效的 .docx 文档，仍无法显示时改用其他应用打开。");
         }
     })();
 </script>

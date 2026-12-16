@@ -157,6 +157,10 @@ class AgentLoop(
     private val registry: ToolRegistry,
     private val model: String,
     private val maxRounds: Int = 10,
+    /** 每次请求前读取当前模型；子智能体跟随主会话当前设置，null 时用构造时的 model。 */
+    private val requestModel: (() -> String)? = null,
+    /** 每次请求前读取当前思考开关与强度；null 时用 run 参数。 */
+    private val requestThinking: (() -> Pair<Boolean, String?>)? = null,
     /** 上下文压缩策略；每次请求前读取，修改设置后立即生效。 */
     private val contextPolicy: () -> ContextPolicy = { ContextPolicy() },
     /** 当前会话的摘要状态；同样每次请求前读取，摘要生成后即可生效。 */
@@ -193,19 +197,22 @@ class AgentLoop(
     private var injectedInstructionsHash: String? = null
 
     /**
-     * 该次循环要不要启用三线闸门。
+     * 该次循环取哪个上下文闸门。
      *
-     * 子智能体没有自己的会话与预算，它的 toolContext.sessionId 指向父会话：若也启用闸门，
-     * 就会在父会话上注入提示、甚至在不属于它的回合里压缩父会话。因此子智能体一律不启用。
+     * 主会话用登记处的当前闸门；子智能体只接受自身上下文运行时（[ContextGate.forSubAgent]），
+     * 避免把父会话闸门误用到不属于它的回合里。
      */
     private fun gateFor(ctx: ToolContext): ContextGate? =
-        if (ctx.isSubAgent) null else contextGate()
+        if (ctx.isSubAgent) contextGate()?.takeIf { it.forSubAgent } else contextGate()
+
+    /** 当前请求使用的模型；子智能体每次请求读取主会话设置。 */
+    private fun effectiveModel(): String = requestModel?.invoke()?.takeIf { it.isNotBlank() } ?: model
 
     /**
      * 本回合的清空授权状态：首次调用时从 `ClearConsent` 取定，此后整回合不再变化。
      *
-     * 取定而不是每步重读，是为了让同一回合内的 system 首段逐字节稳定（缓存不变量）；
-     * 跨回合会重新取——新建循环实例本就不承载上一回合的状态。
+     * 取定一次、不在每步重读，是为了让同一回合内的 system 首段逐字节稳定（缓存不变量）；
+     * 跨回合会重新取，因为新建循环实例本就不承载上一回合的状态。
      *
      * 子智能体一律不给：它的 `sessionId` 指向父会话，授权行会让它替父会话清空。
      */
@@ -365,31 +372,6 @@ class AgentLoop(
         const val RETRY_MAX_DELAY_MS = 10_000L
         const val RETRY_JITTER_RATIO = 0.1
 
-        /**
-         * 每个会话「位置 0 固定使用」的稳定层原始文本（进程内存，键为会话 id）。
-         *
-         * 首次见到某会话时写入当次文本，此后**永不改写**：位置 0 是 provider 前缀缓存的第一段，
-         * 改写它会让整段历史从第一个字节起失效，所以哪怕文本后来变了，前缀也只能保持最初那份。
-         *
-         * messages 不保存 system 消息，稳定层无法从历史重建，故不落盘：
-         * 重启后映射丢失，首个请求按当时文本重新定 origin（等价于替换一次），这是已知边界。
-         * 子智能体不写入（固定 systemOverride，稳定层恒定，无追加需求）。
-         * 每个会话只留一份文本，规模随进程内出现过的会话数增长。
-         */
-        private val pinnedOrigin = java.util.concurrent.ConcurrentHashMap<String, String>()
-
-        /**
-         * 每个会话「最后一次发出」的稳定层文本（进程内存，键为会话 id）。
-         *
-         * 追加判定的基准必须是最新那条 system 的文本，而不是位置 0 的原始文本：
-         * 否则基准永远落后于最新文本，同一份新文本会在之后**每一条**请求里被重复追加。
-         * 初始值与 [pinnedOrigin] 相同，每次真追加后更新为追加的那份文本。
-         *
-         * 与 [pinnedOrigin] 一样只存在进程内存：messages 里没有 system 消息可回溯，
-         * 落盘也只会得到一份无法与端点缓存状态对齐的陈旧副本。重启后两个映射同时丢失，
-         * 首次请求按当前文本重置基准。规模同样随进程内出现过的会话数增长（每会话两份文本）。
-         */
-        private val pinnedEmitted = java.util.concurrent.ConcurrentHashMap<String, String>()
     }
 
     /** 上一次请求的前缀指纹（system 长度 / 摘要 + 工具表摘要）：变化时记录一行 [cache] 日志。 */
@@ -417,7 +399,7 @@ class AgentLoop(
 
     /** 当前路由是否支持「历史内 system 更新」：只有原生协议且模型能力位为真时才成立。 */
     private fun supportsMidConvoSystem(): Boolean =
-        (provider as? AnthropicMessagesProvider)?.supportsMidConvoSystemMessages(model) == true
+        (provider as? AnthropicMessagesProvider)?.supportsMidConvoSystemMessages(effectiveModel()) == true
 
     /**
      * 当前路由是否走 Files 的「路径直传」：图片由 provider 按工作区路径逐张读文件上传。
@@ -427,7 +409,7 @@ class AgentLoop(
      * 一边不挂 base64、另一边却要内联，图片会静默丢失。
      */
     private fun usesFileImages(): Boolean =
-        (provider as? AnthropicMessagesProvider)?.usesFileImages(model) == true
+        (provider as? AnthropicMessagesProvider)?.usesFileImages(effectiveModel()) == true
 
     /**
      * 稳定层在请求里的落位：位置 0 的文本一经发出即固定，文本变化改为在历史之后追加。
@@ -440,8 +422,9 @@ class AgentLoop(
      * 按会话记两份进程内存状态（[pinnedOrigin] / [pinnedEmitted]）：messages 从不保存 system 消息，
      * 稳定层也无法从历史重建，所以进程重启后只能按当前文本重新定基准（本次请求为替换）。
      *
-     * 判定基准是**最后一次发出的文本**（DSH `SystemPromptProjection.project` 取 latest 的语义）：
-     * 文本与上次发出的一致就不追加，因此同一份新文本只会追加一次，不会逐条请求重复。
+     * 追加文本只存在于请求视图，不写回 messages；因此只要当前文本仍不同于位置 0，
+     * 每一条后续请求都必须在末尾重发它，否则下一轮模型就看不到这份新文本。
+     * [StableSystemPins] 记录的「上次发出」只用于判断是否要记一行日志，不决定是否追加。
      * 位置 0 则**始终**用最初的原始文本，绝不用最新文本——那等于改写前缀，正是本方法要避免的。
      *
      * 不做追加的两种情况：子智能体（固定 systemOverride，稳定层恒定，没有可追加的内容）、
@@ -452,18 +435,16 @@ class AgentLoop(
     private fun stableSystemFor(toolContext: ToolContext, current: String?): Pair<String?, String?> {
         if (current == null) return null to null
         if (toolContext.isSubAgent || !supportsMidConvoSystem()) return current to null
-        val key = toolContext.sessionId.ifBlank { "default" }
-        val origin = pinnedOrigin.getOrPut(key) { current }
-        val emitted = pinnedEmitted[key] ?: origin
-        if (current == emitted) return origin to null
-        pinnedEmitted[key] = current
-        // 变更只在真发生时记一行：稳定层通常逐轮不变，安静才说明前缀没被动过
-        FileLog.log(
-            "prompt",
-            "稳定层文本已变：位置 0 保留旧文本（" + origin.length + " 字），" +
-                "末尾追加新文本（" + current.length + " 字）"
-        )
-        return origin to current
+        val resolved = StableSystemPins.resolve(toolContext.sessionId, current)
+        if (resolved.changed) {
+            // 变更只在真发生时记一行：稳定层通常逐轮不变，安静才说明前缀没被动过
+            FileLog.log(
+                "prompt",
+                "稳定层文本已变：位置 0 保留旧文本（" + resolved.origin.length + " 字），" +
+                    "末尾追加新文本（" + current.length + " 字）"
+            )
+        }
+        return resolved.origin to resolved.appended
     }
 
     /**
@@ -955,7 +936,10 @@ class AgentLoop(
             val upTo = state.upTo
             // upTo == history.size 表示「摘要覆盖了全部历史」：此时没有下一条可判角色，
             // 先短路放行，否则会静默退回全量发送（旧写法 `0 until size` 的漏）。
-            if (upTo in 0..history.size && (upTo == history.size || history[upTo].role == "user")) {
+            val boundaryMessage = history.getOrNull(upTo)
+            val boundaryOk = boundaryMessage == null || boundaryMessage.role == "user" ||
+                (boundaryMessage.role == "assistant" && boundaryMessage.toolCalls.isNotEmpty())
+            if (upTo in 0..history.size && boundaryOk) {
                 start = upTo
                 withSummary = true
             } else {
@@ -1033,10 +1017,11 @@ class AgentLoop(
         val tail = history.subList(start, history.size)
             .filterNot { it.role == "user" && it.origin == ORIGIN_RECOVERY }
         val sanitized = tail.sanitized()
-         // 压缩发生之后，超长的工具输出在**请求视图**中折叠中段（见 [ToolResultPruner]：
-        // 压力确认后才折叠，低于压力线不变，宁可多付 token 也保留全文）。仅修改本次发送的字节，
+         // 压缩触发条件满足后，超长的工具输出在**请求视图**中折叠中段（见 [ToolResultPruner]：
+        // 普通线按 DSH 阈值，自动式按强制线；低于压力线不变）。仅修改本次发送的字节，
         // 不修改 messages 与界面；同一段内容的折叠形态恒定，前缀缓存不会因其逐轮波动。
-        val pruneActive = withSummary || (policy.enabled && state.fallback)
+        val pruneActive = withSummary || (policy.enabled && state.fallback) ||
+            (gateFor(toolContext)?.shouldPruneToolResults(toolContext.sessionId) == true)
         val viewMessages = if (pruneActive) ToolResultPruner.prune(sanitized) else sanitized
         // system 只放**稳定层**（身份 / 环境 / 权限事实 / 边界 / 工具总则 / 沙箱与删除 / 沟通 / 记忆 /
          // 计划确认 / Skill / 附加指令）：
@@ -1081,7 +1066,9 @@ class AgentLoop(
          // 拼装本身不读盘、不写日志，因此可以按「同一份历史 + 两份不同尾部快照」做逐字节断言。
          // 三线提示（阶段 2）：只问这一次请求要不要带一段提示，同档只出现一次（去重键在会话字段里）。
          // 提示走尾部块、绝不写进 messages：写历史会让从该条起的前缀缓存全部失效。
-         val tierNotice = gateFor(toolContext)?.noticeForRequest(toolContext.sessionId)
+        val requestGate = gateFor(toolContext)
+        val tierNotice = requestGate?.noticeForRequest(toolContext.sessionId)
+        val injectedMessages = requestGate?.injectionsForRequest(toolContext.sessionId).orEmpty()
          val request = ArrayList(
              RequestAssembly.buildRequestMessages(
                  system = slotSystem,
@@ -1090,7 +1077,8 @@ class AgentLoop(
                  viewMessages = viewMessages,
                  appendedSnapshot = appendedSnapshot,
                  appendedSystem = appendedSystem,
-                 contextNotice = tierNotice
+                 contextNotice = tierNotice,
+                 injectedMessages = injectedMessages
              )
          )
         val ttsNoticeSeen = request.any { it.role == "user" && it.ttsNotice.isNotEmpty() }
@@ -1105,7 +1093,8 @@ class AgentLoop(
             val prev = lastSeqBySession[toolContext.sessionId]
             val tailOnly = (if (appendedSnapshot != null) 1 else 0) +
                 (if (appendedSystem != null) 1 else 0) +
-                (if (tierNotice != null) 1 else 0)
+                (if (tierNotice != null) 1 else 0) +
+                injectedMessages.size
             val verdict = if (prev == null) {
                 "本进程该会话首次记录"
             } else {
@@ -1331,13 +1320,21 @@ class AgentLoop(
             }
 
         try {
+            val requestThinkingNow = requestThinking?.invoke()
+            val requestModelNow = effectiveModel()
+            val thinkingNow = requestThinkingNow?.first ?: thinking
+            val effortNow = if (thinkingNow) {
+                requestThinkingNow?.second ?: thinkingEffort
+            } else {
+                null
+            }
             provider.stream(
                 ChatRequest(
-                    model = model,
+                    model = requestModelNow,
                     messages = request,
                     tools = specs,
-                    thinking = thinking,
-                    reasoningEffort = if (thinking) thinkingEffort else null,
+                    thinking = thinkingNow,
+                    reasoningEffort = effortNow,
                     // Files 通道把根目录交给 provider：它按 messages 里的相对路径逐张读文件上传，
                     // 请求期不生成任何 base64；内联通道保持 null，行为完全不变。
                     imageRoot = if (fileImages) toolContext.workspaceRoot.absolutePath else null
@@ -1425,7 +1422,7 @@ class AgentLoop(
                                     idleMillis = prevFinishedAt?.let {
                                         (System.currentTimeMillis() - it).coerceAtLeast(0)
                                     },
-                                    model = model
+                                    model = requestModelNow
                                 )
                             )
                             cacheAudit = audit
@@ -1439,7 +1436,7 @@ class AgentLoop(
                         }
                         // 基线无条件前移：本轮无论是否产出归因，下一轮都以它作为参照
                         prevPromptTokens = buckets.promptTokens
-                        prevModel = model
+                        prevModel = requestModelNow
                         prevReportedCache = prevReportedCache || buckets.cacheReadReported
                         prevFinishedAt = System.currentTimeMillis()
                     }
@@ -1454,7 +1451,7 @@ class AgentLoop(
                         } else {
                             // 提供方的文案本身已是完整句子（如「请求失败，请检查网络连接后重试」），
                             // 不再加前缀，避免出现「请求失败：请求失败…」
-                            event.message.ifBlank { "请求失败，请稍后重试" }
+                            event.message.ifBlank { "请求失败：未返回具体原因；请检查网络连接与模型配置后重试。" }
                         }
                     }
                 }

@@ -1,5 +1,6 @@
 package com.zmf.agent.capability.context
 
+import com.zmf.agent.core.model.ChatMessage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -29,7 +30,7 @@ class ContextPolicyTest {
     fun `retain budget stays below trigger threshold`() {
         for (window in listOf(131_072, 1_048_576)) {
             val budget = ContextStore.retainBudgetTokens(policy, window)
-            val threshold = (window * policy.triggerRatio).toInt()
+            val threshold = ContextStore.thresholdTokens(policy, window)
             assertTrue("窗口 " + window + " 的预算应小于阈值", budget < threshold)
         }
     }
@@ -37,7 +38,7 @@ class ContextPolicyTest {
     @Test
     fun `absolute retain above threshold falls back to eighty percent`() {
         val window = 131_072
-        val threshold = (window * ContextPolicy.DEFAULT_TRIGGER_RATIO).toInt()
+        val threshold = ContextStore.thresholdTokens(policy, window)
         val budget = ContextStore.retainBudgetTokens(policy.copy(retainTokens = 100_000), window)
         assertEquals((threshold * 0.8f).toInt(), budget)
         assertTrue(budget < threshold)
@@ -49,5 +50,20 @@ class ContextPolicyTest {
         // 同一绝对预算：小窗口越界，大窗口不越界
         assertTrue(ContextStore.retainClamped(absolute, 131_072))
         assertFalse(ContextStore.retainClamped(absolute, 1_048_576))
+    }
+
+    /** 手动压缩在远低于自动阈值时也要有可压区间：只保留最后一轮。 */
+    @Test
+    fun `manual compaction keeps only the last round`() {
+        val history = listOf(
+            ChatMessage(role = "user", content = "第一问"),
+            ChatMessage(role = "assistant", content = "第一答"),
+            ChatMessage(role = "user", content = "第二问"),
+            ChatMessage(role = "assistant", content = "第二答"),
+            ChatMessage(role = "user", content = "第三问"),
+            ChatMessage(role = "assistant", content = "第三答")
+        )
+        assertEquals(4, ContextCompactor.manualStart(history))
+        assertEquals(0, ContextCompactor.manualStart(history.take(2)))
     }
 }

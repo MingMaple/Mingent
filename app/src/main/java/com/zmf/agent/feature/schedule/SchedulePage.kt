@@ -51,13 +51,13 @@ import com.zmf.agent.core.store.WorkSpaceStore
 import com.zmf.agent.uikit.common.saltCardRow
 import com.zmf.agent.uikit.common.blockTapsOnly
 import com.zmf.agent.uikit.common.saltRowClickable
-import com.zmf.agent.uikit.common.stableStatusBarPadding
 import com.zmf.agent.uikit.components.salt.SaltSwitch
 import com.zmf.agent.uikit.glass.GlassScaffold
 import com.zmf.agent.uikit.glass.LocalGlassContentTopInset
 import com.zmf.agent.uikit.components.salt.SettingsTitleBar
 import com.zmf.agent.uikit.theme.Palette
 import com.zmf.agent.uikit.theme.UiColors
+import com.zmf.agent.uikit.gesture.blockHorizontalSwipeInField
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -235,7 +235,7 @@ fun SchedulePage(onBack: () -> Unit) {
         AlertDialog(
             onDismissRequest = { pendingDelete = null },
             title = { Text("删除定时任务") },
-            text = { Text("删除「" + task.title.ifEmpty { "未命名任务" } + "」？已设置的闹钟将一并取消。") },
+            text = { Text("删除「" + task.title.ifEmpty { "未命名任务" } + "」。已设置的闹钟将一并取消，且无法恢复。") },
             confirmButton = {
                 TextButton(onClick = {
                     pendingDelete = null
@@ -419,7 +419,7 @@ private fun TaskForm(
                 colors = saltFieldColors(),
                 value = title,
                 onValueChange = { title = it },
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier.fillMaxWidth().blockHorizontalSwipeInField(),
                 singleLine = true,
                 textStyle = bodyStyle,
                 placeholder = { Text("标题（侧边栏以此识别任务）", fontSize = 12.sp) }
@@ -443,7 +443,7 @@ private fun TaskForm(
                 colors = saltFieldColors(),
                     value = everyText,
                     onValueChange = { everyText = it },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().blockHorizontalSwipeInField(),
                     singleLine = true,
                     textStyle = bodyStyle,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
@@ -454,7 +454,7 @@ private fun TaskForm(
                 colors = saltFieldColors(),
                     value = timeText,
                     onValueChange = { timeText = it },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().blockHorizontalSwipeInField(),
                     singleLine = true,
                     textStyle = bodyStyle,
                     placeholder = { Text("触发时刻（HH:mm），例如 09:00", fontSize = 12.sp) }
@@ -468,7 +468,8 @@ private fun TaskForm(
                 // 固定框高：内容超出后在框内上下滚动，不把整页顶长
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(110.dp),
+                    .height(110.dp)
+                    .blockHorizontalSwipeInField(),
                 textStyle = bodyStyle,
                 placeholder = { Text("指令（到达触发时刻发送给模型的内容）", fontSize = 12.sp) }
             )

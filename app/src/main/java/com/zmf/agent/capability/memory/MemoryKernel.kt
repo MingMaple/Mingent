@@ -170,7 +170,7 @@ object MemoryKernel {
      * 在 App 内 Ubuntu 中执行一条 `python3 -m mingmem <子命令>` 命令，返回 --json 输出。
      *
      * 失败一律注明「失败于第几步」并附带原文（内核缺失或报错必须显式上报，不得静默跳过）。
-     * 此处返回的 failure 属于面向模型的中文原因，而非异常流：模型读到后应如实转告用户，并退回「无记忆」模式。
+     * 此处返回的 failure 是面向模型的中文原因，不走异常流：模型读到后应如实转告用户，并退回「无记忆」模式。
      *
      * @param args 子命令与参数，**不含** --json（本方法统一追加）、--ns、--data-root（本方法统一补）。
      * @param timeoutMs 隐藏执行的超时；大库的 cycle / rebuild 会更慢。
@@ -252,7 +252,7 @@ object MemoryKernel {
             2 -> Result.failure(
                 IllegalStateException(
                     "第 4 步（mingmem）失败：退出码 2 = 参数或数据错误（内核把它写在 stderr，已并入下面的原文；" +
-                        "照它改参数重试，别自己猜原因）\n" + orPlaceholder(text)
+                        "按它修改参数后重试，不要自行猜测原因）\n" + orPlaceholder(text)
                 )
             )
             127 -> Result.failure(

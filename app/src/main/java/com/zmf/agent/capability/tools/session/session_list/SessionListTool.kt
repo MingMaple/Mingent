@@ -25,8 +25,8 @@ class SessionListTool : Tool {
         {
           "type": "object",
           "properties": {
-            "workspaceId": {"type": "string", "description": "工作区 id，取自 workspace_list；省略时列出全部工作区"},
-            "includeArchived": {"type": "boolean", "description": "为 true 时包含已归档会话；默认 false"}
+            "workspace_id": {"type": "string", "description": "工作区 id，取自 workspace_list；省略时列出全部工作区"},
+            "include_archived": {"type": "boolean", "description": "为 true 时包含已归档会话；默认 false"}
           },
           "required": []
         }
@@ -35,8 +35,8 @@ class SessionListTool : Tool {
     override val minPermission = PermissionLevel.READ_ONLY
 
     override suspend fun invoke(args: JSONObject, ctx: ToolContext): ToolResult = withContext(Dispatchers.IO) {
-        val workspaceId = args.optString("workspaceId", "").trim().takeIf { it.isNotEmpty() }
-        val includeArchived = args.optBoolean("includeArchived", false)
+        val workspaceId = args.optString("workspace_id", "").trim().takeIf { it.isNotEmpty() }
+        val includeArchived = args.optBoolean("include_archived", false)
         val all = SessionStore.load(ctx.context).sortedByDescending { it.updatedAt }
         val filtered = all.filter { session ->
             (includeArchived || !session.archived) &&

@@ -8,11 +8,13 @@ import android.webkit.WebStorage
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.prefs.UiStateStore
 import com.zmf.agent.core.store.DownloadRecord
+import com.zmf.agent.core.store.DownloadStore
 import com.zmf.agent.infra.download.DownloadHub
 import com.zmf.agent.infra.download.DownloadPhase
 import com.zmf.agent.infra.download.EngineState
 import com.zmf.agent.infra.download.guessMimeOf
 import com.zmf.agent.uikit.common.NoticeCenter
+import androidx.webkit.ProfileStore
 
 /**
  * 浏览器侧的下载视图辅助：状态读数、打开/分享已完成文件、退出清数据。
@@ -24,6 +26,34 @@ import com.zmf.agent.uikit.common.NoticeCenter
 /** 一条下载记录的当前状态（自管任务与旧系统记录统一折算）。 */
 internal fun downloadStateOf(context: Context, record: DownloadRecord): EngineState =
     DownloadHub.stateOf(context, record)
+
+/** 旧版无会话归属的浏览器下载记录：只包含 browser 域且 sessionId 为空。 */
+internal fun legacyBrowserDownloads(entries: List<DownloadRecord>): List<DownloadRecord> =
+    entries.filter { it.scope == DownloadHub.SCOPE_BROWSER && it.sessionId.isBlank() }
+
+/**
+ * 下载记录是否属于指定 Web 作用域：旧记录（归属为空）对任意作用域可见，其余按作用域比较。
+ * 解析器可注入，供单元测试脱离子智能体登记表验证主子会话共用与跨主会话隔离。
+ */
+internal fun belongsToWebScope(
+    recordSessionId: String,
+    sessionId: String,
+    scopeOf: (String) -> String = ::webScopeOf
+): Boolean = recordSessionId.isBlank() || scopeOf(recordSessionId) == scopeOf(sessionId)
+
+/**
+ * 旧版下载记录没有会话归属：首次访问浏览器下载页或调用下载工具时归入当前会话一次并写回，
+ * 此后不会跨会话重复出现。归属写入时解析为 Web 作用域（主会话与其子智能体共用一份）。
+ */
+internal fun adoptLegacyBrowserDownloads(context: Context, sessionId: String) {
+    if (sessionId.isBlank()) return
+    val scope = webScopeOf(sessionId)
+    if (scope.isBlank()) return
+    val legacy = legacyBrowserDownloads(DownloadStore.entries(context))
+    legacy.forEach { entry ->
+        DownloadStore.update(context, entry.id) { it.copy(sessionId = scope) }
+    }
+}
 
 /** 注册下载完成提示：任务完成后由 [DownloadHub.onCompleted] 回调到应用内提示条。 */
 internal fun registerDownloadNotice() {
@@ -121,8 +151,22 @@ internal object WebExitCleanup {
             CookieManager.getInstance().flush()
         }
         runCatching { WebStorage.getInstance().deleteAllData() }
+        if (BrowserHolder.profileSupported) {
+            runCatching {
+                val store = ProfileStore.getInstance()
+                store.allProfileNames.forEach { name ->
+                    val profile = store.getProfile(name) ?: return@forEach
+                    runCatching {
+                        profile.cookieManager.removeAllCookies(null)
+                        profile.cookieManager.flush()
+                    }
+                    runCatching { profile.webStorage.deleteAllData() }
+                }
+            }.onFailure { FileLog.log("browser", "清除全部会话 Profile 失败: " + it.message) }
+        }
         WebHistoryStore.clearAll(app)
-        WebCookieHostStore.clear(app)
+        WebCookieHostStore.clearAll(app)
+        WebLoginCookieStore.clearAll(app)
         DownloadHub.clearAllActive(app)
         // 记录已由 clearAllActive 清掉；这里清掉标签恢复表与旧格局记录：否则下次启动会把页面重新打开
         WebTabStore.replaceAll(app, emptyMap())

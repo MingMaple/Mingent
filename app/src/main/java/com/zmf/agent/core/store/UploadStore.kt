@@ -94,14 +94,14 @@ object UploadStore {
                         size += read
                         // 不按大小拒绝：参考实现的普通附件不设准入上限，这里只兜「写满磁盘」
                         if (dir.usableSpace < size + MIN_FREE_BYTES) {
-                            throw UploadFailure("存储空间不足，无法写入这个文件。")
+                            throw UploadFailure("存储空间不足，无法写入这个文件：请清理存储空间后重新选择。")
                         }
                         sink.write(buffer, 0, read)
                     }
                     sink.flush()
                 }
             }
-            if (!temp.renameTo(target)) throw UploadFailure("保存上传文件失败，请稍后重试。")
+            if (!temp.renameTo(target)) throw UploadFailure("保存上传文件失败，请检查存储空间后重试。")
             part = null
 
             val relPath = DIR + "/" + name
@@ -142,7 +142,7 @@ object UploadStore {
             part = temp
 
             temp.writeBytes(encoded.bytes)
-            if (!temp.renameTo(target)) throw UploadFailure("保存图片失败，请稍后重试。")
+            if (!temp.renameTo(target)) throw UploadFailure("保存图片失败，请检查存储空间后重试。")
             part = null
 
             val relPath = DIR + "/" + name

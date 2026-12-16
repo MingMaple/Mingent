@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -54,6 +55,8 @@ import com.zmf.agent.feature.chat.PlanPage
 import com.zmf.agent.feature.chat.PreviewPage
 import com.zmf.agent.feature.chat.PreviewTabs
 import com.zmf.agent.feature.chat.SubAgentPage
+import com.zmf.agent.feature.chat.toPanelRow
+import com.zmf.agent.core.store.SubAgentContentLoader
 import com.zmf.agent.feature.terminal.TerminalActivity
 import android.content.Intent
 import com.zmf.agent.uikit.common.NoticeCenter
@@ -63,7 +66,7 @@ import com.zmf.agent.uikit.common.NoticeTone
  * 二级页的统一入场：横向滑入 + 内容列限宽并居中。
  *
  * 背景由外层铺满，页面内容限制在 640dp 以内：平板竖屏与横屏宽窗口下，
- * 卡片与行长仍保持与手机近似的比例，而不是被拉伸到整屏宽。
+ * 卡片与行长仍保持与手机近似的比例，不拉伸到整屏宽。
  * 背景与页面同属一个动画节点，滑入时整块一起移动，不会露出下层主页。
  *
  * 退场方向按**触发源**分两路（见 `SwipeBackTrack.exitedByGesture`，本层只读不自记）：
@@ -79,10 +82,20 @@ private fun PageSlide(
     swipeBack: Boolean = false,
     /** 本层此刻是否位于最前、应当跟手：预览页被浏览页盖住时为 false，其余与 [swipeBack] 同值。 */
     followSwipe: Boolean = swipeBack,
+    /** 子智能体页按聊天列宽度排版。 */
+    chatColumn: Boolean = false,
+    /** 横屏轨迹辅窗格模式占满内容区宽度。 */
+    fullPane: Boolean = false,
     content: @Composable () -> Unit
 ) {
     // 触发源在提交返回的那一刻由抽屉写好（SaltDrawer.fireLeftSwipe），这里只在重组时读一次
     val byGesture = swipeBack && LocalSwipeBack.current?.exitedByGesture == true
+    val window = LocalUiWindow.current
+    val maxWidth = when {
+        fullPane -> window.paneWidthDp
+        chatColumn -> window.chatMaxWidth
+        else -> window.contentMaxWidth
+    }
     AnimatedVisibility(
         visible = visible,
         enter = slideInHorizontally(Motion.spring()) { it },
@@ -101,7 +114,7 @@ private fun PageSlide(
             ) {
                 Box(
                     modifier = Modifier
-                        .widthIn(max = LocalUiWindow.current.contentMaxWidth)
+                        .widthIn(max = maxWidth)
                         .fillMaxHeight()
                 ) {
                     content()
@@ -112,7 +125,7 @@ private fun PageSlide(
 }
 
 /**
- * 聊天页之上的二十层全屏页面：设置首页 / 数据 / 通用设置 / 模型 / 权限 / 包管理 / 日志 /
+ * 聊天页之上的十九层全屏页面：设置首页 / 数据 / 通用设置 / 模型 / 权限 / 包管理 / 日志 /
  * 定时任务 / 记忆 / 上下文洞察 / 上下文配置 / 关于 / 归档 / 回收站 / 工作区 / 会话列表 /
  * 计划 / 浏览器 / 子智能体详情 …
  *
@@ -144,8 +157,17 @@ internal fun ChatPageLayers(
     var balanceBusy by ui.balanceBusy
     var orphanStatus by ui.orphanStatus
     var showExportDialog by ui.showExportDialog
+    val subAgentSplit = LocalUiWindow.current.traceSplitPane
     val openContextHub: (Boolean) -> Unit = ui::openContextHub
     val forkWithReload: (() -> Unit) -> Unit = { action -> ui.forkWithReload(scope, action) }
+
+    // 切换主会话只释放正文缓存与页内轨迹状态；不预取新会话的成员详情。
+    LaunchedEffect(viewModel.currentSessionId) {
+        SubAgentContentLoader.release("切换主会话")
+        ui.subAgentTraceOpen.value = false
+        ui.subAgentReturnToInsight.value = false
+        ui.insightSubAgentId.value = null
+    }
         // 设置、工作区与设置下的所有页面均为独立全屏页，每页各一层 AnimatedVisibility：
         // 下层页面保留原位，中间不会闪现主页画面；页面自身不透明，因此仅执行横向滑动。
         PageSlide(
@@ -285,9 +307,25 @@ internal fun ChatPageLayers(
                 workspaces = viewModel.workspaceList.map { it.id to it.name },
                 // 会话正文版本号：启动预热补完其余会话正文后自增，页面据此在原位重算一次
                 dataEpoch = viewModel.sessionDataEpoch,
-                onBack = { page = if (contextHubFromHome) null else AppPage.SETTINGS },
+                onBack = {
+                    ui.insightSubAgentId.value = null
+                    page = if (contextHubFromHome) null else AppPage.SETTINGS
+                },
                 loadSession = { viewModel.insightSession(it) },
-                loadGlobal = { viewModel.globalInsight(it) }
+                loadGlobal = { viewModel.globalInsight(it) },
+                loadSubAgent = { viewModel.insightSubAgent(it) },
+                subAgentRows = subAgentEntries.filterNot { it.archived }.map { it.toPanelRow() },
+                hasSubAgents = subAgentEntries.any { !it.archived },
+                initialSubagentId = ui.insightSubAgentId.value,
+                subAgentRevision = subAgentEntries,
+                onViewedSubagentChange = { ui.insightSubAgentId.value = it },
+                onOpenSubAgentConversation = { id ->
+                    ui.insightSubAgentId.value = id
+                    ui.subAgentDetailId.value = id
+                    ui.subAgentReturnToInsight.value = true
+                    ui.subAgentTraceOpen.value = false
+                    page = AppPage.SUBAGENT
+                }
             )
         }
 
@@ -431,6 +469,7 @@ internal fun ChatPageLayers(
         ) {
             PreviewPage(
                 io = viewModel.currentStorageIo(),
+                entryToken = page == AppPage.PREVIEW,
                 onBack = { page = null }
             )
         }
@@ -449,7 +488,7 @@ internal fun ChatPageLayers(
             modifier = Modifier.fillMaxSize()
         ) {
             SaltSwipeBack {
-                BrowserPage(onBack = {
+                BrowserPage(entryToken = page == AppPage.BROWSER, onBack = {
                     page = ui.browserExitTarget()
                 })
             }
@@ -476,13 +515,32 @@ internal fun ChatPageLayers(
             SchedulePage(onBack = { page = AppPage.SETTINGS })
         }
 
-        // 子智能体详情：由右上角胶囊卡片进入，可继续发送消息
-        PageSlide(visible = page == AppPage.SUBAGENT) {
+        // 子智能体详情：由顶栏面板或洞察页进入；轨迹页在页内，来路回主页或洞察页。
+        PageSlide(
+            visible = page == AppPage.SUBAGENT,
+            chatColumn = !subAgentSplit,
+            fullPane = subAgentSplit
+        ) {
             SubAgentPage(
+                viewModel = viewModel,
+                ui = ui,
                 entry = subAgentEntries.firstOrNull { it.id == subAgentDetailId },
-                onBack = { page = null },
-                onSend = { text ->
-                    viewModel.continueSubAgent(subAgentDetailId ?: "", text, scope)
+                scope = scope,
+                onBack = {
+                    ui.subAgentTraceOpen.value = false
+                    if (ui.subAgentReturnToInsight.value) {
+                        ui.subAgentReturnToInsight.value = false
+                        page = AppPage.CONTEXT_HUB
+                    } else {
+                        page = null
+                    }
+                },
+                onOpenStats = { id ->
+                    ui.insightSubAgentId.value = id
+                    ui.subAgentTraceOpen.value = false
+                    ui.subAgentReturnToInsight.value = false
+                    ui.contextHubFromHome.value = true
+                    page = AppPage.CONTEXT_HUB
                 }
             )
         }

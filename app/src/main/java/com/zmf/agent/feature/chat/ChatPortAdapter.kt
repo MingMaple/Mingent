@@ -8,7 +8,7 @@ import kotlinx.coroutines.CoroutineScope
 /**
  * ChatViewModel 的窄口实现：小窗与定时投递只认这几个方法，不认整个 ViewModel。
  *
- * 单独成类，而非让 ChatViewModel 直接实现 [ChatPort]：门面需保持「只装配 + 转发」，
+ * 单独成类，不让 ChatViewModel 直接实现 [ChatPort]：门面需保持「只装配 + 转发」，
  * 同时避免 `messages` 同名字段在接口中改变类型。方法逐个转发，行为与原
  * 桥直接持有 ViewModel 时一致。
  */

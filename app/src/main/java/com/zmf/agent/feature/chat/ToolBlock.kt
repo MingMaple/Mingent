@@ -1,6 +1,4 @@
 package com.zmf.agent.feature.chat
-import com.zmf.agent.capability.tools.toolHeadline
-import com.zmf.agent.uikit.icons.DshIcons
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.hoverable
@@ -189,15 +187,16 @@ fun ToolBlock(
     // 不区分成功 / 失败 / 成败未知：调用结束即结束，具体错误可在输出中查看，
     // 卡片上额外的红字反而干扰阅读。
     val statusColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+    val isAsk = toolName == ASK_TOOL_NAME
     // 中止补写的合成结果不是真实完成：状态词改为「已中止」，其余样式与「完成」一致
     val statusText = when {
-        running -> ""
+        running -> if (isAsk) "等待回答" else ""
         aborted -> "已中止"
         else -> "完成"
     }
     // 标题（「对比本地与远端插件版本」）：优先取模型写入的 description，旧数据回退 action_summary；
     // 模型遗漏时退回按工具名与参数拼出的句子（[toolSummary]），标题行不会留空。
-    val headline = remember(toolName, arguments) { toolHeadline(toolName, arguments) }
+    val headline = remember(toolName, arguments) { toolCardHeadline(toolName, arguments) }
     // 参数为空（空串 / 空对象）时整块不渲染：避免「参数 + 换行按钮」下仅剩一个空花括号
     val argsBlank = remember(arguments) { toolArgIsBlank(arguments) }
     val codeBody = code?.takeIf { it.isNotBlank() }
@@ -243,9 +242,9 @@ fun ToolBlock(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
-                    imageVector = DshIcons.Terminal,
+                    imageVector = toolIconOf(toolName),
                     contentDescription = null,
-                    tint = Palette.Neutral,
+                    tint = if (isAsk) UiColors.accentFg else Palette.Neutral,
                     modifier = Modifier.size(13.dp)
                 )
                 Spacer(Modifier.width(5.dp))
@@ -258,7 +257,7 @@ fun ToolBlock(
                     fontSize = 12.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    color = onSurface.copy(alpha = 0.55f)
+                    color = if (isAsk) UiColors.accentFg else onSurface.copy(alpha = 0.55f)
                 )
                 // 复制为常显的图标按钮：只在展开时出现（折叠态看不到内容，不提供复制入口）；
                 // 宽度固定，右侧「完成 + 箭头」不因它出现或消失而位移。

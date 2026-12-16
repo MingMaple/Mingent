@@ -65,7 +65,7 @@ Mingent 的内置终端（PRoot + Ubuntu 24 环境）来自 Operit AI 项目，�
 | Agent 内核与界面 | `app/`、`core/`、`agent/`、`tools/` 等模块的全部 Kotlin 源码 |
 | 许可 | MIT（全文见 [LICENSE](LICENSE)） |
 
-记忆内核运行时依赖的 `onnxruntime`（MIT）与 `numpy`（BSD-3-Clause）**不随包内置**，需要由使用者在 Ubuntu 环境中自行安装，故不在本文件逐条登记；其许可随各自构件分发。
+记忆内核运行时依赖的 `onnxruntime`（MIT）与 `numpy`（BSD-3-Clause）**不随包内置**；在记忆页开启「启用稠密检索」时，应用会在内置 Ubuntu 环境中自动检测并安装两者（安装失败或运行时缺失时降级为 BM25 加图扩散并在体检结果中说明），故不在本文件逐条登记；其许可随各自构件分发。
 
 ---
 

@@ -33,28 +33,22 @@ import kotlin.math.abs
  * 1. **消费不是判据**。判决只读原始位移，读法必须是 `positionChangeIgnoreConsumed()`：
  *    foundation/ui 1.13 的 `positionChange()` 在 `isConsumed` 为真时返回 `Offset.Zero`
  *    （见 `PointerEventKt.positionChangeInternal` 字节码），用它等于又把纵向消费当成判决。
- * 2. **按轴认领，不按事件认领**。横向只取 `Offset(x, 0)`，纵向一行都不动；认领走
- *    `NestedScrollConnection.onPreScroll`（子节点应用该帧之前向外派发），不走 Main 阶段
- *    `consume()`——Main 自叶向根派发，父层在那里消费只影响更外层，拦不住子节点。
+ * 2. **按轴认领，不按事件认领**。横向只取 x；纵向在横向认领前一行都不动，认领后由
+ *    `freezeY` 冻结。认领走 `NestedScrollConnection.onPreScroll`（子节点应用该帧之前向外派发），
+ *    不走 Main 阶段 `consume()`——Main 自叶向根派发，父层在那里消费只影响更外层，拦不住子节点。
  * 3. **方向证据窗口化**。方向比只统计最近 `WINDOW_MS` 的位移：若用「本段累计」，
- *    纵向滚过一屏后 Σy 永久压住 Σx，纵向之后再横滑永远不会被承认，等于没修。
- * 4. **纵向不是归属**。没有「VERTICAL 态」：纵向只是「横向证据还不足」的默认情形，
- *    下一秒横向证据够硬就立刻改判，且因为纵向从未被本层消费，改判不损伤任何已发生的行为。
- *    状态只有 待定 → 横向 ⇄ 冻结。
- * 5. **认领横向不撤回已发生的纵向位移**（用户 2026-12-12 取样判决，推翻同日「就地停住」口径）。惯性中
- *    foundation 对新 DOWN 的天然处理已让页面停住（第三十九批 M2 实测 `moves_after_open=0`），
- *    本层无须再吃 y；越界回弹中参照物椒盐的内容继续回弹归零（M3 120/120），本层若持有反而
- *    违反同构。因此仲裁器只认领 x，y 全程放行：滚动、吸底、加载更早、越界与回弹全部归子节点。
- *    认领点的唯一动作是通知滚动层「从当前位移续跑回弹」（[SwipeBinder.onHorizontalClaimed]）：
- *    按下时被冻结在半途的越界位移由滚动层继续回弹到 0，抽屉照开、内容照常归零。
- *    时间差：认领判定在 Main 阶段（子节点已先行派发本帧），通知从下一帧生效——最多一帧
- *    ≈16ms 的延续，非跳变。
- *
- *    补充（第四十批 SaltUI 对照）：**不撤回已发生的纵向位移** 与 **不许第二个检测器起手** 是两件事。
- *    横向态下本层 consume 该 PointerInputChange（见 [swipeLoop]），纵向列表因此在同一段手势里
- *    不会因为那点 y 越过自己的 touchSlop 而另起拖拽；冻结/退回待定后不再 consume，用户改判
- *    纵向即由列表接手。判据取自 foundation `Modifier.draggable`（SaltUI `anchoredDraggable` 的底座）
- *    在锁定方向后 `change.consume()` 的做法。
+ *    纵向滚过一屏后 Σy 永久压住 Σx；轴锁定后纵向先触发本来就不再进入横向，窗口仍用于
+ *    判断初始手势方向与速度旁路。
+ * 4. **一段手势只执行一个轴（用户 2026-12-16 裁定）**。纵向一旦触发（子滚动体在
+ *    `UserInput` 下真实消费了 y，或连续纵向方向证据达标，见 [SwipeBinder.verticalLocked]），本段不再进入横向；
+ *    横向一旦认领，本段保持横向，不再退回纵向。状态只有 待定 → 横向 或 待定 → 纵向，
+ *    到手指抬起才重置；历史上的「纵向不是归属、可改判」口径作废。
+ * 5. **横向认领不撤回已发生的纵向位移，且禁止第二个检测器起手**。横向认领前的纵向位移
+ *    不撤回；认领后本层只认领 x，并用 `freezeY` 冻结纵向（含抬手后的旧 fling），越界回弹
+ *    仍经 [SwipeBinder.onHorizontalClaimed] 续跑归零。横向态下本层 consume 该
+ *    PointerInputChange（见 [swipeLoop]），纵向列表不会因为那点 y 越过自己的 touchSlop
+ *    而另起拖拽；纵向先触发时本层不进入横向、不 consume，列表全程接手。判据取自
+ *    foundation `Modifier.draggable` 在锁定方向后 `change.consume()` 的做法。
  * 6. **只认手指拖动，且只在手指按住的这段时间内认领**。认领点在 `onPreScroll`，而
  *    foundation 的 `ScrollingLogic.performScroll` 对**任何来源**的滚动都先派发 preScroll
  *    （字节码：`dispatchPreScroll` 在方法最前，见 `Scrollable.kt` 反编译）。抬手后的
@@ -198,7 +192,7 @@ internal object GestureScope {
 /**
  * 内层容器把自己的落点登记给唯一仲裁器的登记处（D4：仲裁只在一处）。
  *
- * 整窗页等内层容器不再自挂 [swipeArbiter]，而是把自己的 [SwipeBinder] 交到这里，由最外层
+ * 整窗页等内层容器不再自挂 [swipeArbiter]，改为把自己的 [SwipeBinder] 交到这里，由最外层
  * （抽屉根节点）的唯一仲裁器统一判定。同一棵运行中的树上因此只有一台仲裁器、一个状态机。
  *
  * 只由宿主（SaltDrawer）创建并经 [LocalSwipeArbiter] 下发；内层在组合期 [attach]、
@@ -244,6 +238,11 @@ class SwipeBinder {
      */
     internal var engaged = false
     internal var childX = false
+    /**
+     * 本段手势已确认纵向：子滚动体在 UserInput 下真实消费了 y，或方向证据达到同一门槛。
+     * 置位后本段不再进入横向，直到下一次按下 [open] 重置；保证一段手势只执行一个方向。
+     */
+    internal var verticalLocked = false
 
     /**
      * 横向认领期间「纵向饥饿」：把子滚动链派发的 y 位移一并领走（含 fling 走的
@@ -254,8 +253,7 @@ class SwipeBinder {
      * `startDragImmediately` 只在新 DOWN 处接管拖拽，横滑认领后列表拖拽并不起手，
      * fling 的动画位移每帧照常经 `dispatchPreScroll` 派发并推动内容。593 实测
      * （h42_P1_*）：认领后内容继续漂移 219px/23 帧对。认领即置位（[SwipeMachine.engage]），
-     * 让位/改判纵向/抬手即清除——改判纵向后列表自己的拖拽以更高优先级中断旧 fling，
-     * 纵向位移立即恢复给内容区。
+     * 本段手势内保持，抬手即清除（[swipeLoop] 的 finally）；横向行接管时也保持到抬手。
      *
      * 对「越界回弹」（P2）无影响：回弹走本效果自己的 settle 动画，不派发滚动位移；
      * 抬手后的 pager 吸附 x 也不受影响（x 仍只认 `UserInput`，第四十批根因不回潮）。
@@ -267,7 +265,7 @@ class SwipeBinder {
      * fling 自己结束（清理点只有两处：`onPostFling` 与下一次 [open]）。
      *
      * 与 [freezeY] 的分工（§4.1 源码定位的根因）：
-     * - [freezeY] 是**手势期**的饥饿，范围＝本段手势；抬手、让位、改判纵向就清。
+     * - [freezeY] 是**手势期**的饥饿，范围＝本段手势；抬手才清。
      * - [holdFlingY] 是**那条 fling 的生命期**。饥饿只挡位移、不停止 `applyToFling` 里的
      *   衰减动画，如果抬手时随 [freezeY] 一起放行，这条还没跑完的 fling 会把剩余行程
      *   一次性补回内容区——现象就是「横滑当场停住、随后内容又自己上下滑走一段」。
@@ -280,7 +278,7 @@ class SwipeBinder {
     internal var holdFlingY = false
 
     /**
-     * 本段手势「已横向认领、且没有改判纵向」：抬手时把子节点的**纵向速度**收掉，不让它起
+     * 本段手势已横向认领：抬手时把子节点的**纵向速度**收掉，不让它起
      * 第二段纵向惯性。
      *
      * 为什么单靠位移饥饿不够（§4.1 真机实测，`log_h43_P1_r1_tilt.txt` 时间线）：
@@ -291,12 +289,11 @@ class SwipeBinder {
      * 内容又向下走 10px 才停——现象即「停住之后把横滑的斜量读走、重新上下滑」。
      *
      * 拦法：`onPreFling` 里把 y 全吃掉、x 原样放过（抽屉/pager 吸附与翻页照常）。
-     * 改判纵向时清掉本标志，纵向抬手仍按用户意图起惯性。
      */
     internal var holdReleaseY = false
 
     /**
-     * 横向认领点的滚动层挂钩：认领横向（含从冻结回到横向）时调用一次，让滚动层把按下时
+     * 横向认领点的滚动层挂钩：认领横向时调用一次，让滚动层把按下时
      * 冻结在半途的越界位移「从当前位移续跑回弹」到 0。认领横向即放回弹，对齐椒盐 M3
      * （内容继续回弹到归零）；抽屉照开、内容照常归零。
      *
@@ -304,7 +301,7 @@ class SwipeBinder {
      * 全部存活效果实例）。无冻结位移的效果自动无操作（回弹在跑 `settling==true`、位移为 0、
      * 指针不在本容器上都直接返回），跨容器群发安全，故本钩子允许被认领路径反复触发，
      * 对「非越界、纯滚动中认领」同样无害——惯性已由 foundation 在 DOWN 时取消，群发不会
-     * 复活任何东西。按下不解冻（`freezeForTouch` 是对的，点击靠它保证命中不漂移）：
+       * 复活任何状态。按下不解冻（`freezeForTouch` 是正确的，点击靠它保证命中不漂移）：
      * 只有横向真的认领了才放。
      */
     internal var onHorizontalClaimed: () -> Unit = {
@@ -361,6 +358,7 @@ class SwipeBinder {
         owner = XOwner.AUTO
         engaged = false
         childX = false
+        verticalLocked = false
         freezeY = false
         holdFlingY = false
         holdReleaseY = false
@@ -378,7 +376,7 @@ class SwipeBinder {
          * - `engaged`：只在手指按住、且本层确实接管之后才为真。
          *
          * 未进入横向时这里只观察：子节点派发了带 x 的位移，说明本段手势的横向归内容区
-         * （[XOwner.AUTO] 据此让位）。观测放在 pre 阶段而非 post，是为了在「还没进入横向」
+         * （[XOwner.AUTO] 据此让位）。观测放在 pre 阶段而不用 post，以便在「还没进入横向」
          * 的那一帧就能让位，不必等子节点把余量抛出来。
          *
          * 纵向全程放行：滚动、吸底、加载更早、越界与回弹全部归子节点（取样判决，见文件头第 5 条）。
@@ -394,7 +392,7 @@ class SwipeBinder {
                 }
             }
             // 纵向饥饿（freezeY / holdFlingY，见字段注释）。按来源分流：
-            // - UserInput：只在认领期间饿住（冻结跟手纵向），抬手/让位/改判纵向即还给内容区；
+            // - UserInput：只在认领期间饿住（冻结跟手纵向），抬手即还给内容区；
             // - SideEffect：上一段手势的 fling。一旦被饿过就饿到这条 fling 结束（holdFlingY），
             //   否则抬手那一刻剩余行程会整段回流，「停住之后内容又自己滑走」。
             if (owner != XOwner.CHILD) {
@@ -429,6 +427,7 @@ class SwipeBinder {
         ): Offset {
             if (!engaged && source == NestedScrollSource.UserInput) {
                 childX = consumed.x != 0f
+                if (consumed.y != 0f) verticalLocked = true
             }
             return Offset.Zero
         }
@@ -442,8 +441,8 @@ class SwipeBinder {
          * 新手势已按下」这类交错情形下生效，作用仅是避免外层再拿这段余速翻一页。
          */
         /**
-         * 抬手前的纵向速度收口（见 [SwipeBinder.holdReleaseY]）。本层认领过横向、且这段手势
-         * 没有改判纵向时，y 一律归本层吃掉：子列表若按 `startDragImmediately` 起手过它的拖拽，
+         * 抬手前的纵向速度收口（见 [SwipeBinder.holdReleaseY]）。本层认领过横向时，
+         * y 一律归本层吃掉：子列表若按 `startDragImmediately` 起手过它的拖拽，
          * 它的速度表里记着这段横滑的斜量，不吃掉就会在抬手瞬间变成一段纵向 fling。
          * x 不碰：抽屉/pager 的吸附与翻页仍走各自的既有路径。
          */
@@ -525,8 +524,8 @@ private suspend fun PointerInputScope.swipeLoop(binder: SwipeBinder) {
             // 一段手势只会有一个 owner。我们不消费时，横向拖动里的那点 y 仍会计入纵向列表的
             // touchSlop，列表在横滑途中自己开始拖拽——这就是「会话主页滑动过程中上下位移 /
             // 抽屉内工作区自滑」的成因（D7）。
-            // 只在横向态消费：`ownsX` 在冻结/退回待定后为 false，纵向位移随即恢复给内容区，
-            // 与「认领横向不截断纵向」的取样判决不冲突（那条讲的是已发生的纵向位移不撤回）。
+            // 只在横向态消费：纵向先触发时本层不进入横向、不消费，列表全程接手；
+            // 横向认领后本段锁定，不再退回纵向（用户 2026-12-16 口径）。
             // 本层的位移证据读自 `positionChangeIgnoreConsumed`，消费不影响判定。
             if (machine.ownsX) change.consume()
         }
@@ -553,25 +552,27 @@ private suspend fun PointerInputScope.swipeLoop(binder: SwipeBinder) {
 }
 
 /**
- * 状态机的全部形状（不含数值）：待定 → 横向 ⇄ 冻结。
+ * 状态机的全部形状（不含数值）：待定 → 横向，或待定 → 纵向（由 [SwipeBinder.verticalLocked] 锁住）。
  *
  * - 待定：只攒证据，一次都不消费；纵向滚动、越界、点击、长按全归子节点。
  * - 横向：逐帧把 x 交给 [SwipeSpec.pull]，并在嵌套滚动上认领 x。
- * - 冻结：停止跟随、已走行程不撤回（撤回会让画面倒跳，比误判更糟）；横向证据再次够硬即回到横向。
+ * - 纵向：子滚动体真实消费 y 后本段不再进入横向；只由下一次按下重置。
+ * - 横向一旦成立，本段保持横向到手指抬起，不再改判纵向。
  *
  * `frame` 返回本帧应跟手的横向位移（null 表示不跟手，0 表示已进入横向但本帧不再补入）。
  */
-private class SwipeMachine {
+internal class SwipeMachine {
     private var horizontal = false
     private var entered = false
     private var enterRun = 0
-    private var leaveRun = 0
-    private var leaveY = 0f
+    private var verticalRun = 0
 
     /** 本段手势的横向总位移：只用于「是否越过触摸阈值」，不参与方向比（见下方说明）。 */
     private var totalX = 0f
+    /** 本段手势的纵向总位移：用于在内容区没有消费 y（贴边越界）时也锁住纵向。 */
+    private var totalY = 0f
 
-    /** 本层当前是否持有横向（横向态才持有；待定与冻结都不持有，见 [frame]）。 */
+    /** 本层当前是否持有横向（仅横向态持有；待定与纵向锁定都不持有，见 [frame]）。 */
     val ownsX: Boolean get() = horizontal
 
     fun frame(
@@ -584,6 +585,7 @@ private class SwipeMachine {
         slop: Float
     ): Float? {
         totalX += dx
+        totalY += dy
         val sumX = window.sumX()
         val sumY = window.sumY()
         val absX = abs(sumX)
@@ -603,36 +605,37 @@ private class SwipeMachine {
             // 让位必须同时放弃 engaged：否则抬手时仍会按本层的落点收口（同一段手势两个落点），
             // 也会继续在 onPreScroll 里扣住内容区的横向位移。放下之后本段不再参与。
             if (GestureScope.isClaimedByOther(binder.seq, binder)) {
+                // 横向行接管：本层不再写位移，但本段已进入横向，纵向仍保持冻结，
+                // 直到手指抬起（与轴锁定同一口径）。
                 horizontal = false
                 enterRun = 0
                 binder.engaged = false
-                binder.freezeY = false
-                binder.holdReleaseY = false
-                return null
-            }
-            // 冻结条件：方向比连续 N 帧跌破滞回下沿，且其后确实又走了纵向位移
-            if (ratio <= SwipeTuning.LEAVE_RATIO) {
-                leaveRun++
-                leaveY += abs(dy)
-            } else {
-                leaveRun = 0
-                leaveY = 0f
-            }
-            if (leaveRun >= SwipeTuning.LEAVE_FRAMES &&
-                leaveY >= slop * SwipeTuning.LEAVE_EXTRA_SLOP
-            ) {
-                horizontal = false
-                enterRun = 0
-                // 改判为纵向：纵向派发从未被本层截断，从当前位置接着跟手滚动；
-                // 被按下取消的旧惯性已不存在，本层不再做任何持有与复位（见文件头第 5 条）
-                binder.freezeY = false
-                binder.holdReleaseY = false   // 改判纵向：抬手按用户意图起纵向惯性
                 return null
             }
             return dx
         }
 
-        // 待定 / 冻结：只认横向证据，够了就（重新）进入横向
+        // 纵向一旦触发（子滚动体真实消费 y），本段不再进入横向
+        if (binder.verticalLocked) {
+            enterRun = 0
+            return null
+        }
+        // 没有嵌套消费时（例如纵向滚到边界只剩越界），方向证据本身也足以锁纵向：
+        // 与进入横向使用同一方向比门槛，要求连续 ENTER_FRAMES 帧，避免斜向起手误锁。
+        val verticalEnterable = abs(totalY) >= slop &&
+            ratio <= 1f - SwipeTuning.ENTER_RATIO
+        if (verticalEnterable) {
+            verticalRun++
+            if (verticalRun >= SwipeTuning.ENTER_FRAMES) {
+                binder.verticalLocked = true
+                enterRun = 0
+                return null
+            }
+        } else {
+            verticalRun = 0
+        }
+
+        // 待定：只认横向证据，够了就进入横向
         if (enterable) {
             enterRun++
             // 速度旁路只对 FREE/CHILD 生效（B7 根因，579/仪表实测）：AUTO 页面内容区自己的
@@ -679,7 +682,7 @@ private class SwipeMachine {
     }
 
     /**
-     * 进入（或从冻结回到）横向。`null` 表示方向不归本层（[SwipeSpec.canTake] 为假），退回待定。
+     * 进入横向。`null` 表示方向不归本层（[SwipeSpec.canTake] 为假），退回待定。
      *
      * 方向许可先于一切：本层物理上用不到这个方向时（抽屉关闭态继续向左、首页左滑翻页），
      * 一步都不跟、一个像素都不认领，x 原样留在内容区。此前实现在这里无条件进入横向，
@@ -688,7 +691,7 @@ private class SwipeMachine {
      *
      * 首次进入时把窗口内的横向位移一次性补入，使跟手从当前指位开始、不落后一个阈值；
      * 但若本段手势里有内容区在派发横向位移（pager 停在首页这类），那一帧已被它先用掉，
-     * 补入会双写，故从下一帧才开始跟随；冻结之后再次进入同样不再补入。
+     * 补入会双写，故从下一帧才开始跟随；认领之后本段不再重入。
      *
      * 进入即触发认领挂钩（[SwipeBinder.onHorizontalClaimed]）：通知滚动层把按下时冻结在半途的
      * 越界位移从当前值续跑回弹到 0——抽屉照开、内容照常归零（椒盐同构，见文件头第 5 条）。
@@ -706,8 +709,6 @@ private class SwipeMachine {
         }
         horizontal = true
         enterRun = 0
-        leaveRun = 0
-        leaveY = 0f
         binder.engaged = true
         binder.engagedSpec = spec
         binder.owner = candidate.owner
@@ -728,7 +729,7 @@ private class SwipeMachine {
 }
 
 /** 最近 [spanMs] 内的位移累计；固定容量环形缓冲，逐帧不分配。 */
-private class DeltaWindow(private val spanMs: Long) {
+internal class DeltaWindow(private val spanMs: Long) {
     private val times = LongArray(SwipeTuning.WINDOW_CAPACITY)
     private val dxs = FloatArray(SwipeTuning.WINDOW_CAPACITY)
     private val dys = FloatArray(SwipeTuning.WINDOW_CAPACITY)

@@ -31,7 +31,7 @@ fun PermissionLevel.atLeast(other: PermissionLevel): Boolean = rank() >= other.r
 /**
  * 工具执行上下文：工作区根、当前权限档、应用 Context。
  *
- * workspaceRoot 由调用方（ChatViewModel）按当前工作区传入，而非固定等于默认工作区目录，
+ * workspaceRoot 由调用方（ChatViewModel）按当前工作区传入，不固定等于默认工作区目录。
  * 这样文件工具的相对路径才会跟随工作区变化。
  */
 data class ToolContext(
@@ -189,7 +189,8 @@ interface Tool {
     /**
      * 给定参数，**这一次**调用是否会产生副作用。
      *
-     * 读写一体的工具（mem、goal）覆盖它：`mem recall` 是只读，`mem add` 是写。默认等于 [mutates]。
+     * 读写一体的工具（mem、apply_patch）覆盖它：`mem recall` 是只读，`mem add` 是写；
+     * `apply_patch dry_run` 不写盘。默认等于 [mutates]。
      */
     fun mutatesWith(args: JSONObject): Boolean = mutates
 
@@ -205,8 +206,9 @@ interface Tool {
     /**
      * 是否受文件系统与命令的沙箱约束。
      *
-     * 用户的权限档（只读 / 工作区 / 完全）**只约束写文件与执行命令**；计划、待办、目标、记忆、
+     * 用户的权限档（只读 / 工作区 / 完全）**只约束写文件与执行命令**；计划、待办、目标、
      * 定时任务这类「控制类」工具在只读档照常可用，因此它们必须覆盖为 `false`。
+     * 记忆的写命令会修改记忆库，需要在只读档按写操作拒绝，因此 mem 不覆盖为 `false`。
      *
      * 默认与 [mutates] 一致，避免新增的写工具因漏标而被只读档静默放行；
      * 判定时还会叠加 [mutatesWith]，`apply_patch dry_run` 这类只读用法不会被误拦。

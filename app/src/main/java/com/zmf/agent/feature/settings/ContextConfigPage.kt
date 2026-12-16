@@ -162,12 +162,15 @@ fun ContextConfigPage(
                 enabled = enabled,
                 onChange = { onApply(policy.copy(agentDriven = it)) }
             )
+            // 只留必要提示：不重复开关语义，避免 320dp 窗口与最大基准字号下出现孤字换行
             Text(
-                text = "开启后由模型自行决定压缩时机，下面的配置不再生效",
+                text = "开启后，下方普通压缩参数不再生效",
                 modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 4.dp),
                 fontSize = 11.sp,
                 lineHeight = 15.sp,
-                color = onSurface.copy(alpha = 0.35f)
+                color = onSurface.copy(alpha = 0.35f),
+                maxLines = 1,
+                softWrap = false
             )
 
             // 触发比例：0.1 ~ 0.95，滑杆不绘制刻度点（steps = 0 为连续滑动），
@@ -178,29 +181,9 @@ fun ContextConfigPage(
                 valueText = String.format(Locale.US, "%.2f", policy.triggerRatio) + " × 窗口",
                 value = policy.triggerRatio.coerceIn(0.1f, 0.95f),
                 range = 0.1f..0.95f,
-                hint = triggerHint(policy.triggerRatio, snapshot.window),
+                hint = triggerHint(policy, snapshot.window),
                 enabled = mechanical,
                 onChange = { onApply(policy.copy(triggerRatio = snapRatio(it))) }
-            )
-
-            ContextToggleRow(
-                label = "按条数触发",
-                checked = policy.triggerByCount,
-                enabled = mechanical,
-                onChange = { onApply(policy.copy(triggerByCount = it)) }
-            )
-
-            // 条数阈值：1 ~ 20 的整数
-            ContextSliderRow(
-                label = "条数阈值",
-                valueText = policy.triggerCount.toString() + " 条",
-                value = policy.triggerCount.toFloat().coerceIn(1f, 20f),
-                range = 1f..20f,
-                // 不按条数触发时该项无实际作用，一并置灰
-                enabled = mechanical && policy.triggerByCount,
-                onChange = {
-                    onApply(policy.copy(triggerCount = it.roundToInt().coerceIn(1, 20)))
-                }
             )
 
             // 保留最近原文：2 ~ 20 轮
@@ -415,7 +398,7 @@ fun ContextConfigPage(
 
             Text(
                 text = "摘要由所选模型关闭思考生成；选「跟随当前模型」时能原样重放主请求前缀以命中缓存，" +
-                    "选其它提供商则按该提供商的 Key 与端点发请求、无法复用当前会话的前缀缓存。" +
+                    "选其他提供商则按该提供商的 Key 与端点发请求、无法复用当前会话的前缀缓存。" +
                     "失败时会退回只发最近几轮原文，不影响正常对话。",
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                 fontSize = 11.sp,
@@ -657,12 +640,17 @@ private fun summaryTime(millis: Long): String =
  * 触发比例的说明行：窗口 × 比例 ≈ 多少 token 才触发摘要。
  * 数字全部按当前策略和当前窗口计算（DeepSeek 为 1M 窗口，默认 0.40 → 约 419k），不固定。
  */
-private fun triggerHint(ratio: Float, window: Int): String {
-    val percent = String.format(Locale.US, "%.2f", ratio)
-    if (window <= 0) return "窗口 × " + percent + " 触发摘要"
-    val tokens = (window * ratio).roundToInt()
-    return contextWindowLabel(window) + " 窗口 × " + percent + " ≈ " +
-        contextTokenAmount(tokens) + " tokens 触发摘要"
+private fun triggerHint(policy: ContextPolicy, window: Int): String {
+    val percent = String.format(Locale.US, "%.2f", policy.triggerRatio)
+    if (window <= 0) return "窗口 × " + percent + " 与余量取小触发摘要"
+    val tokens = ContextStore.thresholdTokens(
+        policy = policy,
+        windowTokens = window,
+        providerId = "",
+        modelId = ""
+    )
+    return contextWindowLabel(window) + " 窗口：比例线 " + percent + "，扣除输出预留与余量 " +
+        policy.headroomTokens + "，阈值约 " + contextTokenAmount(tokens) + " tokens"
 }
 
 /** token 数缩写：百万级用 M、万级用 k；一万以下原样显示（跟统计页同一套口径）。 */
@@ -714,7 +702,7 @@ private fun ContextEventsSection(events: List<ContextEvent>) {
 @Composable
 private fun ContextEventRow(event: ContextEvent) {
     val onSurface = MaterialTheme.colorScheme.onSurface
-    // 清除是用户主动动作，使用中性灰而非绿/红表示成败；其余按结果取色
+    // 清除是用户主动动作，使用中性灰而不是绿/红表示成败；其余按结果取色
     val statusColor = when {
         event.kind == ContextEventKind.CLEAR -> onSurface.copy(alpha = 0.35f)
         event.ok -> onSurface.copy(alpha = 0.75f)
@@ -901,4 +889,3 @@ private fun ContextTokenField(
         }
     )
 }
-

@@ -38,7 +38,7 @@ object TerminalEnv {
      * 是否看起来已安装：/bin/bash 与 /etc/os-release 均存在。
      *
      * 仅做存在性粗判：此处判断的是终端能否启动，
-     * 而非校验每个文件的哈希；逐文件校验较慢且容易误报。
+     * 而不是校验每个文件的哈希；逐文件校验较慢且容易误报。
      */
     fun isInstalled(context: Context): Boolean {
         val root = rootfsDir(context)

@@ -12,7 +12,7 @@ import org.junit.Test
  */
 class TtsSegmentsTest {
 
-    /** 标点齐全的长文应切在句末标点之后，而不是把一句话劈开。 */
+    /** 标点齐全的长文应切在句末标点之后，不把一句话劈开。 */
     @Test
     fun longChineseTextIsSplitAtPunctuation() {
         val sentence = "朗读引擎按段落逐句合成，切点必须落在标点之后。"

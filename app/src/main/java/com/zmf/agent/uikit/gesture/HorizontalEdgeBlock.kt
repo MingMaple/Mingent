@@ -25,7 +25,7 @@ import kotlin.math.abs
  * 现象为「缓慢推至边界不会打开抽屉，但快速甩动仍会进入抽屉」。
  * 因此除拦截手指外，还需挂载仅消费横向余量的 nestedScroll 连接（见 HorizontalOverflowEater）。
  *
- * 在 **Main** 阶段消费而非 Initial 的原因：Initial 为父到子派发，在此 consume
+ * 在 **Main** 阶段消费而不是 Initial 的原因：Initial 为父到子派发，在此 consume
  * 会使子节点的拖拽检测认为手势被外层接管而整体取消，表现为「滑到边界后手指仍在屏幕上，
  * 反向滑动却无响应，必须抬手重按」。Main 为子到父派发：子节点的 horizontalScroll
  * 先处理该帧（此时 state 为最新值，反向位移可立即生效），随后此处消费贴边的该帧，
@@ -93,8 +93,9 @@ internal fun Modifier.blockHorizontalAtEdge(state: ScrollState): Modifier = this
  * 两个入口均需拦截：onPostScroll 为手指仍在屏幕上时逐帧派发的余量，
  * onPostFling 为抬手后甩动剩余的速度，后者正是「快速甩动仍会打开抽屉」的成因。
  * 仅消费 x 轴：纵向余量原样返回，消息列表的越界回弹等行为完全不受影响。
+ * 文本输入框的横向滚动守卫也复用本连接（见 InputFieldSwipe.kt）。
  */
-private object HorizontalOverflowEater : NestedScrollConnection {
+internal object HorizontalOverflowEater : NestedScrollConnection {
     override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset =
         if (available.x != 0f) Offset(available.x, 0f) else Offset.Zero
 

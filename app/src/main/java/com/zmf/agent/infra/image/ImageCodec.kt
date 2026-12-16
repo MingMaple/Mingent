@@ -12,7 +12,7 @@ import java.util.Locale
 /**
  * 文件头判定得到的图片信息。
  *
- * [mime] 由文件头而非扩展名得出；[bytes] 为文件字节数。
+ * [mime] 由文件头而不是扩展名得出；[bytes] 为文件字节数。
  */
 data class ImageProbe(
     val mime: String,
@@ -117,7 +117,7 @@ object ImageCodec {
         val info = probe(file) ?: return null
         val pixels = info.width.toLong() * info.height.toLong()
         require(pixels <= MAX_PIXELS) {
-            "图像像素 " + megaPixels(pixels) + " 超过上限 40 MP，必须先在读取前缩小"
+            "图像像素 " + megaPixels(pixels) + " 超过上限 40 MP，请先在读取前缩小"
         }
 
         val target = targetSize(info.width, info.height, maxSide)

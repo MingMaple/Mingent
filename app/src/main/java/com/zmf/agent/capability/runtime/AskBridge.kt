@@ -1,5 +1,9 @@
 package com.zmf.agent.capability.runtime
 
+import com.zmf.agent.core.log.FileLog
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
+
 /** 一个可选项：标签用于展示与回传，说明用于补充该选项的后果或适用范围。 */
 data class AskOption(
     val label: String,
@@ -83,10 +87,6 @@ object AskBridge {
     /** 未决提问的结算原因。 */
     enum class AskSettlement { TIMEOUT, CLOSED, STOPPED }
 
-    /** 当前绑定的界面实现；未绑定时为 null。 */
-    @Volatile
-    var port: Port? = null
-
     private val lock = Any()
 
     /** 已占用的会话：同一会话同时只允许存在一个未决提问。 */
@@ -95,14 +95,81 @@ object AskBridge {
     /** 已占用的令牌：用于识别重复请求并配合会话集合完成清理。 */
     private val pendingTokens = HashSet<String>()
 
+    /** 等待界面绑定的发起方；界面绑定后一次性唤醒。 */
+    private val portWaiters = ArrayList<CompletableDeferred<Port>>()
+
+    /**
+     * 当前绑定的界面实现；未绑定时为 null。
+     *
+     * 绑定或解绑都经同一份锁同步：拿到端口前若恰逢绑定，不能错过唤醒。
+     */
+    @Volatile
+    var port: Port? = null
+        set(value) {
+            field = value
+            if (value == null) return
+            val waiting = synchronized(lock) {
+                val copy = portWaiters.toList()
+                portWaiters.clear()
+                copy
+            }
+            waiting.forEach { it.complete(value) }
+        }
+
+    /**
+     * 等待界面绑定；[timeoutMs] 为 null 表示一直等待（与提问本身「不限时」一致）。
+     *
+     * 后台运行时 Activity 可能在进程存活期间被销毁，组合尚未重建时 [port] 为空。
+     * 此时不能直接返回「无界面」：调用方默认不限时，用户回到应用后界面重新绑定，
+     * 提问仍应出现并等待作答。只有显式给了时限且时限内未等到界面才返回 null。
+     */
+    private suspend fun awaitPort(timeoutMs: Long?): Port? {
+        port?.let { return it }
+        val waiter = CompletableDeferred<Port>()
+        val immediate = synchronized(lock) {
+            val bound = port
+            if (bound == null) portWaiters.add(waiter)
+            bound
+        }
+        if (immediate != null) return immediate
+        return try {
+            if (timeoutMs == null) {
+                waiter.await()
+            } else {
+                withTimeoutOrNull(timeoutMs.coerceAtLeast(1L)) { waiter.await() }
+            }
+        } finally {
+            synchronized(lock) { portWaiters.remove(waiter) }
+        }
+    }
+
     /**
      * 发起一次提问并等待界面作答。
      *
-     * 未绑定端口时返回 null；同一会话已有未决提问时抛出 [IllegalStateException]，
-     * 由调用方折算为明确的业务错误。无论正常返回、超时还是取消，占用状态都会在 finally 中释放。
+     * 未绑定端口时先等待界面绑定；不限时的提问会一直等到界面可用，避免后台调用被立即判成无界面。
+     * 只有显式时限届满仍未绑定，或界面实现返回 null 时，调用方才收到 null。
+     * 同一会话已有未决提问时抛出 [IllegalStateException]，由调用方折算为明确的业务错误。
+     * 无论正常返回、超时还是取消，占用状态都会在 finally 中释放。
      */
     suspend fun ask(request: AskRequest): AskResponse? {
-        val target = port ?: return null
+        val waited = port == null
+        if (waited) {
+            FileLog.log(
+                "ask",
+                "界面尚未绑定，等待界面出现后再显示提问：会话=" + request.sessionId +
+                    "，时限=" + (request.timeoutMs?.let { it.toString() + "ms" } ?: "不限")
+            )
+        }
+        val target = awaitPort(request.timeoutMs)
+        if (target == null) {
+            if (waited) {
+                FileLog.log("ask", "等待界面绑定超时，取消本次提问：会话=" + request.sessionId)
+            }
+            return null
+        }
+        if (waited) {
+            FileLog.log("ask", "界面已绑定，继续显示提问：会话=" + request.sessionId)
+        }
         synchronized(lock) {
             if (request.sessionId in pendingSessions || request.token in pendingTokens) {
                 throw IllegalStateException("当前会话已有未决提问")

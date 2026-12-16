@@ -44,29 +44,24 @@ class JobStartTool : Tool {
     override val description =
         "在后台启动一个长任务并立刻返回任务 id，不阻塞当前回合。" +
             "适用于编译、下载、常驻服务等耗时数分钟以上的任务；数秒内完成的命令改用 terminal。" +
-            "只支持 kind=terminal，单会话最多 10 条同时运行；工作区档可用，可不设时限。"
+            "单会话最多 10 条同时运行；工作区档可用，可不设时限。"
 
     override val parametersJson = """
         {
           "type": "object",
           "properties": {
-            "kind": {"type": "string", "description": "任务类型，目前只支持 terminal，默认 terminal"},
             "command": {"type": "string", "description": "要在后台执行的 shell 命令，例如 make 或 python train.py"},
             "cwd": {"type": "string", "description": "工作目录（guest 绝对路径）；未传时用工作区终端目录（工作区不可映射时为 /root）"},
             "label": {"type": "string", "description": "可选：一句话说明这个任务在做什么，job_list 里会显示；默认取命令前 60 字"},
             "timeout_ms": {"type": "number", "description": "可选：最长运行时间（毫秒），默认 0 表示不设上限，最大 21600000；到点先结算失败再终止进程"}
           },
-          "required": ["kind", "command"]
+          "required": ["command"]
         }
     """.trimIndent()
 
     override val minPermission = PermissionLevel.WORKSPACE
 
     override suspend fun invoke(args: JSONObject, ctx: ToolContext): ToolResult {
-        val kind = args.optString("kind", "").trim().ifEmpty { "terminal" }
-        if (kind != "terminal") {
-            return ToolResult.Error("[E_INVALID] 目前只支持 kind=terminal 的后台任务，收到的是：" + kind)
-        }
         val command = args.optString("command", "").trim()
         if (command.isEmpty()) return ToolResult.Error("[E_INVALID] 缺少 command：请给出要在后台执行的命令")
         // 解析优先级：cwd 参数 > 工作区派生的终端目录（不可映射时为 /root），与 terminal 同链；
@@ -100,7 +95,7 @@ class JobStartTool : Tool {
             )
         }
 
-        val id = JobRegistry.begin(ctx.sessionId, kind, label.ifBlank { command.take(60) })
+        val id = JobRegistry.begin(ctx.sessionId, "terminal", label.ifBlank { command.take(60) })
             ?: return ToolResult.Error(
                 "[E_BUSY] 这个会话的后台任务已经排满（最多 10 条同时运行）。先用 job_list 看现有任务，" +
                     "结束或停掉不需要的再启动；其他会话的任务不受影响。"

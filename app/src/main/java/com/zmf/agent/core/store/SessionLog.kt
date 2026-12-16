@@ -5,6 +5,7 @@ import com.zmf.agent.core.AppPaths
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.model.ChatMessage
 import com.zmf.agent.core.model.ORIGIN_SCHEDULE
+import com.zmf.agent.core.text.TokenEstimate
 import org.json.JSONObject
 import java.io.File
 
@@ -78,7 +79,10 @@ object SessionLog {
         val firstMno: Int,
         val lastMno: Int,
         val hasTrunc: Boolean,
-        val hasUpd: Boolean
+        val hasUpd: Boolean,
+        val tokenOps: List<SessionPaging.TokenOp> = emptyList(),
+        val updMinMno: Int = -1,
+        val updMaxMno: Int = -1
     )
 
     /** 一次追加的完整结果：末长、每帧描述、追加后的消息总数、是否含 `trunc`。 */
@@ -118,7 +122,7 @@ object SessionLog {
      * [chatMessages] 是它们的解码形态（比对与上层使用，两者下标始终一一对应）。
      * [seq] 是已使用的最大事件序号，下一个事件用 `seq + 1`。
      *
-     * 三个成员都是「整体替换」而非就地改写：`sessionFromFields` 会把 [chatMessages] 原样交给
+     * 三个成员都是「整体替换」而不是就地改写：`sessionFromFields` 会把 [chatMessages] 原样交给
      * `ChatSession.messages`，读侧可能在同一把锁外迭代它。每次追加都在副本上折叠后换引用，
      * 已交出去的列表因此永远是一份不再变化的快照（避免并发迭代抛 ConcurrentModificationException）。
      */
@@ -433,6 +437,9 @@ object SessionLog {
             var lastMno = -1
             var hasTrunc = false
             var hasUpd = false
+            var updMin = -1
+            var updMax = -1
+            val tokenOps = ArrayList<SessionPaging.TokenOp>()
             for (i in from until offset) {
                 val event = events[i]
                 when (event.optString("t", "")) {
@@ -444,17 +451,43 @@ object SessionLog {
                         if (firstMno < 0) firstMno = mno
                         lastMno = mno
                         val message = event.optJSONObject("m")
+                        val decoded = message?.let { SessionStore.messageFromJson(it) }
+                        tokenOps.add(
+                            SessionPaging.TokenOp.Add(
+                                tokens = decoded?.let { TokenEstimate.message(it) } ?: 0,
+                                role = TokenEstimate.roleCode(decoded?.role ?: (message?.optString("role", "") ?: ""))
+                            )
+                        )
                         if (message != null && message.optString("role", "") == "user") {
                             val programmatic = message.optBoolean("programmatic", false)
                             if (!programmatic || message.optString("origin", "") == ORIGIN_SCHEDULE) users++
                         }
                     }
 
-                    TYPE_MSG_UPD -> hasUpd = true
+                    TYPE_MSG_UPD -> {
+                        hasUpd = true
+                        val mno = event.optInt("mno", -1)
+                        if (mno >= 0) {
+                            if (updMin < 0 || mno < updMin) updMin = mno
+                            if (mno > updMax) updMax = mno
+                            val decoded = event.optJSONObject("m")?.let { SessionStore.messageFromJson(it) }
+                            if (decoded != null) {
+                                tokenOps.add(
+                                    SessionPaging.TokenOp.Update(
+                                        mno = mno,
+                                        tokens = TokenEstimate.message(decoded),
+                                        role = TokenEstimate.roleCode(decoded.role)
+                                    )
+                                )
+                            }
+                        }
+                    }
                     TYPE_TRUNC -> {
                         hasTrunc = true
                         hasAnyTrunc = true
-                        count = event.optInt("keep", count)
+                        val keep = event.optInt("keep", count)
+                        count = keep
+                        tokenOps.add(SessionPaging.TokenOp.Truncate(keep))
                     }
                 }
             }
@@ -470,7 +503,10 @@ object SessionLog {
                     firstMno = firstMno,
                     lastMno = lastMno,
                     hasTrunc = hasTrunc,
-                    hasUpd = hasUpd
+                    hasUpd = hasUpd,
+                    tokenOps = tokenOps,
+                    updMinMno = updMin,
+                    updMaxMno = updMax
                 )
             )
         }

@@ -74,32 +74,8 @@ data class ContextBands(
         /** 强制线：闸门自行压缩。 */
         const val DEFAULT_HARD_RATIO = 0.65f
 
-        /**
-         * 助手可发起压缩的次数上限：达到该次数后关闭助手入口与提示，只保留强制线。
-         *
-         * 为什么要关：助手在高压水位下反复「压一点、再压一点」，每压一次都要一次摘要请求，
-         * 收益却越来越低；到顶后只留闸门这一条路径，逼助手把当前工作收尾。
-         */
-        const val MAX_ASSISTANT_COMPACTIONS = 4
-
-        /**
-         * 压缩总次数上限：达到该次数后不再压缩，转清空流程。
-         *
-         * 为什么不是无限压：摘要本身也占上下文，压到后来「摘要 + 保留尾部」已经贴住窗口，
-         * 再压也压不动，此时唯一有效动作是清空。
-         */
-        const val MAX_COMPACTIONS = 6
-
         /** 默认三条线。 */
         val DEFAULT = ContextBands()
-
-        /** 助手还能不能主动调用压缩（计数未达 [MAX_ASSISTANT_COMPACTIONS]）。 */
-        fun assistantEntryOpen(compactionCount: Int): Boolean =
-            compactionCount < MAX_ASSISTANT_COMPACTIONS
-
-        /** 还能不能压缩（计数未达 [MAX_COMPACTIONS]）；到顶后任何路径都不再压。 */
-        fun compactionAllowed(compactionCount: Int): Boolean =
-            compactionCount < MAX_COMPACTIONS
     }
 }
 
@@ -112,72 +88,57 @@ data class ContextBands(
 data class GatePlan(
     /** 本次请求尾部要注入的提示正文；null = 不注入。 */
     val notice: String?,
-    /** 是否当场压缩（强制线，且未到上限、本回合还没压过）。 */
+    /** 是否当场压缩（强制线，且本回合还没压过）。 */
     val compact: Boolean,
     /** 要写入会话 `notifiedTier` 的值；与现值相同则不写。 */
-    val notifiedTier: String,
-    /** 已到压缩总上限：本次只提示、不再压缩；清空与否由用户发 `/clear` 决定（文案由执行方给）。 */
-    val atLimit: Boolean
+    val notifiedTier: String
 )
 
 /**
- * 三线闸门的判定：把「档位 + 压缩计数 + 已提示档位」映射成 [GatePlan]。
+ * 三线闸门的判定：把「档位 + 已提示档位」映射成 [GatePlan]。
  *
- * 三条硬规则：
+ * 两条硬规则：
  * 1. **同档只提示一次**：`notifiedTier` 记录已提示过的档位，压缩成功后由调用方清空；
- * 2. **到上限不静默**：计数达 [ContextBands.MAX_COMPACTIONS] 后不再压缩，强制线上返回 `atLimit`，
- *    由执行方（`ContextState`）给出「请用户发 /clear」的收尾提示——本类不持有文案；
- * 3. **计数只随成功压缩增加**：本函数只读 [compactionCount]，绝不按档位推算或清零，
- *    因此换模型导致窗口变小、档位跳变时计数不变。
+ * 2. **次数只记流水，不设上限**：与 `dsh-handover 1.4.0` 对齐，压缩计数不再参与入口与到线判定，
+ *    压力线到强制线即压缩，不因历史次数关闭。
  *
  * @param canCompact 本次是否具备压缩条件（分界确实前移）；为 false 时不压缩、也不提示整理
  * @param agentDriven 是否处于「由模型自主压缩」：为 true 时强制线也不自行压缩，
- *   改为提示助手自己压（文案见 [tierText]）；已达上限的判定与文案不变
+ *   改为提示助手自己压（文案见 [tierText]）
  */
 fun ContextBands.plan(
     tier: ContextTier,
-    compactionCount: Int,
     notifiedTier: String,
     canCompact: Boolean = true,
     agentDriven: Boolean = false
 ): GatePlan {
     if (tier == ContextTier.NONE) {
-        return GatePlan(notice = null, compact = false, notifiedTier = notifiedTier, atLimit = false)
-    }
-    val atLimit = tier == ContextTier.HARD && !ContextBands.compactionAllowed(compactionCount)
-    // 已到总上限：除了「强制线到了」这一条要说明，低档一律不出声——此时劝助手压缩是假话，
-    // 而每步重复一条「已停止压缩」只会刷屏。
-    if (!ContextBands.compactionAllowed(compactionCount) && tier != ContextTier.HARD) {
-        return GatePlan(notice = null, compact = false, notifiedTier = notifiedTier, atLimit = false)
-    }
-    if (atLimit) {
-        // 到上限：不再压缩，交回执行方去提示。
-        // **文案不在这里给**：「到了上限该说什么」由闸门执行方（ContextState）决定——
-        // 它还要负责去重与落 `notifiedTier`，本类只知道判定。
-        return GatePlan(notice = null, compact = false, notifiedTier = TIER_HARD, atLimit = true)
+        return GatePlan(notice = null, compact = false, notifiedTier = notifiedTier)
     }
     if (tier == ContextTier.HARD) {
         if (agentDriven) {
-            // 自动式：闸门不动手，改成提示助手「自己压」——文案不能说「闸门会立即压缩」，
-            // 否则模型会等一个不会发生的动作。同档仍然只提示一次（notifiedTier 照旧去重）。
+            if (!canCompact) {
+                return GatePlan(notice = null, compact = false, notifiedTier = notifiedTier)
+            }
+            // 与 dsh-handover 1.4.0 一致：自动式下强制线仍由插件机制压缩，
+            // 压缩前注入含实际用量的提示。同档提示只出现一次。
             val notice = if (notifiedTier == TIER_HARD) null else tierText(tier, agentDriven = true)
-            return GatePlan(notice = notice, compact = false, notifiedTier = TIER_HARD, atLimit = false)
+            return GatePlan(notice = notice, compact = true, notifiedTier = TIER_HARD)
         }
         // 强制线：闸门自己压，不等助手；提示与压缩不同时出现（压完水位就下来了）。
         // 压缩成功后 notifiedTier 由调用方清空，再抬头时仍会重新提示。
         return GatePlan(
             notice = null,
             compact = canCompact,
-            notifiedTier = if (canCompact) "" else notifiedTier,
-            atLimit = false
+            notifiedTier = if (canCompact) "" else notifiedTier
         )
     }
     if (!canCompact) {
-        return GatePlan(notice = null, compact = false, notifiedTier = notifiedTier, atLimit = false)
+        return GatePlan(notice = null, compact = false, notifiedTier = notifiedTier)
     }
     val key = tierKey(tier)
     val notice = if (notifiedTier == key) null else tierText(tier, agentDriven)
-    return GatePlan(notice = notice, compact = false, notifiedTier = key, atLimit = false)
+    return GatePlan(notice = notice, compact = false, notifiedTier = key)
 }
 
 /** 会话字段 `notifiedTier` 的取值：档位名小写。 */
@@ -210,8 +171,7 @@ fun tierText(tier: ContextTier, agentDriven: Boolean = false): String? = when (t
             "胶囊里写清目标与下一步，压缩后接着做，不要从头复述。"
     ContextTier.HARD ->
         if (agentDriven) {
-            "上下文水位已过强制线，本次不会自动压缩。请立刻调用 context_compact 压缩：" +
-                "胶囊里写清目标、已完成与下一步，压缩后以胶囊为交接件继续。"
+            "上下文水位已过强制线，将立即执行压缩。压缩后以胶囊为交接件继续。"
         } else {
             "上下文水位已过强制线，闸门会立即压缩。压缩后以胶囊为交接件继续。"
         }
@@ -228,6 +188,9 @@ fun tierText(tier: ContextTier, agentDriven: Boolean = false): String? = when (t
  * （构造点分散在聊天页、定时任务与子智能体，且都在本阶段的写域之外）。
  */
 interface ContextGate {
+
+    /** 是否由子智能体自身上下文闸门实现；主会话闸门为 false。 */
+    val forSubAgent: Boolean get() = false
 
     /**
      * 本次请求尾部要不要注入提示。
@@ -250,7 +213,22 @@ interface ContextGate {
      * 不做参数校验（capsule 非空、长度、mode 合法由工具层做）：这里只判「能不能压」——
      * 计数到顶、已有压缩在跑、压缩开关关闭。
      */
-    suspend fun compactByAssistant(sessionId: String, mode: String, capsule: String): CompactOutcome
+    suspend fun compactByAssistant(
+        sessionId: String,
+        mode: String,
+        capsule: String,
+        keepTurns: Int = 0
+    ): CompactOutcome
+
+    /**
+     * 本次请求要追加的上下文消息（用户角色）：压缩后的胶囊、原文窗口等。
+     *
+     * 取出即清，下一步不再重发；默认实现返回空列表，便于不关心注入的调用方保持兼容。
+     */
+    fun injectionsForRequest(sessionId: String): List<String> = emptyList()
+
+    /** 当前水位是否触发工具结果修剪；普通线按 DSH 阈值，自动式按强制线。 */
+    fun shouldPruneToolResults(sessionId: String): Boolean = false
 }
 
 /**

@@ -140,7 +140,7 @@ class ScreenshotTool : Tool {
         } catch (e: Exception) {
             return ToolResult.Error(
                 "[E_CAPTURE_FAILED] 截屏失败：" + (e.message ?: e.javaClass.simpleName) +
-                    "；稍后重试，若持续失败则重启应用后再试"
+                    "；请重新截屏，若持续失败则重启应用后再试"
             )
         }
         val success = when (result) {

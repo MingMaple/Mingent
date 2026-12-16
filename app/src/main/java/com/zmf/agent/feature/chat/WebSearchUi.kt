@@ -2,7 +2,6 @@ package com.zmf.agent.feature.chat
 
 import android.content.Context
 import androidx.compose.foundation.background
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -12,7 +11,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -33,11 +31,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -185,130 +181,6 @@ internal fun WebSearchBar(
                 ) {
                     menuOpen = false
                     onPickEngine(item)
-                }
-            }
-        }
-    }
-}
-
-/**
- * 「搜索或输入网址」弹窗：从任意网页的「更多」菜单唤起，不常驻顶栏，保持标签条宽度。
- * 引擎可在这里临时切换（同时写入偏好），提交后打开新标签。
- */
-@Composable
-internal fun WebSearchDialog(onDismiss: () -> Unit, onSubmitted: () -> Unit) {
-    val context = LocalContext.current
-    var engine by remember { mutableStateOf(WebBrowserPrefs.searchEngine(context)) }
-    var query by remember { mutableStateOf("") }
-    val focusRequester = remember { FocusRequester() }
-    val onSurface = MaterialTheme.colorScheme.onSurface
-    val engines = WebSearchEngines.all(context)
-    LaunchedEffect(Unit) { focusRequester.requestFocus() }
-
-    fun submit() {
-        val text = query.trim()
-        if (text.isEmpty()) return
-        WebBrowserPrefs.setSearchEngine(context, engine.id)
-        if (openWebInput(context, text, engine)) onSubmitted()
-    }
-
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        Surface(
-            modifier = Modifier.fillMaxWidth(0.88f),
-            shape = RoundedCornerShape(20.dp),
-            color = MaterialTheme.colorScheme.surface,
-            shadowElevation = 8.dp
-        ) {
-            Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
-                Text(
-                    text = "搜索或输入网址",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = onSurface
-                )
-                Spacer(Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    engines.forEach { item ->
-                        val selected = item.id == engine.id
-                        val shape = RoundedCornerShape(10.dp)
-                        Text(
-                            text = item.name,
-                            modifier = Modifier
-                                .padding(end = 6.dp)
-                                .background(
-                                    if (selected) UiColors.accentFg.copy(alpha = 0.14f) else Color.Transparent,
-                                    shape
-                                )
-                                .saltRowClickable(shape) {
-                                    engine = item
-                                    WebBrowserPrefs.setSearchEngine(context, item.id)
-                                }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            fontSize = 12.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (selected) UiColors.accentFg else UiColors.subText,
-                            maxLines = 1
-                        )
-                    }
-                }
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 44.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(onSurface.copy(alpha = 0.06f))
-                        .padding(start = 12.dp, end = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    BasicTextField(
-                        value = query,
-                        onValueChange = { query = it },
-                        modifier = Modifier
-                            .weight(1f)
-                            .focusRequester(focusRequester),
-                        singleLine = true,
-                        textStyle = TextStyle(fontSize = 15.sp, color = onSurface),
-                        cursorBrush = SolidColor(UiColors.accentFg),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = { submit() }),
-                        decorationBox = { inner ->
-                            Box {
-                                if (query.isEmpty()) {
-                                    Text(
-                                        text = "搜索或输入网址",
-                                        fontSize = 15.sp,
-                                        color = onSurface.copy(alpha = 0.35f)
-                                    )
-                                }
-                                inner()
-                            }
-                        }
-                    )
-                    Text(
-                        text = "✕",
-                        modifier = Modifier
-                            .saltRowClickable(RoundedCornerShape(8.dp)) { onDismiss() }
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                        fontSize = 15.sp,
-                        color = onSurface.copy(alpha = 0.5f)
-                    )
-                    Text(
-                        text = "✓",
-                        modifier = Modifier
-                            .saltRowClickable(RoundedCornerShape(8.dp)) { submit() }
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                        fontSize = 18.sp,
-                        color = UiColors.accentFg
-                    )
                 }
             }
         }

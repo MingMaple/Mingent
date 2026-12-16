@@ -16,10 +16,11 @@ import org.junit.Test
  */
 class ContextCompactToolTest {
 
-    private fun args(capsule: String?, mode: String? = null): JSONObject {
+    private fun args(capsule: String?, mode: String? = null, keepTurns: Int? = null): JSONObject {
         val obj = JSONObject()
         if (capsule != null) obj.put("capsule", capsule)
         if (mode != null) obj.put("mode", mode)
+        if (keepTurns != null) obj.put("keepTurns", keepTurns)
         return obj
     }
 
@@ -53,11 +54,29 @@ class ContextCompactToolTest {
         assertNull(ContextCompactTool.validationError(args(exact)))
     }
 
+    /** 子智能体的普通压缩不写胶囊：调用方显式关闭 capsule 必填时，空胶囊可以通过校验。 */
+    @Test
+    fun `subagent compaction does not require capsule`() {
+        assertNull(ContextCompactTool.validationError(args(null), requireCapsule = false))
+        assertNull(ContextCompactTool.validationError(args("   "), requireCapsule = false))
+        assertNotNull(ContextCompactTool.validationError(args(null), requireCapsule = true))
+    }
+
     @Test
     fun `unknown mode is rejected`() {
         val error = ContextCompactTool.validationError(args("正文", mode = "turbo"))
         assertNotNull(error)
         assertTrue(error!!.contains("turbo"))
+    }
+
+    @Test
+    fun `keepTurns accepts non negative integer and rejects negative`() {
+        assertNull(ContextCompactTool.validationError(args("正文", keepTurns = 0)))
+        assertNull(ContextCompactTool.validationError(args("正文", keepTurns = 3)))
+        val error = ContextCompactTool.validationError(args("正文", keepTurns = -1))
+        assertNotNull(error)
+        assertTrue(error!!.contains("keepTurns"))
+        assertTrue(ContextCompactTool().parametersJson.contains("\"keepTurns\""))
     }
 
     @Test

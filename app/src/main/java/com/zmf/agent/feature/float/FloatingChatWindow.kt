@@ -80,7 +80,7 @@ private const val MAX_SHOWN = 80
 /**
  * 小窗折叠：正文完整高度超过可视高度的该比例时才折叠。
  *
- * 使用比例而非固定 dp：小窗宽高由用户自由拖动，同一段内容在较高的窗口中应完整显示，
+ * 使用比例而不是固定 dp：小窗宽高由用户自由拖动，同一段内容在较高的窗口中应完整显示，
  * 在较矮的窗口中才折叠。主页按屏幕 45% 折叠，此处放宽至 62%：小窗高度较小，
  * 过早折叠会仅显示标题，导致需要查看两次。
  */
@@ -177,7 +177,7 @@ fun FloatingChatWindow(
     // 小窗不在 Activity 中，不使用 rememberLazyListState（其依赖 rememberSaveable，需要 SavedStateRegistryOwner）
     val listState = remember { LazyListState() }
     // 消息区当前尺寸（px）：拖动底边改变窗口高度或拖动右边改变宽度时均会变化，用于触发一次「贴底」。
-    // 保存 IntSize 而非单个高度：窗口拉宽会导致长文本重新换行，最后一条的位置也会变化，
+    // 保存 IntSize 而不是单个高度：窗口拉宽会导致长文本重新换行，最后一条的位置也会变化，
     // 两个维度都参与才能实现「窗口尺寸变化后重新贴底」。
     var messageAreaSize by remember { mutableStateOf(IntSize.Zero) }
 
@@ -228,7 +228,7 @@ fun FloatingChatWindow(
                 .fillMaxSize()
                 .shadow(elevation = 8.dp, shape = RoundedCornerShape(WINDOW_CORNER), clip = false),
             shape = RoundedCornerShape(WINDOW_CORNER),
-            // 画布使用页面底色而非 surface：surface 与 AI 气泡色相同，会导致气泡与背景混为一体。
+            // 画布使用页面底色而不是 surface：surface 与 AI 气泡色相同，会导致气泡与背景混为一体。
             // 改用页面底色后，小窗的三层（底、AI 气泡、用户气泡）与主页对话页层次一致。
             color = MaterialTheme.colorScheme.background
         ) {
@@ -386,7 +386,7 @@ private fun TopBar(
 /**
  * 会话切换面板：铺满消息区，列出未归档会话（按最近更新排序，无图标）。
  *
- * 使用页面底色而非浮层灰色：小窗尺寸较小，叠加半透明层会导致标题难以辨认；
+ * 使用页面底色而不是浮层灰色：小窗尺寸较小，叠加半透明层会导致标题难以辨认；
  * 当前会话以强调色标记，点击其他行即切换并自动收起。
  */
 @Composable

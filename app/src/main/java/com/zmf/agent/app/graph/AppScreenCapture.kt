@@ -88,7 +88,7 @@ class AppScreenCapture(context: Context) : ScreenCapture {
         }
         bitmap.recycle()
         val drawn = drawFallback(decor, width, height)
-            ?: return captureFailed("本应用窗口截取失败：PixelCopy 与视图绘制均未成功，必须稍后重试；若持续失败，应重启本应用。")
+            ?: return captureFailed("本应用窗口截取失败：PixelCopy 与视图绘制均未成功；请重试截屏，若持续失败则重启本应用。")
         return CaptureResult.Success(drawn, activity.packageName, System.currentTimeMillis())
     }
 

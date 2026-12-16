@@ -69,7 +69,8 @@ object DownloadHub {
         subDir: String,
         scope: String = SCOPE_BROWSER,
         connections: Int = DownloadEngine.DEFAULT_CONNECTIONS,
-        userAgent: String? = null
+        userAgent: String? = null,
+        sessionId: String = ""
     ): DownloadRecord? {
         val app = context.applicationContext
         if (!isHttpUrl(url)) return null
@@ -84,7 +85,8 @@ object DownloadHub {
             subDir = subDir,
             mimeType = mime?.takeIf { it.isNotBlank() } ?: guessMimeOf(cleanName),
             scope = scope,
-            connections = connections.coerceIn(1, DownloadEngine.MAX_CONNECTIONS)
+            connections = connections.coerceIn(1, DownloadEngine.MAX_CONNECTIONS),
+            sessionId = sessionId
         )
         DownloadStore.insert(app, entry)
         val job = Job(entry.id, Dest.Public(subDir), partFile(app, entry.id), metaFile(app, entry.id), entry.connections, userAgent)
@@ -105,7 +107,8 @@ object DownloadHub {
         target: File,
         connections: Int = DownloadEngine.DEFAULT_CONNECTIONS,
         scope: String = SCOPE_ASSISTANT,
-        mime: String? = null
+        mime: String? = null,
+        sessionId: String = ""
     ): DownloadRecord? {
         val app = context.applicationContext
         if (!isHttpUrl(url)) return null
@@ -119,7 +122,8 @@ object DownloadHub {
             mimeType = mime?.takeIf { it.isNotBlank() } ?: guessMimeOf(target.name),
             scope = scope,
             connections = connections.coerceIn(1, DownloadEngine.MAX_CONNECTIONS),
-            targetPath = target.absolutePath
+            targetPath = target.absolutePath,
+            sessionId = sessionId
         )
         DownloadStore.insert(app, entry)
         val job = Job(entry.id, Dest.FilePath(target), partFile(app, entry.id), metaFile(app, entry.id), entry.connections, null)
@@ -243,7 +247,7 @@ object DownloadHub {
         removeRecord(app, records)
     }
 
-    /** 清空全部记录：运行中的任务取消，已下载的文件保留。 */
+    /** 清空传入的记录：运行中的任务取消，已下载的文件保留；未传入的记录（例如其他来源或其他作用域）不动。 */
     fun clearRecords(context: Context, records: List<DownloadRecord>) {
         if (records.isEmpty()) return
         val app = context.applicationContext
@@ -254,7 +258,7 @@ object DownloadHub {
             jobs.remove(record.id)
         }
         records.filterNot { it.managed }.forEach { removeLegacyTask(app, it.id) }
-        DownloadStore.clearAll(app)
+        DownloadStore.removeRecord(app, records.map { it.id })
     }
 
     /** 退出清数据用：取消全部运行中任务并清空记录（已下载文件保留）。 */
@@ -384,22 +388,11 @@ object DownloadHub {
                 throw e
             }
         }
-        val candidates = listOfNotNull(
-            File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), subDir),
-            app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)?.let { if (subDir.isEmpty()) it else File(it, subDir) }
-        )
-        var lastError: Exception? = null
-        for (dir in candidates) {
-            try {
-                if (!dir.exists() && !dir.mkdirs()) continue
-                val target = File(dir, uniqueNameAgainst(dir.list()?.toSet().orEmpty(), record.name))
-                part.copyTo(target, overwrite = false)
-                return Uri.fromFile(target).toString() to mime
-            } catch (e: Exception) {
-                lastError = e
-            }
-        }
-        throw IOException("无法保存到下载目录", lastError)
+        val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), subDir)
+        if (!dir.exists() && !dir.mkdirs()) throw IOException("无法创建公共下载目录")
+        val target = File(dir, uniqueNameAgainst(dir.list()?.toSet().orEmpty(), record.name))
+        part.copyTo(target, overwrite = false)
+        return Uri.fromFile(target).toString() to mime
     }
 
     private fun existingNames(app: Context, subDir: String): Set<String> {
@@ -421,8 +414,7 @@ object DownloadHub {
             }.getOrDefault(emptySet())
         }
         val publicDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), subDir)
-        val dirs = listOfNotNull(publicDir, app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS))
-        return dirs.flatMap { it.list()?.toList().orEmpty() }.toSet()
+        return publicDir.list()?.toSet().orEmpty()
     }
 }
 

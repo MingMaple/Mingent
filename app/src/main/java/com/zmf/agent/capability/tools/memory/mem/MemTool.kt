@@ -20,8 +20,8 @@ import org.json.JSONObject
  * 本地能明确判定的（缺 text、kind 与命令不匹配、ns 传给 status）先拦截，省下一次往返；
  * 真正涉及数据/格式的（id 不存在、来源已巩固）一律让内核退出码 2 报，再原文转给模型。
  *
- * 权限档 READ_ONLY：库是 App 自己铺在工作区里的运行时资产（mingmem 包 + _Data/），
- * 不触碰任何用户文件；只读档下模型仍应能回忆并写入自身的长期记忆，不应因「写文件」而被拦截。
+ * 权限档：最低只读档，读写由 command 区分。只读档只放行读命令；写命令声明为副作用，
+ * 由只读档拒绝并在执行前触发落盘检查点。
  */
 class MemTool : Tool {
 
@@ -87,11 +87,14 @@ class MemTool : Tool {
     /**
      * 读写一体：recall / search / status / export / doctor 只读，其余都会写记忆库。
      *
-     * 只读档下只放行读的那几个：只读就是只读，不分 App 内部还是外部，
-     * 所以记忆库写入也算越权。
+     * 与 [mutates] 配合：写命令返回 true 时，框架在执行前落盘检查点，
+     * 只读档按文件/命令闸拒绝；读命令不触发检查点，也只读档放行。
      */
     override fun mutatesWith(args: JSONObject): Boolean =
         args.optString("command", "").trim().lowercase() in WRITE_COMMANDS
+
+    /** 声明可能有副作用：具体哪次调用由 [mutatesWith] 判定。 */
+    override val mutates = true
 
     override suspend fun invoke(args: JSONObject, ctx: ToolContext): ToolResult {
         val command = str(args, "command")

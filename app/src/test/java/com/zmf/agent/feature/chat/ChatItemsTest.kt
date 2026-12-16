@@ -84,7 +84,7 @@ class ChatItemsTest {
      *
      * 回归背景：这条消息在会话里作为图片载体存在（OpenAI 兼容端点的 tool 消息只能放文本），
      * 界面却按 role=user 画成了用户气泡——用户看到「工具结果变成了一条用户消息」。
-     * 图片属于该工具的输出（工具卡内的附件行），这条消息必须零呈现，且不得把一回合拆成两段。
+     * 图片属于该工具的输出（工具卡内的附件行），这条消息必须零呈现，且不得把一回合拆分为两段。
      */
     @Test
     fun toolImageCarrierDrawsNothingAndKeepsOneRound() {
@@ -173,5 +173,14 @@ class ChatItemsTest {
         // 非代发消息即使正文撞上抬头也不算：真实用户输入永远要画成气泡
         assertTrue(!isToolImageCarrier(ordinary))
         assertTrue(!isToolImageCarrier(assistant))
+    }
+
+    /** 会话切换的加载态与真空白会话态必须区分：加载中显示 DSH 同款「载入历史…」。 */
+    @Test
+    fun emptyHintDistinguishesLoadingFromBlankSession() {
+        assertEquals("载入历史…", chatEmptyHint(loading = true, startupReady = true))
+        assertEquals("载入历史…", chatEmptyHint(loading = true, startupReady = false))
+        assertEquals("输入消息开始对话", chatEmptyHint(loading = false, startupReady = true))
+        assertEquals(null, chatEmptyHint(loading = false, startupReady = false))
     }
 }

@@ -16,6 +16,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.zmf.agent.capability.subagent.SubAgentNotices
 import com.zmf.agent.capability.subagent.SubAgentRegistry
 import com.zmf.agent.capability.subagent.SubAgentRunner
+import com.zmf.agent.core.store.SubAgentContentLoader
 import com.zmf.agent.infra.backup.BackupArchive
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -201,14 +202,20 @@ internal fun ChatAppEffects(
         if (id.isEmpty()) return@LaunchedEffect
         if (BrowserState.tabsFor(id).isNotEmpty()) return@LaunchedEffect
         val saved = WebTabStore.load(context, id) ?: return@LaunchedEffect
-        val urls = saved.urls.filter { BrowserHolder.isHttpUrl(it) }
-        if (urls.isEmpty()) {
+        val savedTabs = saved.tabs.filter { it.manage || BrowserHolder.isHttpUrl(it.url) }
+        if (savedTabs.isEmpty()) {
             WebTabStore.remove(context, id)
             return@LaunchedEffect
         }
         // 恢复发生在进入会话的首帧：先注入应用 Context，WebView 才能在后台创建
         BrowserHolder.ensureContext(context)
-        urls.forEach { BrowserHolder.openRestored(id, it) }
+        savedTabs.forEach { tab ->
+            if (tab.manage) {
+                BrowserHolder.openManageInSession(context, id)
+            } else {
+                BrowserHolder.openRestored(id, tab.url, incognito = tab.incognito)
+            }
+        }
         val tabs = BrowserState.tabsFor(id)
         if (tabs.isEmpty()) return@LaunchedEffect
         tabs.getOrNull(saved.active.coerceIn(0, tabs.lastIndex))?.let { BrowserState.activateFor(id, it.id) }
@@ -217,6 +224,7 @@ internal fun ChatAppEffects(
     // ── 界面格局持久化（D3，用户 2026-11-16）──
     // 结构随改随存、比对旧值：停在哪一页（限 PLAN / PREVIEW / BROWSER）、选中哪份计划、
     // 预览停在哪条标签、浏览页开着哪些地址。滚动位置与窗口几何一律不存（不追像素级恢复）。
+    // 冷启动不读取这里的页面记录：启动只落会话主页，网页与文件标签由各自的标签存储恢复。
     // 以下四个读取都在组合里完成：它们的任何变化都会重启这条 effect，也就是「值变了才写」。
     val layoutSessionId = viewModel.currentSessionId
     val layoutPage = page
@@ -258,51 +266,6 @@ internal fun ChatAppEffects(
         }
     }
 
-    // 启动后首次进入某条会话时，恢复它上次留下的格局；失效（计划已删光、标签已清空、
-    // 地址一个都打不开）就当作没有记录，留在主页并顺带清掉键。
-    // 本进程里进过的会话不再读盘：内存里那份页面表才是最新的。
-    var layoutRestored by remember { mutableStateOf(setOf<String>()) }
-    LaunchedEffect(viewModel.startupReady, viewModel.currentSessionId) {
-        if (!viewModel.startupReady) return@LaunchedEffect
-        val id = viewModel.currentSessionId
-        if (id.isEmpty() || id in layoutRestored) return@LaunchedEffect
-        layoutRestored = layoutRestored + id
-        val saved = UiStateStore.load(context, id) ?: return@LaunchedEffect
-        var restored = saved.page?.let { runCatching { AppPage.valueOf(it) }.getOrNull() }
-        when (restored) {
-            AppPage.PLAN -> {
-                // 计划已全部删除：计划页没有可看的内容
-                if (viewModel.plans.isEmpty()) {
-                    restored = null
-                } else if (saved.planId != null && viewModel.plans.any { it.id == saved.planId }) {
-                    viewModel.selectPlan(saved.planId)
-                }
-            }
-            AppPage.PREVIEW -> {
-                // 标签清单已读回（上文的 switchTo 先执行）：回到上次打开的标签
-                if (PreviewTabs.count == 0) {
-                    restored = null
-                } else if (saved.previewPath != null) {
-                    PreviewTabs.activate(saved.previewPath)
-                }
-            }
-            AppPage.BROWSER -> {
-                // WebView 实例不落盘：标签恢复表为空时按旧格局记录里的地址重开；
-                // 一条都开不出来就当作没有记录
-                if (BrowserState.tabsFor(id).isEmpty()) {
-                    saved.browserUrls.forEach { url ->
-                        if (BrowserHolder.isHttpUrl(url)) {
-                            BrowserHolder.openRestored(id, url, activate = true)
-                        }
-                    }
-                }
-                if (BrowserState.tabsFor(id).isEmpty()) restored = null
-            }
-            else -> {}
-        }
-        ui.setPage(id, restored)
-    }
-
     // 会话从列表里消失（归档页删除 / session_delete 工具）：内存里它名下的运行态一并丢弃，
     // 避免 id 悬留或复用后读到别人的页面、计划与标签。磁盘上的格局键由各删除点自行清理。
     var knownSessionIds by remember { mutableStateOf<Set<String>?>(null) }
@@ -333,6 +296,7 @@ internal fun ChatAppEffects(
                 // 但系统仍可能在后台回收进程，因此需在此时写入会话。
                 Lifecycle.Event.ON_STOP -> {
                     viewModel.persistForBackground("on-stop")
+                    SubAgentContentLoader.release("后台回收")
                     // 网页登录态随进程一起结束：退到后台时把 cookie 刷盘，再次进入仍登录
                     BrowserHolder.flushCookies()
                     // 标签恢复表同步刷盘：退出前若还来不及写，下次启动就少了标签
@@ -478,7 +442,18 @@ internal fun ChatBackHandlers(
             page = target
         }
     }
-    BackHandler(enabled = page == AppPage.SUBAGENT) { page = null }
+    BackHandler(enabled = page == AppPage.SUBAGENT) {
+        if (ui.subAgentReturnToInsight.value) {
+            ui.subAgentReturnToInsight.value = false
+            page = AppPage.CONTEXT_HUB
+        } else {
+            page = null
+        }
+    }
+    // 注册在子智能体页返回之后：轨迹打开时返回键先关闭轨迹，再回子智能体页。
+    BackHandler(enabled = page == AppPage.SUBAGENT && ui.subAgentTraceOpen.value) {
+        ui.subAgentTraceOpen.value = false
+    }
     // 结构：设置首页 → 通用设置 / 模型 / 长期记忆 / 上下文洞察 / 上下文配置 / 包管理 / 数据，
     // 通用设置 → 权限、定时任务；数据 → 日志、归档。
     // 每一级仅退回其上一级，不可跳级。
@@ -506,6 +481,7 @@ internal fun ChatBackHandlers(
     }
     // 洞察页的返回需回到进入时的层级：自主页输入框进入则退回主页，自设置进入则退回设置
     BackHandler(enabled = page == AppPage.CONTEXT_HUB) {
+        ui.insightSubAgentId.value = null
         page = if (contextHubFromHome) null else AppPage.SETTINGS
     }
     BackHandler(enabled = page == AppPage.CONTEXT_CONFIG) { page = AppPage.SETTINGS }

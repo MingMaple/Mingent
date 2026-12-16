@@ -221,4 +221,42 @@ class RequestAssemblyTest {
         assertEquals(snapshot("X"), built.last().content)
         assertEquals(1, built.count { it.role == "system" })
     }
+
+    /**
+     * 摘要前缀与主请求从 system 到待压区间末尾必须逐字节一致：
+     * 朗读口径展开（ttsNotice）与运行时快照都走同一套装配规则，不能各拼一份。
+     */
+    @Test
+    fun `summary prefix expands tts notice and snapshot like the main request`() {
+        val range = listOf(
+            user("开始朗读", snapshot = snapshot("本轮"), ttsNotice = "当前写作口径：朗读友好。"),
+            assistant("好")
+        )
+        val prefix = RequestAssembly.buildSummaryPrefix(
+            system = system,
+            instructions = instructions,
+            previousSummary = "旧摘要",
+            rangeView = range
+        )
+        // system → 指令 → 检查点 → 开始朗读 → 朗读提示 → 快照 → 好
+        assertEquals(7, prefix.size)
+        assertEquals("system", prefix[0].role)
+        assertEquals("当前写作口径：朗读友好。", prefix[4].content)
+        assertEquals("system", prefix[4].role)
+        assertEquals(snapshot("本轮"), prefix[5].content)
+        assertEquals("好", prefix[6].content)
+    }
+
+    @Test
+    fun `summary prefix is byte identical to the main request head`() {
+        val range = listOf(
+            user("开始朗读", ttsNotice = "当前写作口径：普通书面语。"),
+            assistant("收到")
+        )
+        val main = RequestAssembly.buildRequestMessages(
+            system, instructions, "旧摘要", range, snapshot("尾部"), "新稳定层"
+        )
+        val prefix = RequestAssembly.buildSummaryPrefix(system, instructions, "旧摘要", range)
+        assertEquals(seq(prefix), seq(main.take(prefix.size)))
+    }
 }

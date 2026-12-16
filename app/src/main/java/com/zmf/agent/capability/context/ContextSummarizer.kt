@@ -6,6 +6,7 @@ import com.zmf.agent.infra.llm.LlmProvider
 import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.model.ChatMessage
 import com.zmf.agent.infra.llm.ToolSpec
+import com.zmf.agent.infra.llm.UsageBuckets
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.takeWhile
@@ -77,6 +78,8 @@ object ContextSummarizer {
         prefix: List<ChatMessage>,
         tools: List<ToolSpec> = emptyList(),
         maxTokens: Int = maxOutputTokens(),
+        /** 总尝试次数：默认 2，对应 DSH 的 compactionRetries=1。 */
+        maxAttempts: Int = 2,
         /**
          * 用量回调：摘要也是一次真实请求，必须入账。
          *
@@ -116,69 +119,96 @@ object ContextSummarizer {
             maxTokens = maxTokens
         )
 
-        var failure: String? = null
-        var output = ""
         val startedAt = System.currentTimeMillis()
-        try {
-            withTimeout(TIMEOUT_MS) {
-                provider.stream(request)
-                    // 收到 Failed 后立即停止收集，避免将不完整的输出作为摘要
-                    .takeWhile { failure == null }
-                    .collect { event ->
-                        when (event) {
-                            is LlmEvent.ContentDelta -> output += event.text
-                            is LlmEvent.Finished -> {
-                                FileLog.log(
-                                    TAG,
-                                    "摘要用量：输入=" + event.promptTokens + " 缓存命中=" + event.cachedTokens +
-                                        "（" + (if (event.promptTokens > 0) {
-                                            (event.cachedTokens * 100.0 / event.promptTokens).toInt()
-                                        } else 0) + "%）输出=" + event.completionTokens
-                                )
-                                onUsage(event.promptTokens, event.cachedTokens, event.completionTokens)
-                            }
-
-                            is LlmEvent.Failed -> {
-                                failure = if (event.code > 0) {
-                                    "HTTP " + event.code + "：" + event.message
-                                } else {
-                                    event.message
+        val attempts = maxAttempts.coerceIn(1, 3)
+        var lastFailure = ""
+        for (attempt in 1..attempts) {
+            var failure: String? = null
+            var output = ""
+            try {
+                withTimeout(TIMEOUT_MS) {
+                    provider.stream(request)
+                        // 收到 Failed 后立即停止收集，避免将不完整的输出作为摘要
+                        .takeWhile { failure == null }
+                        .collect { event ->
+                            when (event) {
+                                is LlmEvent.ContentDelta -> output += event.text
+                                is LlmEvent.Finished -> {
+                                    // 摘要请求同样按服务商口径归一化：Anthropic 系 input_tokens 只是未缓存部分，
+                                    // 直接拿原始值当总量会出现「命中 > 输入」并把总账记少一整段缓存。
+                                    val buckets = UsageBuckets.of(
+                                        promptTokens = event.promptTokens,
+                                        completionTokens = event.completionTokens,
+                                        cachedTokens = event.cachedTokens,
+                                        cacheReported = event.cacheReported,
+                                        cacheWriteTokens = event.cacheWriteTokens,
+                                        reasoningTokens = event.reasoningTokens,
+                                        promptIncludesCache = event.promptIncludesCache
+                                    )
+                                    val hitPercent = if (buckets.cacheReadReported && buckets.promptTokens > 0) {
+                                        (buckets.cacheReadTokens * 100.0 / buckets.promptTokens).toInt()
+                                    } else {
+                                        0
+                                    }
+                                    FileLog.log(
+                                        TAG,
+                                        "摘要用量：输入=" + buckets.promptTokens +
+                                            " 缓存命中=" + buckets.cacheReadTokens +
+                                            "（" + hitPercent + "%）输出=" + buckets.completionTokens
+                                    )
+                                    onUsage(
+                                        buckets.promptTokens,
+                                        buckets.cacheReadTokens,
+                                        buckets.completionTokens
+                                    )
                                 }
+
+                                is LlmEvent.Failed -> {
+                                    failure = if (event.code > 0) {
+                                        "HTTP " + event.code + "：" + event.message
+                                    } else {
+                                        event.message
+                                    }
+                                }
+
+                                else -> {}
                             }
-
-                            else -> {}
                         }
-                    }
+                }
+            } catch (e: TimeoutCancellationException) {
+                lastFailure = "超时（" + (TIMEOUT_MS / 1000) + " 秒）"
+                FileLog.log(TAG, "摘要第 " + attempt + "/" + attempts + " 次" + lastFailure + "，已放弃本次尝试：" + prefix.size + " 条前缀")
+                continue
+            } catch (e: CancellationException) {
+                // 用户停止 / 退出：正常取消必须向外传递，不得吞没
+                throw e
+            } catch (e: Exception) {
+                lastFailure = "异常：" + e
+                FileLog.log(TAG, "摘要第 " + attempt + "/" + attempts + " 次请求异常：" + e)
+                continue
             }
-        } catch (e: TimeoutCancellationException) {
-            FileLog.log(TAG, "摘要超时（" + (TIMEOUT_MS / 1000) + " 秒），已放弃：" + prefix.size + " 条前缀")
-            return null
-        } catch (e: CancellationException) {
-            // 用户停止 / 退出：正常取消必须向外传递，不得吞没
-            throw e
-        } catch (e: Exception) {
-            FileLog.log(TAG, "摘要请求异常：" + e)
-            return null
+            if (failure != null) {
+                lastFailure = failure
+                FileLog.log(TAG, "摘要第 " + attempt + "/" + attempts + " 次请求失败：" + failure)
+                continue
+            }
+            val raw = output.trim()
+            if (raw.isEmpty()) {
+                lastFailure = "结果为空"
+                FileLog.log(TAG, "摘要第 " + attempt + "/" + attempts + " 次结果为空，按失败处理")
+                continue
+            }
+            val text = truncateSummary(raw, maxTokens)
+            FileLog.log(
+                TAG,
+                "摘要完成：" + prefix.size + " 条前缀 → " + text.length + " 字，用时 " +
+                    (System.currentTimeMillis() - startedAt) + "ms，尝试 " + attempt + "/" + attempts +
+                    (if (text.length != raw.length) "（原始 " + raw.length + " 字，已截断到上限 " + maxTokens + "）" else "")
+            )
+            return text
         }
-
-        if (failure != null) {
-            FileLog.log(TAG, "摘要请求失败：" + failure)
-            return null
-        }
-
-        val raw = output.trim()
-        if (raw.isEmpty()) {
-            FileLog.log(TAG, "摘要结果为空，按失败处理")
-            return null
-        }
-        val text = truncateSummary(raw, maxTokens)
-        FileLog.log(
-            TAG,
-            "摘要完成：" + prefix.size + " 条前缀 → " + text.length + " 字，用时 " +
-                (System.currentTimeMillis() - startedAt) + "ms" +
-                (if (text.length != raw.length) "（原始 " + raw.length + " 字，已截断到上限 " + maxTokens + "）" else "")
-        )
-        return text
+        FileLog.log(TAG, "摘要重试耗尽（" + attempts + " 次）：" + lastFailure)
+        return null
     }
 
     /**
@@ -232,4 +262,3 @@ object ContextSummarizer {
         5. 不要提到「压缩」「检查点生成」这件事本身，也不要调用任何工具，只输出检查点正文。
     """.trimIndent()
 }
-

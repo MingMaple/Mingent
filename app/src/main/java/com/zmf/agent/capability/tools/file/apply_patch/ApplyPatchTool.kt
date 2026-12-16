@@ -9,6 +9,8 @@ import com.zmf.agent.capability.tools.file.support.PatchFile
 import com.zmf.agent.capability.tools.file.support.PatchFileKind
 import com.zmf.agent.capability.tools.file.support.PatchFormatException
 import com.zmf.agent.capability.tools.file.support.PatchParser
+import com.zmf.agent.capability.tools.file.support.TrashStore
+import com.zmf.agent.core.log.FileLog
 import com.zmf.agent.core.fs.PathGate
 import com.zmf.agent.core.model.PermissionLevel
 import kotlinx.coroutines.Dispatchers
@@ -25,7 +27,7 @@ import java.nio.charset.CodingErrorAction
  *
  * 执行分两个阶段：先对本批全部文件完成预检（路径、存在性、上下文、编码、体积、行数、保护区），
  * 任一文件不通过则不写入任何文件；预检通过后逐文件以「临时文件 + 重命名」写入，
- * 新增文件自动创建父目录，删除文件必须经 [HighRiskGate] 判定。
+ * 新增文件自动创建父目录，删除文件必须经 [HighRiskGate] 判定，与 delete_file 工具一样优先移入回收站。
  *
  * 读写保留原有行尾与 BOM：CRLF 文件写回仍为 CRLF，带 BOM 的文件写回仍带 BOM。
  */
@@ -36,7 +38,8 @@ class ApplyPatchTool : Tool {
     override val description =
         "按 *** Begin Patch 格式新增、更新或删除工作区内的文件，写入前先对全批做一次预检。" +
             "跨文件或跨多处的改动用它，单文件小改动用 edit_file。" +
-            "单批最多 20 个文件、2000 行，正文上限 200 KB；提交阶段遇错即停且不回滚，工作区档可用。"
+            "单批最多 20 个文件、2000 行，正文上限 200 KB；提交阶段遇错即停且不回滚，工作区档可用。" +
+            "删除优先移入回收站，回收站不可用时才会直接删除并在结果中注明。"
 
     override val parametersJson = """
         {
@@ -125,11 +128,23 @@ class ApplyPatchTool : Tool {
         var failureText = ""
         for (index in targets.indices) {
             val target = targets[index]
+            var note = ""
             try {
                 when (target.kind) {
                     PatchFileKind.UPDATE, PatchFileKind.ADD -> writeAtomically(target.file, target.text ?: "")
-                    PatchFileKind.DELETE -> if (!target.file.delete()) {
-                        throw IOException("删除失败")
+                    PatchFileKind.DELETE -> {
+                        val outcome = deletePatchTarget(target.file) {
+                            runCatching {
+                                TrashStore.moveInto(ctx.context, target.file, ctx.sessionId, name)
+                            }.onFailure {
+                                FileLog.log("apply_patch", "移入回收站失败：" + it.message)
+                            }.getOrNull() != null
+                        }
+                        note = when (outcome) {
+                            PatchDeleteOutcome.TRASHED -> "（已移入回收站）"
+                            PatchDeleteOutcome.DELETED -> "（未进入回收站，不可恢复）"
+                            PatchDeleteOutcome.FAILED -> throw IOException("删除失败")
+                        }
                     }
                 }
             } catch (e: Exception) {
@@ -137,7 +152,7 @@ class ApplyPatchTool : Tool {
                 failureText = e.message ?: e.javaClass.simpleName
                 break
             }
-            completed.add(letterOf(target.kind) + " " + target.path)
+            completed.add(letterOf(target.kind) + " " + target.path + note)
         }
 
         if (failedOperation < 0) {
@@ -315,7 +330,7 @@ class ApplyPatchTool : Tool {
 
     /**
      * 按顺序应用补丁块：每块从上一块结束处开始查找 [Hunk.oldLines] 的连续匹配，
-     * 因此同一片段在文件中重复出现时，命中的是后续出现位置，而非再次命中同一处。
+     * 因此同一片段在文件中重复出现时，命中位置依次后移，不会再次命中同一处。
      */
     private fun applyHunks(original: List<String>, hunks: List<Hunk>): HunkOutcome {
         val work = original.toMutableList()
@@ -444,4 +459,19 @@ class ApplyPatchTool : Tool {
         /** 单文件大小上限：8 MB。 */
         const val MAX_FILE_BYTES = 8L * 1024L * 1024L
     }
+}
+
+/** 补丁删除的结果：移入回收站、回收站不可用时直接删除、或两者都未成功。 */
+internal enum class PatchDeleteOutcome { TRASHED, DELETED, FAILED }
+
+/**
+ * 删除一个补丁目标：先尝试移入回收站，回收站不可用时才直接删除。
+ *
+ * 抽成纯函数的原因：回收站是删除可恢复性的最后一道关口，调用方必须能分别回报
+ * 「已移入回收站」与「未进入回收站、不可恢复」；两条分支都能在单元测试中固定下来，
+ * 不依赖 Android 的卷与外部私有目录。
+ */
+internal fun deletePatchTarget(file: File, moveToTrash: () -> Boolean): PatchDeleteOutcome {
+    if (moveToTrash()) return PatchDeleteOutcome.TRASHED
+    return if (file.delete()) PatchDeleteOutcome.DELETED else PatchDeleteOutcome.FAILED
 }

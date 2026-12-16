@@ -23,7 +23,7 @@ internal class SettleSlot {
     var job: Job? = null
     var target = 0f
 
-    // 旧协程被取消时可能已排入下一帧的写入，通过代次予以拦截
+    // 旧协程被取消时可能已排入下一帧的写入，通过代次拦截
     var epoch = 0
 
     // 按下瞬间的进度与弹簧状态：用于「本次只是点击」时把让位的弹簧恢复原位

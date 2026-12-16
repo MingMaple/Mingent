@@ -87,7 +87,7 @@ object UsageCost {
      * 分叉会话同样跳过：它的累计值含着父会话的部分，而缓存计数没有随克隆记录下来，
      * 差额无法可靠切分。
      */
-    private fun unmessaged(session: ChatSession, own: List<ChatMessage>): CostSummary? {
+    internal fun unmessaged(session: ChatSession, own: List<ChatMessage>): CostSummary? {
         val inherited = session.inheritedUsage
         if (inherited.messages > 0) return null
         var msgPrompt = 0

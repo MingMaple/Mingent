@@ -12,6 +12,7 @@ enum class ToolCategory(val label: String) {
     SCHEDULE("定时任务"),
     AGENT("子智能体"),
     INTERACTION("交互"),
+    QUESTION("提问"),
     MEDIA("图像"),
     CONTEXT("上下文"),
     CAPTURE("截屏"),
@@ -28,15 +29,13 @@ fun toolCategoryOf(name: String): ToolCategory = when (name) {
     "browser_scroll", "browser_extract", "browser_wait", "browser_present",
     "browser_tabs", "browser_history", "browser_bookmarks", "browser_cookies",
     "browser_downloads", "browser_search", "browser_settings" -> ToolCategory.BROWSER
-    "session_list", "session_create", "session_rename", "session_move", "session_archive",
-    "session_delete", "session_update_settings", "session_search", "peer" -> ToolCategory.SESSION
-    "workspace_list", "workspace_create", "workspace_rename", "workspace_set_root",
-    "workspace_delete" -> ToolCategory.WORKSPACE
-    "scheduled_task_create", "scheduled_task_view", "scheduled_task_edit", "scheduled_task_delete" ->
-        ToolCategory.SCHEDULE
-    "subagent", "send_message", "subagent_fork", "list_agents" -> ToolCategory.AGENT
-    "ask_user_question", "notify_user" -> ToolCategory.INTERACTION
-    "read_image", "generate_image" -> ToolCategory.MEDIA
+    "session_list", "session_search", "session_manage", "session_send", "peer" -> ToolCategory.SESSION
+    "workspace_list", "workspace_manage" -> ToolCategory.WORKSPACE
+    "scheduled_task_view", "scheduled_task_manage" -> ToolCategory.SCHEDULE
+    "subagent", "send_message", "list_agents", "subagent_archive" -> ToolCategory.AGENT
+    "ask_user_question" -> ToolCategory.QUESTION
+    "notify_user" -> ToolCategory.INTERACTION
+    "read_image", "generate_image", "draw_figure" -> ToolCategory.MEDIA
     "context_status", "context_recall", "context_compact", "context_clear" -> ToolCategory.CONTEXT
     "screenshot" -> ToolCategory.CAPTURE
     "todo_write", "write_plan", "goal", "mem", "skill", "skill_save", "shizuku" -> ToolCategory.OTHER
